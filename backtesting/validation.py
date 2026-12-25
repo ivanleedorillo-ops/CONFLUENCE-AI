@@ -43,19 +43,22 @@ def walk_forward_splits(
     n_folds: int = 3,
     min_train_bars: int = 40,
 ) -> list[tuple[pd.DataFrame, pd.DataFrame]]:
-    """Generate expanding-window chronological walk-forward folds."""
+    """Generate expanding-window chronological walk-forward folds with meaningful initial training window."""
     if n_folds < 2:
         raise ValueError("Walk-forward testing requires at least 2 folds.")
     n = len(df)
-    if n < min_train_bars + n_folds * 10:
+    effective_min_train = max(min_train_bars, int(n * 0.35))
+    if n < effective_min_train + n_folds * 10:
+        effective_min_train = min_train_bars
+    if n < effective_min_train + n_folds * 10:
         raise ValueError(f"Dataset too short ({n} bars) for {n_folds} walk-forward folds.")
 
-    remaining = n - min_train_bars
+    remaining = n - effective_min_train
     test_size = remaining // n_folds
     folds: list[tuple[pd.DataFrame, pd.DataFrame]] = []
 
     for fold_idx in range(n_folds):
-        train_end = min_train_bars + fold_idx * test_size
+        train_end = effective_min_train + fold_idx * test_size
         test_end = min(n, train_end + test_size)
         if test_end - train_end < 5:
             break
@@ -168,6 +171,7 @@ def run_cost_sensitivity(
             slippage_points=base_config.cost_model.slippage_points,
             commission_per_lot_round_turn=base_config.cost_model.commission_per_lot_round_turn * mult,
             spread_multiplier=base_config.cost_model.spread_multiplier * mult,
+            slippage_multiplier=base_config.cost_model.slippage_multiplier * mult,
         )
         cfg = replace(base_config, cost_model=scaled_cost, split_label=f"cost_sensitivity_{mult}x")
         res = engine.run(df, cfg)

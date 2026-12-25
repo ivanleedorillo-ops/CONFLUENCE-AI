@@ -24,6 +24,7 @@ def compute_performance_metrics(
     trades: list[TradeRecord],
     equity_curve: list[EquityPoint],
     timeframe: str,
+    peak_notional_usd: float = 0.0,
 ) -> PerformanceMetrics:
     """Compute portfolio & trade metrics strictly from simulated records.
 
@@ -86,11 +87,11 @@ def compute_performance_metrics(
             ann = math.sqrt(_bars_per_year(timeframe))
             if std_ret > 1e-12:
                 sharpe_ratio = round((mean_ret / std_ret) * ann, 4)
-            downside = rets[rets < 0.0]
-            if len(downside) >= 2:
-                down_std = float(np.std(downside, ddof=1))
-                if down_std > 1e-12:
-                    sortino_ratio = round((mean_ret / down_std) * ann, 4)
+            # Standard Sortino downside semi-deviation across ALL periods (MAR = 0)
+            downside_diff = np.minimum(rets, 0.0)
+            downside_dev = float(np.sqrt(np.mean(downside_diff * downside_diff)))
+            if downside_dev > 1e-12:
+                sortino_ratio = round((mean_ret / downside_dev) * ann, 4)
 
     total_commission = round(sum(t.commission_usd for t in trades), 4)
     total_spread = round(sum(t.spread_cost_usd for t in trades), 4)
@@ -119,4 +120,6 @@ def compute_performance_metrics(
         total_slippage_cost_usd=total_slippage,
         exposure_pct=exposure_pct,
         bars_processed=bars_processed,
+        peak_notional_usd=round(peak_notional_usd, 2),
+        peak_leverage_ratio=round(peak_notional_usd / initial_equity, 4) if initial_equity > 0 else 0.0,
     )

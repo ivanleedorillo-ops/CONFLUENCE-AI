@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Head, router, usePage } from '@inertiajs/react';
+import { BacktestDetailPayload, BacktestVisualizerPanel } from '../Components/BacktestCharts';
 
 interface FlashMessage {
     type: 'success' | 'warning' | 'error';
@@ -229,6 +230,29 @@ export default function Dashboard({
 
     const [activeTab, setActiveTab] = useState<TabKey>('overview');
     const [busyAction, setBusyAction] = useState<string | null>(null);
+    const [inspectedRun, setInspectedRun] = useState<BacktestDetailPayload | null>(null);
+    const [inspectLoadingUuid, setInspectLoadingUuid] = useState<string | null>(null);
+    const [inspectError, setInspectError] = useState<string | null>(null);
+
+    const handleInspectBacktest = async (uuid: string) => {
+        setInspectLoadingUuid(uuid);
+        setInspectError(null);
+        setActiveTab('backtests');
+        try {
+            const resp = await fetch(`/api/research/backtests/${encodeURIComponent(uuid)}`, {
+                headers: { Accept: 'application/json' },
+            });
+            if (!resp.ok) {
+                throw new Error(`HTTP ${resp.status}`);
+            }
+            const data = (await resp.json()) as BacktestDetailPayload;
+            setInspectedRun(data);
+        } catch (err) {
+            setInspectError(err instanceof Error ? err.message : 'Unable to load backtest artifacts.');
+        } finally {
+            setInspectLoadingUuid(null);
+        }
+    };
 
     // Form state: Run Experiment
     const validDatasets = useMemo(
@@ -451,7 +475,8 @@ export default function Dashboard({
                                                     <th className="py-2 pr-4">Net Profit</th>
                                                     <th className="py-2 pr-4">Max DD</th>
                                                     <th className="py-2 pr-4">Win Rate</th>
-                                                    <th className="py-2">OOS Net</th>
+                                                    <th className="py-2 pr-4">OOS Net</th>
+                                                    <th className="py-2">Charts</th>
                                                 </tr>
                                             </thead>
                                             <tbody className="divide-y divide-slate-800/70">
@@ -477,8 +502,19 @@ export default function Dashboard({
                                                         </td>
                                                         <td className="py-2.5 pr-4 font-mono">{formatPct(r.max_drawdown_pct)}</td>
                                                         <td className="py-2.5 pr-4 font-mono">{formatPct(r.win_rate_pct)}</td>
-                                                        <td className="py-2.5 font-mono text-slate-300">
+                                                        <td className="py-2.5 pr-4 font-mono text-slate-300">
                                                             {formatMoney(r.out_of_sample_net_profit)}
+                                                        </td>
+                                                        <td className="py-2.5">
+                                                            {r.status === 'completed' && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleInspectBacktest(r.uuid)}
+                                                                    className="rounded border border-cyan-700 bg-cyan-950 px-2.5 py-1 text-[11px] text-cyan-200 hover:bg-cyan-900"
+                                                                >
+                                                                    Inspect
+                                                                </button>
+                                                            )}
                                                         </td>
                                                     </tr>
                                                 ))}
@@ -846,11 +882,22 @@ export default function Dashboard({
                     {activeTab === 'backtests' && (
                         <div className="space-y-4">
                             <div>
-                                <h1 className="text-2xl font-bold">Backtest Results</h1>
+                                <h1 className="text-2xl font-bold">Backtest Results &amp; Visual Verification</h1>
                                 <p className="text-sm text-slate-400">
-                                    Full historical simulation outcomes including unsuccessful runs (no cherry-picking). Historical performance never guarantees future returns.
+                                    Full historical simulation outcomes including unsuccessful runs (no cherry-picking). Click any completed run to inspect its equity curve, drawdown, trade markers, and OOS comparison.
                                 </p>
                             </div>
+                            {inspectError && (
+                                <div className="rounded-lg border border-rose-700 bg-rose-950/60 px-4 py-2.5 text-xs text-rose-200">
+                                    Unable to load backtest visualization artifacts: {inspectError}
+                                </div>
+                            )}
+                            {inspectedRun && (
+                                <BacktestVisualizerPanel
+                                    detail={inspectedRun}
+                                    onClose={() => setInspectedRun(null)}
+                                />
+                            )}
                             {backtestRuns.length === 0 ? (
                                 <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
                                     No backtest runs stored yet.
@@ -868,6 +915,7 @@ export default function Dashboard({
                                                 <th className="p-3">PF / MaxDD</th>
                                                 <th className="p-3">In-Sample vs OOS</th>
                                                 <th className="p-3">OOS B&amp;H</th>
+                                                <th className="p-3">Visualize</th>
                                             </tr>
                                         </thead>
                                         <tbody className="divide-y divide-slate-800/70">
@@ -909,6 +957,20 @@ export default function Dashboard({
                                                     </td>
                                                     <td className="p-3 font-mono text-slate-300">
                                                         {formatMoney(r.benchmark_oos_net_profit)}
+                                                    </td>
+                                                    <td className="p-3">
+                                                        {r.status === 'completed' ? (
+                                                            <button
+                                                                type="button"
+                                                                disabled={inspectLoadingUuid === r.uuid}
+                                                                onClick={() => handleInspectBacktest(r.uuid)}
+                                                                className="rounded border border-cyan-700 bg-cyan-950 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                                                            >
+                                                                {inspectLoadingUuid === r.uuid ? 'Loading...' : 'Charts'}
+                                                            </button>
+                                                        ) : (
+                                                            <span className="text-slate-500">—</span>
+                                                        )}
                                                     </td>
                                                 </tr>
                                             ))}

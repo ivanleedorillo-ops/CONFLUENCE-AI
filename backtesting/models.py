@@ -13,6 +13,7 @@ class CostModel:
     slippage_points: float = 2.0
     commission_per_lot_round_turn: float = 7.0
     spread_multiplier: float = 1.0
+    slippage_multiplier: float = 1.0
 
     def validate(self) -> None:
         if self.spread_mode not in ("bar_spread", "fixed_points"):
@@ -25,6 +26,8 @@ class CostModel:
             raise ValueError("commission_per_lot_round_turn must be >= 0.")
         if self.spread_multiplier < 0:
             raise ValueError("spread_multiplier must be >= 0.")
+        if self.slippage_multiplier < 0:
+            raise ValueError("slippage_multiplier must be >= 0.")
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,7 @@ class EquityPoint:
     drawdown_pct: float
     position_direction: Literal["flat", "long", "short"]
     position_lots: float
+    bar_close: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -143,6 +147,8 @@ class PerformanceMetrics:
     total_slippage_cost_usd: float
     exposure_pct: float
     bars_processed: int
+    peak_notional_usd: float = 0.0
+    peak_leverage_ratio: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

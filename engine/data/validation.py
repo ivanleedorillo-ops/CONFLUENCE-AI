@@ -20,6 +20,7 @@ class GapRecord:
     gap_seconds: int
     estimated_missing_bars: int
     is_weekend_rollover: bool
+    is_daily_rollover: bool = False
 
 
 @dataclass
@@ -39,8 +40,11 @@ class ValidationReport:
     incomplete_current_candle_detected: bool
     incomplete_current_candle_dropped: bool
     weekend_gap_count: int
+    daily_rollover_gap_count: int
     unexpected_gap_count: int
     estimated_missing_bars_non_weekend: int
+    zero_spread_bar_count: int = 0
+    max_spread_points: int = 0
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     unexpected_gaps_sample: list[dict[str, Any]] = field(default_factory=list)
@@ -57,6 +61,15 @@ def _is_weekend_rollover_gap(prev_ts: pd.Timestamp, curr_ts: pd.Timestamp, gap_s
     prev_wd = prev_ts.day_of_week  # Mon=0 .. Fri=4, Sat=5, Sun=6
     curr_wd = curr_ts.day_of_week
     return (prev_wd == 4 and curr_wd in (6, 0)) or (prev_wd == 5 and curr_wd in (6, 0))
+
+
+def _is_daily_rollover_gap(prev_ts: pd.Timestamp, curr_ts: pd.Timestamp, gap_seconds: int) -> bool:
+    """Detect recurring daily CME/broker session maintenance rollover (e.g. XAUUSD 21:45-01:00 UTC)."""
+    if gap_seconds > 3 * 3600:
+        return False
+    prev_hour = prev_ts.hour
+    curr_hour = curr_ts.hour
+    return prev_hour in (21, 22, 23) and curr_hour in (0, 1)
 
 
 def validate_ohlcv(
@@ -110,6 +123,7 @@ def validate_ohlcv(
             incomplete_current_candle_detected=False,
             incomplete_current_candle_dropped=False,
             weekend_gap_count=0,
+            daily_rollover_gap_count=0,
             unexpected_gap_count=0,
             estimated_missing_bars_non_weekend=0,
             errors=["Dataset contains zero bars."],
@@ -135,6 +149,7 @@ def validate_ohlcv(
             incomplete_current_candle_detected=False,
             incomplete_current_candle_dropped=False,
             weekend_gap_count=0,
+            daily_rollover_gap_count=0,
             unexpected_gap_count=0,
             estimated_missing_bars_non_weekend=0,
             errors=errors,
@@ -223,6 +238,7 @@ def validate_ohlcv(
 
     # 8. Gap and missing-candle audit (no silent fabrication!)
     weekend_gap_count = 0
+    daily_rollover_gap_count = 0
     unexpected_gaps: list[GapRecord] = []
     if timezone_is_utc and is_chronological and len(work) > 1:
         ts_list = work["timestamp_utc"].tolist()
@@ -232,9 +248,10 @@ def validate_ohlcv(
             gap_sec = int((curr_ts - prev_ts).total_seconds())
             if gap_sec > expected_step:
                 missing_bars = max(0, (gap_sec // expected_step) - 1)
-                is_weekend = _is_weekend_rollover_gap(prev_ts, curr_ts, gap_sec)
-                if is_weekend:
+                if _is_weekend_rollover_gap(prev_ts, curr_ts, gap_sec):
                     weekend_gap_count += 1
+                elif _is_daily_rollover_gap(prev_ts, curr_ts, gap_sec):
+                    daily_rollover_gap_count += 1
                 else:
                     unexpected_gaps.append(
                         GapRecord(
@@ -243,13 +260,25 @@ def validate_ohlcv(
                             gap_seconds=gap_sec,
                             estimated_missing_bars=missing_bars,
                             is_weekend_rollover=False,
+                            is_daily_rollover=False,
                         )
                     )
 
     est_missing_non_weekend = sum(g.estimated_missing_bars for g in unexpected_gaps)
+    zero_spread_bars = int((work["spread"] == 0).sum()) if len(work) > 0 else 0
+    max_spread_pts = int(work["spread"].max()) if len(work) > 0 else 0
+
+    if daily_rollover_gap_count > 0:
+        warnings.append(
+            f"Observed {daily_rollover_gap_count} scheduled daily market-rollover maintenance break(s) (21:00–01:00 UTC). Missing bars were NOT fabricated."
+        )
     if unexpected_gaps:
         warnings.append(
-            f"Observed {len(unexpected_gaps)} non-weekend timestamp gap(s) (~{est_missing_non_weekend} missing bars, e.g. market holidays or feed gaps). Missing bars were NOT fabricated."
+            f"Observed {len(unexpected_gaps)} non-rollover timestamp gap(s) (~{est_missing_non_weekend} missing bars, e.g. holiday early close or feed gap). Missing bars were NOT fabricated."
+        )
+    if zero_spread_bars > 0:
+        warnings.append(
+            f"Observed {zero_spread_bars} bar(s) reporting zero historical spread; simulator falls back to configured instrument default spread on zero-spread bars."
         )
 
     report = ValidationReport(
@@ -268,8 +297,11 @@ def validate_ohlcv(
         incomplete_current_candle_detected=incomplete_detected,
         incomplete_current_candle_dropped=incomplete_dropped,
         weekend_gap_count=weekend_gap_count,
+        daily_rollover_gap_count=daily_rollover_gap_count,
         unexpected_gap_count=len(unexpected_gaps),
         estimated_missing_bars_non_weekend=est_missing_non_weekend,
+        zero_spread_bar_count=zero_spread_bars,
+        max_spread_points=max_spread_pts,
         errors=errors,
         warnings=warnings,
         unexpected_gaps_sample=[asdict(g) for g in unexpected_gaps[:20]],

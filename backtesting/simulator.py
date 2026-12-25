@@ -115,7 +115,9 @@ class DeterministicBacktester:
 
         balance = float(config.risk_config.initial_equity)
         peak_equity = balance
+        peak_notional_usd = 0.0
         risk_halted = False
+        stopped_out_direction: int | None = None
 
         pos_dir: int = 0  # +1 long, -1 short, 0 flat
         pos_lots: float = 0.0
@@ -138,7 +140,7 @@ class DeterministicBacktester:
         equity_curve: list[EquityPoint] = []
         trade_seq = 0
 
-        slippage_price = config.cost_model.slippage_points * spec.point * config.cost_model.spread_multiplier
+        slippage_price = config.cost_model.slippage_points * spec.point * config.cost_model.slippage_multiplier
 
         def close_position(
             bar_idx: int,
@@ -274,6 +276,7 @@ class DeterministicBacktester:
             if pos_dir == 1:
                 if stop_loss is not None and lows[i] <= stop_loss:
                     close_position(i, min(opens[i], stop_loss), spread_price, "stop_loss")
+                    stopped_out_direction = 1
                 elif take_profit is not None and highs[i] >= take_profit:
                     close_position(i, max(opens[i], take_profit), spread_price, "take_profit")
             elif pos_dir == -1:
@@ -281,6 +284,7 @@ class DeterministicBacktester:
                 if stop_loss is not None and (highs[i] + spread_price) >= stop_loss:
                     bid_trigger = max(opens[i], stop_loss - spread_price)
                     close_position(i, bid_trigger, spread_price, "stop_loss")
+                    stopped_out_direction = -1
                 elif take_profit is not None and (lows[i] + spread_price) <= take_profit:
                     bid_trigger = min(opens[i], take_profit - spread_price)
                     close_position(i, bid_trigger, spread_price, "take_profit")
@@ -313,6 +317,11 @@ class DeterministicBacktester:
             ):
                 risk_halted = True
 
+            if pos_dir != 0 and pos_lots > 0.0:
+                notional_now = abs(spec.price_delta_to_usd(closes[i], pos_lots))
+                if notional_now > peak_notional_usd:
+                    peak_notional_usd = notional_now
+
             dir_label = "long" if pos_dir == 1 else ("short" if pos_dir == -1 else "flat")
             equity_curve.append(
                 EquityPoint(
@@ -323,12 +332,19 @@ class DeterministicBacktester:
                     drawdown_pct=round(dd_pct, 4),
                     position_direction=dir_label,
                     position_lots=round(pos_lots, 4),
+                    bar_close=round(float(closes[i]), spec.digits),
                 )
             )
 
             # Step 5: Queue bar i's causal signal for execution at bar i+1 open
             if i < n_bars - 1:
-                pending_target = 0 if risk_halted else int(signals[i])
+                raw_sig = int(signals[i])
+                if stopped_out_direction is not None:
+                    if raw_sig == stopped_out_direction:
+                        raw_sig = 0
+                    else:
+                        stopped_out_direction = None
+                pending_target = 0 if risk_halted else raw_sig
                 pending_signal_time = timestamps[i]
                 pending_atr = float(atr_series[i])
 
@@ -337,6 +353,7 @@ class DeterministicBacktester:
             trades=trades,
             equity_curve=equity_curve,
             timeframe=config.timeframe,
+            peak_notional_usd=peak_notional_usd,
         )
 
         return BacktestResult(

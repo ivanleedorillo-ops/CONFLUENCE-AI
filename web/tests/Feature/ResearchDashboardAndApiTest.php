@@ -96,9 +96,14 @@ class ResearchDashboardAndApiTest extends TestCase
         $this->assertSame(1, $strategy->version);
 
         $tradesPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'trades.json';
+        $equityPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'equity_curve.json';
         $reportPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'report.json';
         file_put_contents($tradesPath, json_encode([['trade_id' => 1, 'net_pnl_usd' => 125.5]]));
-        file_put_contents($reportPath, json_encode(['ok' => true]));
+        file_put_contents($equityPath, json_encode([
+            ['timestamp_utc' => '2026-09-28T01:00:00+00:00', 'balance' => 10000.0, 'equity' => 10000.0, 'unrealized_pnl' => 0.0, 'drawdown_pct' => 0.0, 'position_direction' => 'flat', 'position_lots' => 0.0, 'bar_close' => 3900.0],
+            ['timestamp_utc' => '2026-09-28T02:00:00+00:00', 'balance' => 10125.5, 'equity' => 10125.5, 'unrealized_pnl' => 0.0, 'drawdown_pct' => 0.0, 'position_direction' => 'flat', 'position_lots' => 0.0, 'bar_close' => 3915.0],
+        ]));
+        file_put_contents($reportPath, json_encode(['ok' => true, 'artifacts' => ['equity_curve_path' => $equityPath]]));
 
         Process::fake([
             '*' => Process::result(output: json_encode([
@@ -151,14 +156,16 @@ class ResearchDashboardAndApiTest extends TestCase
         $this->assertSame('125.5000', $run->net_profit);
         $this->assertNull($run->profit_factor);
 
-        // Fetch backtest run detail via UUID API
+        // Fetch backtest run detail via UUID API (including V1.1 equity_curve & trades visualization payloads)
         $this->getJson("/api/research/backtests/{$run->uuid}")
             ->assertOk()
             ->assertJson([
                 'uuid' => $run->uuid,
                 'net_profit' => '125.5000',
                 'trade_count' => 1,
-            ]);
+            ])
+            ->assertJsonCount(2, 'equity_curve')
+            ->assertJsonCount(1, 'trades');
 
         // Reject invalid non-UUID identifier cleanly with 404
         $this->getJson('/api/research/backtests/not-a-uuid')->assertNotFound();

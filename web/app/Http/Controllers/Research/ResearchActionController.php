@@ -171,16 +171,44 @@ class ResearchActionController extends Controller
     {
         $backtestRun->load(['experiment.strategy', 'experiment.marketDataset']);
 
-        $tradesPreview = [];
+        $trades = [];
         if ($backtestRun->trades_path) {
             try {
                 $safe = $this->pathValidator->assertExistingFileWithinRoot($backtestRun->trades_path);
                 $decoded = json_decode((string) file_get_contents($safe), true);
                 if (is_array($decoded)) {
-                    $tradesPreview = array_slice($decoded, 0, 50);
+                    $trades = array_slice($decoded, 0, 500);
                 }
             } catch (Throwable) {
-                $tradesPreview = [];
+                $trades = [];
+            }
+        }
+
+        $equityCurve = [];
+        $equityPathCandidate = null;
+        if ($backtestRun->report_path) {
+            try {
+                $safeReport = $this->pathValidator->assertExistingFileWithinRoot($backtestRun->report_path);
+                $reportDecoded = json_decode((string) file_get_contents($safeReport), true);
+                if (is_array($reportDecoded) && ! empty($reportDecoded['artifacts']['equity_curve_path'])) {
+                    $equityPathCandidate = (string) $reportDecoded['artifacts']['equity_curve_path'];
+                } else {
+                    $equityPathCandidate = dirname($safeReport).DIRECTORY_SEPARATOR.'equity_curve.json';
+                }
+            } catch (Throwable) {
+                $equityPathCandidate = null;
+            }
+        }
+
+        if ($equityPathCandidate !== null) {
+            try {
+                $safeEq = $this->pathValidator->assertExistingFileWithinRoot($equityPathCandidate);
+                $decodedEq = json_decode((string) file_get_contents($safeEq), true);
+                if (is_array($decodedEq)) {
+                    $equityCurve = $this->downsampleEquityCurve($decodedEq, 400);
+                }
+            } catch (Throwable) {
+                $equityCurve = [];
             }
         }
 
@@ -188,6 +216,11 @@ class ResearchActionController extends Controller
             'uuid' => $backtestRun->uuid,
             'status' => $backtestRun->status,
             'engine_version' => $backtestRun->engine_version,
+            'experiment_name' => $backtestRun->experiment?->name,
+            'strategy_name' => $backtestRun->experiment?->strategy?->name,
+            'strategy_version' => $backtestRun->experiment?->strategy?->version,
+            'symbol' => $backtestRun->experiment?->marketDataset?->symbol,
+            'timeframe' => $backtestRun->experiment?->marketDataset?->timeframe,
             'initial_equity' => $backtestRun->initial_equity,
             'final_equity' => $backtestRun->final_equity,
             'net_profit' => $backtestRun->net_profit,
@@ -198,7 +231,57 @@ class ResearchActionController extends Controller
             'cost_assumptions' => $backtestRun->cost_assumptions,
             'metrics' => $backtestRun->metrics,
             'error_message' => $backtestRun->error_message,
-            'trades_preview' => $tradesPreview,
+            'trades_preview' => array_slice($trades, 0, 50),
+            'trades' => $trades,
+            'equity_curve' => $equityCurve,
         ]);
+    }
+
+    /**
+     * Downsample long equity curves while preserving first, last, peak equity, and deepest drawdown points.
+     *
+     * @param  list<array<string, mixed>>  $points
+     * @return list<array<string, mixed>>
+     */
+    private function downsampleEquityCurve(array $points, int $maxPoints): array
+    {
+        $total = count($points);
+        if ($total <= $maxPoints) {
+            return $points;
+        }
+
+        $keepIndices = [0 => true, $total - 1 => true];
+        $peakIdx = 0;
+        $maxEq = -INF;
+        $ddIdx = 0;
+        $maxDd = -INF;
+
+        foreach ($points as $idx => $pt) {
+            $eq = (float) ($pt['equity'] ?? 0);
+            $dd = (float) ($pt['drawdown_pct'] ?? 0);
+            if ($eq > $maxEq) {
+                $maxEq = $eq;
+                $peakIdx = $idx;
+            }
+            if ($dd > $maxDd) {
+                $maxDd = $dd;
+                $ddIdx = $idx;
+            }
+        }
+        $keepIndices[$peakIdx] = true;
+        $keepIndices[$ddIdx] = true;
+
+        $step = ($total - 1) / ($maxPoints - 1);
+        for ($i = 0; $i < $maxPoints; $i++) {
+            $keepIndices[(int) round($i * $step)] = true;
+        }
+
+        ksort($keepIndices);
+        $sampled = [];
+        foreach (array_keys($keepIndices) as $idx) {
+            $sampled[] = $points[$idx];
+        }
+
+        return $sampled;
     }
 }
