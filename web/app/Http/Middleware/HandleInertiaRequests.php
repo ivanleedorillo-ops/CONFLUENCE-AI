@@ -14,6 +14,8 @@ class HandleInertiaRequests extends Middleware
         return [
             ...parent::share($request),
             'appName' => 'CONFLUENCE AI',
+            'researchOnly' => (bool) config('confluence.research_only', true),
+            'flash' => fn () => $request->session()->get('flash'),
         ];
     }
 }

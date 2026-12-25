@@ -1,36 +1,324 @@
-import React from 'react';
-import { Head } from '@inertiajs/react';
+import React, { useMemo, useState } from 'react';
+import { Head, router, usePage } from '@inertiajs/react';
 
-const modules = [
-    {
-        title: 'Market Intelligence',
-        description: 'Historical XAUUSD and EURUSD data',
-        status: 'Awaiting integration',
-    },
-    {
-        title: 'AI Research Agents',
-        description: 'NVIDIA-powered market analysis',
-        status: 'Not connected',
-    },
-    {
-        title: 'Backtesting Engine',
-        description: 'Deterministic simulated trade experiments',
-        status: 'Not connected',
-    },
-    {
-        title: 'Research Memory',
-        description: 'Strategies, evidence, and experiment history',
-        status: 'Not connected',
-    },
+interface FlashMessage {
+    type: 'success' | 'warning' | 'error';
+    message: string;
+}
+
+interface OverviewProps {
+    datasets_total: number;
+    datasets_validated: number;
+    strategies_total: number;
+    agents_total: number;
+    experiments_total: number;
+    experiments_completed: number;
+    experiments_failed: number;
+    backtests_completed: number;
+    audit_events_total: number;
+    memory_entries_total: number;
+}
+
+interface DatasetItem {
+    uuid: string;
+    symbol: string;
+    timeframe: string;
+    source: string;
+    status: string;
+    period_start: string | null;
+    period_end: string | null;
+    bar_count: number;
+    sha256_short: string | null;
+    validation: {
+        is_valid?: boolean;
+        weekend_gap_count?: number;
+        unexpected_gap_count?: number;
+        duplicate_timestamp_count?: number;
+        invalid_ohlc_count?: number;
+    } | null;
+    created_at: string | null;
+}
+
+interface AgentItem {
+    uuid: string;
+    name: string;
+    role: string;
+    provider: string | null;
+    model: string | null;
+    status: string;
+    last_active_at: string | null;
+}
+
+interface StrategyItem {
+    uuid: string;
+    name: string;
+    version: number;
+    description: string | null;
+    status: string;
+    implementation_ref: string | null;
+    parameters: Record<string, unknown>;
+    experiments_count: number;
+    created_at: string | null;
+}
+
+interface RunSummary {
+    uuid: string;
+    status: string;
+    engine_version: string | null;
+    initial_equity: string | null;
+    final_equity: string | null;
+    net_profit: string | null;
+    max_drawdown_pct: string | null;
+    win_rate_pct: string | null;
+    profit_factor: string | null;
+    trade_count: number;
+    risk_halted: boolean;
+    anti_leakage_passed: boolean | null;
+    in_sample_net_profit: number | null;
+    out_of_sample_net_profit: number | null;
+    benchmark_oos_net_profit: number | null;
+    error_message: string | null;
+    started_at: string | null;
+    finished_at: string | null;
+    experiment_uuid?: string | null;
+    experiment_name?: string | null;
+    strategy_name?: string | null;
+    strategy_version?: number | null;
+    symbol?: string | null;
+    timeframe?: string | null;
+}
+
+interface ExperimentItem {
+    uuid: string;
+    name: string;
+    status: string;
+    random_seed: number | null;
+    strategy: { uuid: string; name: string; version: number } | null;
+    dataset: { uuid: string; symbol: string; timeframe: string; bar_count: number } | null;
+    agent: { uuid: string; name: string; role: string } | null;
+    started_at: string | null;
+    finished_at: string | null;
+    created_at: string | null;
+    latest_run: RunSummary | null;
+}
+
+interface MemoryEntry {
+    entry_id?: string;
+    timestamp_utc?: string;
+    category?: string;
+    epistemic_label?: string;
+    agent?: string;
+    experiment_id?: string | null;
+    summary?: string;
+    confidence?: number | null;
+    evidence?: Record<string, unknown>;
+}
+
+interface AuditEventItem {
+    uuid: string;
+    event_type: string;
+    severity: string;
+    actor_type: string;
+    actor_identifier: string | null;
+    subject_type: string | null;
+    subject_identifier: string | null;
+    context: Record<string, unknown>;
+    occurred_at: string | null;
+}
+
+interface SystemHealth {
+    research_only: boolean;
+    live_trading_enabled: boolean;
+    database_connected: boolean;
+    database_driver: string;
+    data_root: string;
+    storage_accessible: boolean;
+    python_venv_available: boolean;
+    nvidia_nim_enabled: boolean;
+    nvidia_nim_key_configured: boolean;
+    checked_at_utc: string;
+}
+
+interface DashboardProps {
+    overview: OverviewProps;
+    datasets: DatasetItem[];
+    agents: AgentItem[];
+    strategies: StrategyItem[];
+    experiments: ExperimentItem[];
+    backtestRuns: RunSummary[];
+    researchMemory: MemoryEntry[];
+    auditEvents: AuditEventItem[];
+    systemHealth: SystemHealth;
+}
+
+type TabKey =
+    | 'overview'
+    | 'datasets'
+    | 'strategies'
+    | 'experiments'
+    | 'backtests'
+    | 'agents'
+    | 'memory'
+    | 'audit'
+    | 'health';
+
+const TABS: { key: TabKey; label: string }[] = [
+    { key: 'overview', label: 'Overview' },
+    { key: 'datasets', label: 'Market Datasets' },
+    { key: 'strategies', label: 'Strategies' },
+    { key: 'experiments', label: 'Experiments' },
+    { key: 'backtests', label: 'Backtest Results' },
+    { key: 'agents', label: 'Research Agents' },
+    { key: 'memory', label: 'Research Memory' },
+    { key: 'audit', label: 'Audit Activity' },
+    { key: 'health', label: 'System Health' },
 ];
 
-export default function Dashboard() {
+function formatDate(iso: string | null | undefined): string {
+    if (!iso) return '—';
+    return iso.replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+function formatMoney(val: string | number | null | undefined): string {
+    if (val === null || val === undefined || val === '') return 'N/A';
+    const num = Number(val);
+    if (!Number.isFinite(num)) return 'N/A';
+    const sign = num > 0 ? '+' : '';
+    return `${sign}$${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function formatPct(val: string | number | null | undefined): string {
+    if (val === null || val === undefined || val === '') return 'N/A';
+    const num = Number(val);
+    if (!Number.isFinite(num)) return 'N/A';
+    return `${num.toFixed(2)}%`;
+}
+
+function statusBadgeClass(status: string): string {
+    switch (status) {
+        case 'validated':
+        case 'completed':
+        case 'active':
+            return 'border-emerald-700 bg-emerald-950 text-emerald-300';
+        case 'running':
+        case 'registered':
+        case 'pending':
+            return 'border-cyan-700 bg-cyan-950 text-cyan-300';
+        case 'failed':
+        case 'invalid':
+        case 'error':
+            return 'border-rose-700 bg-rose-950 text-rose-300';
+        default:
+            return 'border-amber-700 bg-amber-950 text-amber-300';
+    }
+}
+
+export default function Dashboard({
+    overview,
+    datasets,
+    agents,
+    strategies,
+    experiments,
+    backtestRuns,
+    researchMemory,
+    auditEvents,
+    systemHealth,
+}: DashboardProps) {
+    const page = usePage<{ flash?: FlashMessage | null }>();
+    const flash = page.props.flash ?? null;
+
+    const [activeTab, setActiveTab] = useState<TabKey>('overview');
+    const [busyAction, setBusyAction] = useState<string | null>(null);
+
+    // Form state: Run Experiment
+    const validDatasets = useMemo(
+        () => datasets.filter((d) => d.status !== 'invalid'),
+        [datasets]
+    );
+    const activeStrategies = useMemo(
+        () => strategies.filter((s) => s.status === 'active' || s.status === 'draft'),
+        [strategies]
+    );
+
+    const [expName, setExpName] = useState('Historical Baseline Experiment');
+    const [selectedDataset, setSelectedDataset] = useState(validDatasets[0]?.uuid ?? '');
+    const [selectedStrategy, setSelectedStrategy] = useState(activeStrategies[0]?.uuid ?? '');
+    const [initialEquity, setInitialEquity] = useState('10000');
+    const [fixedLots, setFixedLots] = useState('0.10');
+    const [randomSeed, setRandomSeed] = useState('42');
+
+    // Form state: New Strategy Version
+    const [newStratName, setNewStratName] = useState<'ma_crossover' | 'rsi_signal' | 'breakout' | 'buy_and_hold'>('ma_crossover');
+    const [newStratDesc, setNewStratDesc] = useState('Parameterized baseline research benchmark');
+    const [paramFast, setParamFast] = useState('10');
+    const [paramSlow, setParamSlow] = useState('30');
+
+    const handleMt5Sync = () => {
+        setBusyAction('sync');
+        router.post(
+            '/research/datasets/sync',
+            { symbols: ['XAUUSD', 'EURUSD'], timeframes: ['M15', 'H1', 'H4'], days: 90 },
+            { preserveScroll: true, onFinish: () => setBusyAction(null) }
+        );
+    };
+
+    const handleCreateStrategy = (e: React.FormEvent) => {
+        e.preventDefault();
+        setBusyAction('strategy');
+        const parameters: Record<string, number | boolean | string> =
+            newStratName === 'ma_crossover'
+                ? { fast_window: Number(paramFast), slow_window: Number(paramSlow), allow_short: true }
+                : newStratName === 'rsi_signal'
+                ? { window: 14, oversold: 30, overbought: 70, exit_mid: 50, allow_short: true }
+                : newStratName === 'breakout'
+                ? { entry_window: 20, exit_window: 10, allow_short: true }
+                : {};
+
+        router.post(
+            '/research/strategies',
+            { name: newStratName, description: newStratDesc, parameters },
+            { preserveScroll: true, onFinish: () => setBusyAction(null) }
+        );
+    };
+
+    const handleRunExperiment = (e: React.FormEvent) => {
+        e.preventDefault();
+        const dsUuid = selectedDataset || validDatasets[0]?.uuid;
+        const stUuid = selectedStrategy || activeStrategies[0]?.uuid;
+        if (!dsUuid || !stUuid) return;
+
+        setBusyAction('experiment');
+        router.post(
+            '/research/experiments',
+            {
+                name: expName,
+                dataset_uuid: dsUuid,
+                strategy_uuid: stUuid,
+                initial_equity: Number(initialEquity),
+                fixed_lots: Number(fixedLots),
+                random_seed: Number(randomSeed),
+                run_immediately: true,
+            },
+            { preserveScroll: true, onFinish: () => setBusyAction(null) }
+        );
+    };
+
+    const handleRunPending = (uuid: string) => {
+        setBusyAction(`run-${uuid}`);
+        router.post(`/research/experiments/${uuid}/run`, {}, { preserveScroll: true, onFinish: () => setBusyAction(null) });
+    };
+
+    const handleCancelExp = (uuid: string) => {
+        setBusyAction(`cancel-${uuid}`);
+        router.post(`/research/experiments/${uuid}/cancel`, {}, { preserveScroll: true, onFinish: () => setBusyAction(null) });
+    };
+
     return (
         <>
             <Head title="Control Center" />
             <div className="min-h-screen bg-slate-950 text-slate-100">
-                <header className="border-b border-slate-800 px-6 py-5">
-                    <div className="mx-auto flex max-w-6xl items-center justify-between">
+                <header className="border-b border-slate-800 bg-slate-950/95 px-6 py-4 sticky top-0 z-20 backdrop-blur">
+                    <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4">
                         <div>
                             <div className="text-xl font-bold tracking-wide">
                                 CONFLUENCE <span className="text-cyan-400">AI</span>
@@ -39,63 +327,765 @@ export default function Dashboard() {
                                 Imagine. Plan. Build.
                             </div>
                         </div>
-                        <span className="rounded-full border border-cyan-800 bg-cyan-950 px-3 py-1 text-xs text-cyan-300">
-                            LOCAL RESEARCH MODE
-                        </span>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-full border border-cyan-800 bg-cyan-950 px-3 py-1 text-xs font-medium text-cyan-300">
+                                LOCAL RESEARCH MODE
+                            </span>
+                            <span className="rounded-full border border-emerald-800 bg-emerald-950 px-3 py-1 text-xs font-medium text-emerald-300">
+                                LIVE ORDERS: DISABLED
+                            </span>
+                        </div>
                     </div>
+
+                    <nav className="mx-auto mt-4 flex max-w-7xl flex-wrap gap-1 border-t border-slate-800/80 pt-3">
+                        {TABS.map((tab) => (
+                            <button
+                                key={tab.key}
+                                type="button"
+                                onClick={() => setActiveTab(tab.key)}
+                                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                                    activeTab === tab.key
+                                        ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-700'
+                                        : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200 border border-transparent'
+                                }`}
+                            >
+                                {tab.label}
+                            </button>
+                        ))}
+                    </nav>
                 </header>
 
-                <main className="mx-auto max-w-6xl px-6 py-12">
-                    <p className="mb-3 text-sm font-semibold uppercase tracking-widest text-cyan-400">
-                        Autonomous Market Intelligence
-                    </p>
+                <main className="mx-auto max-w-7xl px-6 py-8">
+                    {flash && (
+                        <div
+                            className={`mb-6 rounded-xl border px-4 py-3 text-sm ${
+                                flash.type === 'success'
+                                    ? 'border-emerald-700 bg-emerald-950/60 text-emerald-200'
+                                    : flash.type === 'warning'
+                                    ? 'border-amber-700 bg-amber-950/60 text-amber-200'
+                                    : 'border-rose-700 bg-rose-950/60 text-rose-200'
+                            }`}
+                        >
+                            {flash.message}
+                        </div>
+                    )}
 
-                    <h1 className="text-4xl font-bold">
-                        Control Center
-                    </h1>
-
-                    <p className="mt-4 max-w-2xl text-slate-400">
-                        Your workspace for historical market research,
-                        multi-agent analysis, strategy testing, and
-                        evidence-based experimentation.
-                    </p>
-
-                    <div className="mt-10 grid gap-4 sm:grid-cols-3">
-                        {[
-                            ['Trading mode', 'Simulation only'],
-                            ['Live orders', 'Disabled'],
-                            ['System phase', 'Foundation'],
-                        ].map(([label, value]) => (
-                            <div key={label} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                                <p className="text-sm text-slate-400">{label}</p>
-                                <p className="mt-2 text-xl font-semibold">{value}</p>
+                    {/* OVERVIEW TAB */}
+                    {activeTab === 'overview' && (
+                        <div className="space-y-8">
+                            <div className="flex flex-wrap items-end justify-between gap-4">
+                                <div>
+                                    <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-cyan-400">
+                                        Autonomous Market Intelligence · Research Terminal
+                                    </p>
+                                    <h1 className="text-3xl font-bold">Control Center</h1>
+                                    <p className="mt-2 max-w-2xl text-sm text-slate-400">
+                                        Evidence-driven historical market research, reproducible simulation,
+                                        and anti-overfitting validation. All displayed counts and metrics originate
+                                        strictly from persisted MariaDB records and E: drive research artifacts.
+                                    </p>
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                    <button
+                                        type="button"
+                                        disabled={busyAction !== null}
+                                        onClick={handleMt5Sync}
+                                        className="rounded-lg border border-cyan-700 bg-cyan-950 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                                    >
+                                        {busyAction === 'sync' ? 'Syncing MT5 (Read-Only)...' : 'Sync MT5 90d Data (Read-Only)'}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setActiveTab('experiments')}
+                                        className="rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+                                    >
+                                        New Backtest Experiment
+                                    </button>
+                                </div>
                             </div>
-                        ))}
-                    </div>
 
-                    <h2 className="mt-12 mb-5 text-2xl font-semibold">
-                        Research Modules
-                    </h2>
+                            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                                {[
+                                    ['Validated Datasets', `${overview.datasets_validated} / ${overview.datasets_total}`, 'XAUUSD & EURUSD Parquet'],
+                                    ['Versioned Strategies', String(overview.strategies_total), 'Immutable evaluated versions'],
+                                    ['Completed Backtests', String(overview.backtests_completed), `${overview.experiments_total} total experiments`],
+                                    ['Research Memory & Audit', `${overview.memory_entries_total} / ${overview.audit_events_total}`, `${overview.agents_total} research agents`],
+                                ].map(([label, value, sub]) => (
+                                    <div key={label} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+                                        <p className="text-xs text-slate-400">{label}</p>
+                                        <p className="mt-2 text-2xl font-bold text-slate-100">{value}</p>
+                                        <p className="mt-1 text-xs text-slate-500">{sub}</p>
+                                    </div>
+                                ))}
+                            </div>
 
-                    <div className="grid gap-5 md:grid-cols-2">
-                        {modules.map((module) => (
-                            <section key={module.title} className="rounded-xl border border-slate-800 bg-slate-900 p-6">
-                                <h3 className="text-lg font-semibold">
-                                    {module.title}
-                                </h3>
-                                <p className="mt-2 text-sm text-slate-400">
-                                    {module.description}
-                                </p>
-                                <p className="mt-6 text-xs font-medium text-amber-300">
-                                    {module.status}
-                                </p>
+                            <div className="grid gap-4 sm:grid-cols-3">
+                                {[
+                                    ['Trading mode', systemHealth.research_only ? 'Simulation only (V1)' : 'Unknown'],
+                                    ['Live broker orders', systemHealth.live_trading_enabled ? 'Enabled' : 'Permanently disabled'],
+                                    ['Storage & Runtime', systemHealth.storage_accessible && systemHealth.python_venv_available ? 'E: Drive + Python .venv Ready' : 'Check System Health'],
+                                ].map(([label, value]) => (
+                                    <div key={label} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+                                        <p className="text-xs text-slate-400">{label}</p>
+                                        <p className="mt-1 text-base font-semibold text-cyan-300">{value}</p>
+                                    </div>
+                                ))}
+                            </div>
+
+                            <section className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+                                <h2 className="text-lg font-semibold">Latest Verified Backtest Runs</h2>
+                                {backtestRuns.length === 0 ? (
+                                    <p className="mt-3 text-sm text-slate-400">
+                                        No backtest runs recorded yet. Open the Experiments tab to run a deterministic simulation.
+                                    </p>
+                                ) : (
+                                    <div className="mt-4 overflow-x-auto">
+                                        <table className="w-full text-left text-xs">
+                                            <thead className="border-b border-slate-800 text-slate-400">
+                                                <tr>
+                                                    <th className="py-2 pr-4">Experiment</th>
+                                                    <th className="py-2 pr-4">Instrument</th>
+                                                    <th className="py-2 pr-4">Status</th>
+                                                    <th className="py-2 pr-4">Trades</th>
+                                                    <th className="py-2 pr-4">Net Profit</th>
+                                                    <th className="py-2 pr-4">Max DD</th>
+                                                    <th className="py-2 pr-4">Win Rate</th>
+                                                    <th className="py-2">OOS Net</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-800/70">
+                                                {backtestRuns.slice(0, 8).map((r) => (
+                                                    <tr key={r.uuid} className="hover:bg-slate-800/40">
+                                                        <td className="py-2.5 pr-4 font-medium text-slate-200">
+                                                            {r.experiment_name ?? r.uuid.slice(0, 8)}
+                                                            <div className="text-[11px] text-slate-500">
+                                                                {r.strategy_name} v{r.strategy_version}
+                                                            </div>
+                                                        </td>
+                                                        <td className="py-2.5 pr-4 text-slate-300">
+                                                            {r.symbol} {r.timeframe}
+                                                        </td>
+                                                        <td className="py-2.5 pr-4">
+                                                            <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(r.status)}`}>
+                                                                {r.status}
+                                                            </span>
+                                                        </td>
+                                                        <td className="py-2.5 pr-4">{r.trade_count}</td>
+                                                        <td className={`py-2.5 pr-4 font-mono ${Number(r.net_profit) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                            {formatMoney(r.net_profit)}
+                                                        </td>
+                                                        <td className="py-2.5 pr-4 font-mono">{formatPct(r.max_drawdown_pct)}</td>
+                                                        <td className="py-2.5 pr-4 font-mono">{formatPct(r.win_rate_pct)}</td>
+                                                        <td className="py-2.5 font-mono text-slate-300">
+                                                            {formatMoney(r.out_of_sample_net_profit)}
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                )}
                             </section>
-                        ))}
-                    </div>
+                        </div>
+                    )}
 
-                    <footer className="mt-12 border-t border-slate-800 pt-6 text-sm text-slate-500">
-                        CONFLUENCE AI — Foundation Preview.
-                        No real market results or trading signals are displayed.
+                    {/* MARKET DATASETS TAB */}
+                    {activeTab === 'datasets' && (
+                        <div className="space-y-6">
+                            <div className="flex flex-wrap items-center justify-between gap-4">
+                                <div>
+                                    <h1 className="text-2xl font-bold">Market Datasets</h1>
+                                    <p className="text-sm text-slate-400">
+                                        Historical OHLCV Parquet datasets stored on E:\CONFLUENCE-DATA with SHA-256 provenance.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={handleMt5Sync}
+                                    className="rounded-lg border border-cyan-700 bg-cyan-950 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                                >
+                                    {busyAction === 'sync' ? 'Syncing MT5...' : 'Fetch 90d Historical Bars (Read-Only MT5)'}
+                                </button>
+                            </div>
+
+                            {datasets.length === 0 ? (
+                                <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
+                                    No market datasets registered in MariaDB yet. Click "Fetch 90d Historical Bars" above.
+                                </div>
+                            ) : (
+                                <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
+                                    <table className="w-full text-left text-xs">
+                                        <thead className="border-b border-slate-800 text-slate-400">
+                                            <tr>
+                                                <th className="p-3">Instrument</th>
+                                                <th className="p-3">Source</th>
+                                                <th className="p-3">Status</th>
+                                                <th className="p-3">Bars</th>
+                                                <th className="p-3">UTC Period</th>
+                                                <th className="p-3">Quality Audit</th>
+                                                <th className="p-3">SHA-256</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-800/70">
+                                            {datasets.map((d) => (
+                                                <tr key={d.uuid} className="hover:bg-slate-800/40">
+                                                    <td className="p-3 font-semibold text-slate-100">
+                                                        {d.symbol} <span className="text-cyan-400">{d.timeframe}</span>
+                                                    </td>
+                                                    <td className="p-3 uppercase text-slate-400">{d.source}</td>
+                                                    <td className="p-3">
+                                                        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(d.status)}`}>
+                                                            {d.status}
+                                                        </span>
+                                                    </td>
+                                                    <td className="p-3 font-mono">{d.bar_count.toLocaleString()}</td>
+                                                    <td className="p-3 text-slate-300">
+                                                        <div>{formatDate(d.period_start)}</div>
+                                                        <div className="text-slate-500">→ {formatDate(d.period_end)}</div>
+                                                    </td>
+                                                    <td className="p-3 text-slate-400">
+                                                        {d.validation ? (
+                                                            <>
+                                                                dup:{d.validation.duplicate_timestamp_count ?? 0} ·
+                                                                ohlcErr:{d.validation.invalid_ohlc_count ?? 0} ·
+                                                                gaps:{d.validation.unexpected_gap_count ?? 0}
+                                                            </>
+                                                        ) : (
+                                                            '—'
+                                                        )}
+                                                    </td>
+                                                    <td className="p-3 font-mono text-slate-500">{d.sha256_short ?? '—'}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {/* STRATEGIES TAB */}
+                    {activeTab === 'strategies' && (
+                        <div className="grid gap-6 lg:grid-cols-3">
+                            <section className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+                                <h2 className="text-lg font-semibold">Register Strategy Version</h2>
+                                <p className="mt-1 text-xs text-slate-400">
+                                    Evaluated versions are immutable. Submitting an existing strategy name automatically mints the next version.
+                                </p>
+                                <form onSubmit={handleCreateStrategy} className="mt-4 space-y-4">
+                                    <div>
+                                        <label className="block text-xs text-slate-400">Baseline Implementation</label>
+                                        <select
+                                            value={newStratName}
+                                            onChange={(e) => setNewStratName(e.target.value as typeof newStratName)}
+                                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                                        >
+                                            <option value="ma_crossover">ma_crossover (SMA Crossover)</option>
+                                            <option value="rsi_signal">rsi_signal (Wilder RSI)</option>
+                                            <option value="breakout">breakout (Donchian Channel)</option>
+                                            <option value="buy_and_hold">buy_and_hold (Passive Benchmark)</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-slate-400">Description</label>
+                                        <input
+                                            type="text"
+                                            value={newStratDesc}
+                                            onChange={(e) => setNewStratDesc(e.target.value)}
+                                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                                        />
+                                    </div>
+                                    {newStratName === 'ma_crossover' && (
+                                        <div className="grid grid-cols-2 gap-3">
+                                            <div>
+                                                <label className="block text-xs text-slate-400">Fast SMA</label>
+                                                <input
+                                                    type="number"
+                                                    min={2}
+                                                    value={paramFast}
+                                                    onChange={(e) => setParamFast(e.target.value)}
+                                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs text-slate-400">Slow SMA</label>
+                                                <input
+                                                    type="number"
+                                                    min={3}
+                                                    value={paramSlow}
+                                                    onChange={(e) => setParamSlow(e.target.value)}
+                                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                                                />
+                                            </div>
+                                        </div>
+                                    )}
+                                    <button
+                                        type="submit"
+                                        disabled={busyAction !== null}
+                                        className="w-full rounded-lg border border-cyan-700 bg-cyan-950 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                                    >
+                                        {busyAction === 'strategy' ? 'Saving Version...' : 'Create Strategy Version'}
+                                    </button>
+                                </form>
+                            </section>
+
+                            <section className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900 p-6">
+                                <h2 className="text-lg font-semibold">Versioned Strategy Catalog</h2>
+                                {strategies.length === 0 ? (
+                                    <p className="mt-4 text-sm text-slate-400">No strategies registered yet.</p>
+                                ) : (
+                                    <div className="mt-4 space-y-3">
+                                        {strategies.map((s) => (
+                                            <div key={s.uuid} className="rounded-lg border border-slate-800 bg-slate-950 p-4">
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                    <div className="font-semibold text-slate-100">
+                                                        {s.name}{' '}
+                                                        <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-cyan-300">
+                                                            v{s.version}
+                                                        </span>
+                                                    </div>
+                                                    <div className="flex items-center gap-2">
+                                                        <span className="text-xs text-slate-500">
+                                                            {s.experiments_count} experiment(s)
+                                                        </span>
+                                                        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(s.status)}`}>
+                                                            {s.status}
+                                                        </span>
+                                                    </div>
+                                                </div>
+                                                {s.description && (
+                                                    <p className="mt-1 text-xs text-slate-400">{s.description}</p>
+                                                )}
+                                                <pre className="mt-2 overflow-x-auto rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-300">
+                                                    {JSON.stringify(s.parameters)}
+                                                </pre>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </section>
+                        </div>
+                    )}
+
+                    {/* EXPERIMENTS TAB */}
+                    {activeTab === 'experiments' && (
+                        <div className="grid gap-6 lg:grid-cols-3">
+                            <section className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+                                <h2 className="text-lg font-semibold">Launch Reproducible Experiment</h2>
+                                <p className="mt-1 text-xs text-slate-400">
+                                    Executes deterministic next-bar-open simulation with chronological In-Sample / Out-of-Sample checks.
+                                </p>
+                                {validDatasets.length === 0 || activeStrategies.length === 0 ? (
+                                    <p className="mt-4 rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs text-amber-200">
+                                        Register at least one validated Market Dataset and one Strategy first.
+                                    </p>
+                                ) : (
+                                    <form onSubmit={handleRunExperiment} className="mt-4 space-y-3">
+                                        <div>
+                                            <label className="block text-xs text-slate-400">Experiment Name</label>
+                                            <input
+                                                type="text"
+                                                required
+                                                value={expName}
+                                                onChange={(e) => setExpName(e.target.value)}
+                                                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs text-slate-400">Market Dataset</label>
+                                            <select
+                                                value={selectedDataset || validDatasets[0]?.uuid}
+                                                onChange={(e) => setSelectedDataset(e.target.value)}
+                                                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                                            >
+                                                {validDatasets.map((d) => (
+                                                    <option key={d.uuid} value={d.uuid}>
+                                                        {d.symbol} {d.timeframe} ({d.bar_count} bars)
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs text-slate-400">Strategy Version</label>
+                                            <select
+                                                value={selectedStrategy || activeStrategies[0]?.uuid}
+                                                onChange={(e) => setSelectedStrategy(e.target.value)}
+                                                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                                            >
+                                                {activeStrategies.map((s) => (
+                                                    <option key={s.uuid} value={s.uuid}>
+                                                        {s.name} v{s.version}
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                        <div className="grid grid-cols-3 gap-2">
+                                            <div>
+                                                <label className="block text-xs text-slate-400">Equity ($)</label>
+                                                <input
+                                                    type="number"
+                                                    value={initialEquity}
+                                                    onChange={(e) => setInitialEquity(e.target.value)}
+                                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-sm"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs text-slate-400">Lots</label>
+                                                <input
+                                                    type="number"
+                                                    step="0.01"
+                                                    value={fixedLots}
+                                                    onChange={(e) => setFixedLots(e.target.value)}
+                                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-sm"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs text-slate-400">Seed</label>
+                                                <input
+                                                    type="number"
+                                                    value={randomSeed}
+                                                    onChange={(e) => setRandomSeed(e.target.value)}
+                                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-sm"
+                                                />
+                                            </div>
+                                        </div>
+                                        <button
+                                            type="submit"
+                                            disabled={busyAction !== null}
+                                            className="w-full rounded-lg border border-cyan-700 bg-cyan-950 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                                        >
+                                            {busyAction === 'experiment' ? 'Running Deterministic Backtest...' : 'Create & Run Backtest'}
+                                        </button>
+                                    </form>
+                                )}
+                            </section>
+
+                            <section className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900 p-6">
+                                <h2 className="text-lg font-semibold">Experiment Ledger</h2>
+                                {experiments.length === 0 ? (
+                                    <p className="mt-4 text-sm text-slate-400">No experiments recorded yet.</p>
+                                ) : (
+                                    <div className="mt-4 space-y-3">
+                                        {experiments.map((exp) => (
+                                            <div key={exp.uuid} className="rounded-lg border border-slate-800 bg-slate-950 p-4">
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                    <div>
+                                                        <div className="font-semibold text-slate-100">{exp.name}</div>
+                                                        <div className="text-xs text-slate-400">
+                                                            {exp.strategy ? `${exp.strategy.name} v${exp.strategy.version}` : '—'} ·{' '}
+                                                            {exp.dataset ? `${exp.dataset.symbol} ${exp.dataset.timeframe}` : '—'} · seed={exp.random_seed ?? 'none'}
+                                                        </div>
+                                                    </div>
+                                                    <div className="flex items-center gap-2">
+                                                        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(exp.status)}`}>
+                                                            {exp.status}
+                                                        </span>
+                                                        {exp.status === 'pending' && (
+                                                            <>
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={busyAction !== null}
+                                                                    onClick={() => handleRunPending(exp.uuid)}
+                                                                    className="rounded border border-cyan-700 bg-cyan-950 px-2.5 py-1 text-[11px] text-cyan-200 hover:bg-cyan-900"
+                                                                >
+                                                                    Run
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={busyAction !== null}
+                                                                    onClick={() => handleCancelExp(exp.uuid)}
+                                                                    className="rounded border border-amber-700 bg-amber-950 px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-900"
+                                                                >
+                                                                    Cancel
+                                                                </button>
+                                                            </>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                                {exp.latest_run && (
+                                                    <div className="mt-3 grid grid-cols-2 gap-2 border-t border-slate-800 pt-3 text-xs sm:grid-cols-5">
+                                                        <div>
+                                                            <span className="text-slate-500">Net Profit</span>
+                                                            <div className="font-mono font-semibold">{formatMoney(exp.latest_run.net_profit)}</div>
+                                                        </div>
+                                                        <div>
+                                                            <span className="text-slate-500">Max DD</span>
+                                                            <div className="font-mono">{formatPct(exp.latest_run.max_drawdown_pct)}</div>
+                                                        </div>
+                                                        <div>
+                                                            <span className="text-slate-500">Trades</span>
+                                                            <div className="font-mono">{exp.latest_run.trade_count}</div>
+                                                        </div>
+                                                        <div>
+                                                            <span className="text-slate-500">OOS Net</span>
+                                                            <div className="font-mono">{formatMoney(exp.latest_run.out_of_sample_net_profit)}</div>
+                                                        </div>
+                                                        <div>
+                                                            <span className="text-slate-500">Anti-Leak</span>
+                                                            <div className="font-mono">
+                                                                {exp.latest_run.anti_leakage_passed === true
+                                                                    ? 'PASS'
+                                                                    : exp.latest_run.anti_leakage_passed === false
+                                                                    ? 'FAIL'
+                                                                    : 'N/A'}
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </section>
+                        </div>
+                    )}
+
+                    {/* BACKTEST RESULTS TAB */}
+                    {activeTab === 'backtests' && (
+                        <div className="space-y-4">
+                            <div>
+                                <h1 className="text-2xl font-bold">Backtest Results</h1>
+                                <p className="text-sm text-slate-400">
+                                    Full historical simulation outcomes including unsuccessful runs (no cherry-picking). Historical performance never guarantees future returns.
+                                </p>
+                            </div>
+                            {backtestRuns.length === 0 ? (
+                                <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
+                                    No backtest runs stored yet.
+                                </div>
+                            ) : (
+                                <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
+                                    <table className="w-full text-left text-xs">
+                                        <thead className="border-b border-slate-800 text-slate-400">
+                                            <tr>
+                                                <th className="p-3">Strategy / Instrument</th>
+                                                <th className="p-3">Status</th>
+                                                <th className="p-3">Equity</th>
+                                                <th className="p-3">Net Profit</th>
+                                                <th className="p-3">Trades / Win%</th>
+                                                <th className="p-3">PF / MaxDD</th>
+                                                <th className="p-3">In-Sample vs OOS</th>
+                                                <th className="p-3">OOS B&amp;H</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-800/70">
+                                            {backtestRuns.map((r) => (
+                                                <tr key={r.uuid} className="hover:bg-slate-800/40">
+                                                    <td className="p-3">
+                                                        <div className="font-semibold text-slate-100">
+                                                            {r.strategy_name} v{r.strategy_version}
+                                                        </div>
+                                                        <div className="text-slate-400">
+                                                            {r.symbol} {r.timeframe} · eng {r.engine_version ?? '—'}
+                                                        </div>
+                                                        {r.risk_halted && (
+                                                            <span className="mt-1 inline-block rounded bg-amber-950 px-1.5 py-0.5 text-[10px] text-amber-300 border border-amber-800">
+                                                                RISK HALT TRIGGERED
+                                                            </span>
+                                                        )}
+                                                    </td>
+                                                    <td className="p-3">
+                                                        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(r.status)}`}>
+                                                            {r.status}
+                                                        </span>
+                                                    </td>
+                                                    <td className="p-3 font-mono">
+                                                        {r.initial_equity ? `$${Number(r.initial_equity).toFixed(0)} → $${Number(r.final_equity).toFixed(2)}` : 'N/A'}
+                                                    </td>
+                                                    <td className={`p-3 font-mono font-semibold ${Number(r.net_profit) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                        {formatMoney(r.net_profit)}
+                                                    </td>
+                                                    <td className="p-3 font-mono">
+                                                        {r.trade_count} / {formatPct(r.win_rate_pct)}
+                                                    </td>
+                                                    <td className="p-3 font-mono">
+                                                        {r.profit_factor !== null ? Number(r.profit_factor).toFixed(3) : 'N/A'} / {formatPct(r.max_drawdown_pct)}
+                                                    </td>
+                                                    <td className="p-3 font-mono">
+                                                        <div>IS: {formatMoney(r.in_sample_net_profit)}</div>
+                                                        <div>OOS: {formatMoney(r.out_of_sample_net_profit)}</div>
+                                                    </td>
+                                                    <td className="p-3 font-mono text-slate-300">
+                                                        {formatMoney(r.benchmark_oos_net_profit)}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {/* RESEARCH AGENTS TAB */}
+                    {activeTab === 'agents' && (
+                        <div className="space-y-4">
+                            <div>
+                                <h1 className="text-2xl font-bold">Research Agents</h1>
+                                <p className="text-sm text-slate-400">
+                                    Modular multi-agent roster with local deterministic fallbacks and optional environment-configured NVIDIA NIM provider.
+                                </p>
+                            </div>
+                            {agents.length === 0 ? (
+                                <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
+                                    No research agents registered yet.
+                                </div>
+                            ) : (
+                                <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+                                    {agents.map((a) => (
+                                        <div key={a.uuid} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <h3 className="font-semibold text-slate-100">{a.name}</h3>
+                                                <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(a.status)}`}>
+                                                    {a.status}
+                                                </span>
+                                            </div>
+                                            <p className="mt-1 text-xs uppercase tracking-wider text-cyan-400">
+                                                {a.role.replace(/_/g, ' ')}
+                                            </p>
+                                            <div className="mt-4 space-y-1 text-xs text-slate-400">
+                                                <div>Provider: <span className="text-slate-200">{a.provider ?? 'local_deterministic'}</span></div>
+                                                <div>Model: <span className="text-slate-200">{a.model ?? 'deterministic-v1'}</span></div>
+                                                <div>Last active: <span className="text-slate-300">{formatDate(a.last_active_at)}</span></div>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {/* RESEARCH MEMORY TAB */}
+                    {activeTab === 'memory' && (
+                        <div className="space-y-4">
+                            <div>
+                                <h1 className="text-2xl font-bold">Persistent Research Memory</h1>
+                                <p className="text-sm text-slate-400">
+                                    Evidence ledger stored on E:\CONFLUENCE-DATA\research_memory. Every entry explicitly distinguishes historical facts, AI hypotheses, backtest results, and reviewer findings.
+                                </p>
+                            </div>
+                            {researchMemory.length === 0 ? (
+                                <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
+                                    No persistent research memory records stored yet. Run the AI research workflow to record hypotheses and reviewer findings.
+                                </div>
+                            ) : (
+                                <div className="space-y-3">
+                                    {researchMemory.map((m, idx) => (
+                                        <div key={m.entry_id ?? idx} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <div className="flex items-center gap-2">
+                                                    <span className="rounded border border-cyan-800 bg-cyan-950 px-2 py-0.5 text-[11px] text-cyan-300">
+                                                        {m.epistemic_label ?? 'hypothesis'}
+                                                    </span>
+                                                    <span className="text-xs font-semibold text-slate-200">{m.agent ?? 'system'}</span>
+                                                    <span className="text-xs text-slate-500">· {m.category ?? 'note'}</span>
+                                                </div>
+                                                <span className="text-xs text-slate-500">{formatDate(m.timestamp_utc)}</span>
+                                            </div>
+                                            <p className="mt-2 text-sm text-slate-200">{m.summary}</p>
+                                            {m.confidence !== null && m.confidence !== undefined && (
+                                                <p className="mt-1 text-xs text-slate-400">
+                                                    Stated confidence: {(m.confidence * 100).toFixed(0)}% (not a guarantee of future performance)
+                                                </p>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {/* AUDIT ACTIVITY TAB */}
+                    {activeTab === 'audit' && (
+                        <div className="space-y-4">
+                            <div>
+                                <h1 className="text-2xl font-bold">Audit Activity</h1>
+                                <p className="text-sm text-slate-400">
+                                    Chronological immutable event log across datasets, strategies, experiments, backtests, and research agents.
+                                </p>
+                            </div>
+                            {auditEvents.length === 0 ? (
+                                <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
+                                    No audit events recorded yet.
+                                </div>
+                            ) : (
+                                <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
+                                    <table className="w-full text-left text-xs">
+                                        <thead className="border-b border-slate-800 text-slate-400">
+                                            <tr>
+                                                <th className="p-3">Time (UTC)</th>
+                                                <th className="p-3">Event</th>
+                                                <th className="p-3">Severity</th>
+                                                <th className="p-3">Subject</th>
+                                                <th className="p-3">Context</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-800/70">
+                                            {auditEvents.map((ev) => (
+                                                <tr key={ev.uuid} className="hover:bg-slate-800/40">
+                                                    <td className="p-3 whitespace-nowrap text-slate-400">{formatDate(ev.occurred_at)}</td>
+                                                    <td className="p-3 font-mono text-cyan-300">{ev.event_type}</td>
+                                                    <td className="p-3">
+                                                        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(ev.severity === 'info' ? 'active' : ev.severity)}`}>
+                                                            {ev.severity}
+                                                        </span>
+                                                    </td>
+                                                    <td className="p-3 text-slate-300">
+                                                        {ev.subject_type ?? '—'} {ev.subject_identifier ? `(${ev.subject_identifier.slice(0, 8)})` : ''}
+                                                    </td>
+                                                    <td className="p-3 font-mono text-[11px] text-slate-400 max-w-md truncate">
+                                                        {JSON.stringify(ev.context)}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {/* SYSTEM HEALTH TAB */}
+                    {activeTab === 'health' && (
+                        <div className="space-y-4">
+                            <div>
+                                <h1 className="text-2xl font-bold">System Health &amp; Safety Invariants</h1>
+                                <p className="text-sm text-slate-400">
+                                    Live runtime verification without exposing credentials or secrets. Checked: {formatDate(systemHealth.checked_at_utc)}
+                                </p>
+                            </div>
+                            <div className="grid gap-4 md:grid-cols-2">
+                                {[
+                                    ['Research-Only Invariant (V1)', systemHealth.research_only ? 'ENFORCED (Simulation Only)' : 'VIOLATION', systemHealth.research_only],
+                                    ['Broker Live Order Execution', systemHealth.live_trading_enabled ? 'ENABLED' : 'DISABLED', !systemHealth.live_trading_enabled],
+                                    [`Database (${systemHealth.database_driver})`, systemHealth.database_connected ? 'Connected' : 'Disconnected', systemHealth.database_connected],
+                                    [`Research Data Storage (${systemHealth.data_root})`, systemHealth.storage_accessible ? 'Accessible & Writable' : 'Unavailable', systemHealth.storage_accessible],
+                                    ['Python Project Virtualenv (.venv)', systemHealth.python_venv_available ? 'Ready' : 'Not Detected', systemHealth.python_venv_available],
+                                    ['NVIDIA NIM Optional Provider', systemHealth.nvidia_nim_enabled ? (systemHealth.nvidia_nim_key_configured ? 'Enabled (Env Key Present)' : 'Enabled (No Key — Local Fallback)') : 'Disabled (Deterministic Local Mode)', true],
+                                ].map(([title, status, ok]) => (
+                                    <div key={String(title)} className="rounded-xl border border-slate-800 bg-slate-900 p-5 flex items-center justify-between gap-4">
+                                        <div>
+                                            <div className="text-sm font-semibold text-slate-100">{title}</div>
+                                            <div className="mt-1 text-xs text-slate-400">{status}</div>
+                                        </div>
+                                        <span className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${ok ? 'border-emerald-700 bg-emerald-950 text-emerald-300' : 'border-rose-700 bg-rose-950 text-rose-300'}`}>
+                                            {ok ? 'OK' : 'CHECK'}
+                                        </span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    <footer className="mt-12 border-t border-slate-800 pt-6 text-xs text-slate-500 flex flex-wrap justify-between gap-2">
+                        <span>
+                            CONFLUENCE AI — Historical Research &amp; Simulation Platform (V1). Live trading is permanently disabled.
+                        </span>
+                        <span>
+                            Past backtested results do not guarantee future market returns.
+                        </span>
                     </footer>
                 </main>
             </div>
