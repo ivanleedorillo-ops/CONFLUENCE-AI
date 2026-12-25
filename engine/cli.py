@@ -10,6 +10,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from agents.memory import ResearchMemoryStore
+from agents.roles import ResearchCoordinatorAgent
 from backtesting import ENGINE_VERSION
 from backtesting.models import BacktestConfig, CostModel, RiskConfig
 from backtesting.simulator import DeterministicBacktester
@@ -72,6 +74,13 @@ def main(argv: list[str] | None = None) -> int:
     bt.add_argument("--run-id", default=None)
     bt.add_argument("--with-validation", action="store_true")
     bt.add_argument("--save-artifacts", action="store_true")
+
+    rc = sub.add_parser("run-research-cycle", help="Run the 5-agent local deterministic research cycle and persist memory.")
+    rc.add_argument("--dataset-path", required=True)
+    rc.add_argument("--symbol", required=True)
+    rc.add_argument("--timeframe", required=True)
+    rc.add_argument("--experiment-id", default=None)
+    rc.add_argument("--seed", type=int, default=42)
 
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
@@ -190,6 +199,20 @@ def main(argv: list[str] | None = None) -> int:
                 "validation": validation_bundle,
             }
         )
+
+    if args.command == "run-research-cycle":
+        df = storage.read_parquet(Path(args.dataset_path))
+        memory = ResearchMemoryStore(storage)
+        coordinator = ResearchCoordinatorAgent(memory=memory)
+        output = coordinator.run_cycle(
+            df,
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+            dataset_ref=str(args.dataset_path),
+            experiment_id=args.experiment_id,
+            seed=args.seed,
+        )
+        return _emit({"ok": True, "engine_version": ENGINE_VERSION, **output})
 
     return 1
 
