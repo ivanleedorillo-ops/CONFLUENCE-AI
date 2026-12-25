@@ -1,4 +1,4 @@
-"""Command-line entry point for the CONFLUENCE AI Python research engine."""
+"""Command-line entry point for the CONFLUENCE AI Python research engine (V1.1 + V1.2)."""
 
 from __future__ import annotations
 
@@ -7,11 +7,18 @@ import base64
 import json
 import sys
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from agents.memory import ResearchMemoryStore
+from agents.providers.nvidia_nim import (
+    SUPPORTED_NVIDIA_MODELS,
+    NvidiaNimConfig,
+    NvidiaNimProvider,
+)
 from agents.roles import ResearchCoordinatorAgent
+from agents.worker import BackgroundResearchWorker
 from backtesting import ENGINE_VERSION
 from backtesting.models import BacktestConfig, CostModel, RiskConfig
 from backtesting.simulator import DeterministicBacktester
@@ -75,12 +82,48 @@ def main(argv: list[str] | None = None) -> int:
     bt.add_argument("--with-validation", action="store_true")
     bt.add_argument("--save-artifacts", action="store_true")
 
-    rc = sub.add_parser("run-research-cycle", help="Run the 5-agent local deterministic research cycle and persist memory.")
+    rc = sub.add_parser("run-research-cycle", help="Run the 5-agent collaborative research cycle and persist memory.")
     rc.add_argument("--dataset-path", required=True)
     rc.add_argument("--symbol", required=True)
     rc.add_argument("--timeframe", required=True)
     rc.add_argument("--experiment-id", default=None)
     rc.add_argument("--seed", type=int, default=42)
+    rc.add_argument("--provider", choices=["local_deterministic", "nvidia_nim"], default="local_deterministic")
+    rc.add_argument("--model", default=None)
+    rc.add_argument("--strategy-override", default=None)
+    rc.add_argument("--initial-equity", type=float, default=10000.0)
+    rc.add_argument("--fixed-lots", type=float, default=0.10)
+    rc.add_argument("--max-rounds", type=int, default=1)
+    rc.add_argument("--max-api-requests", type=int, default=8)
+    rc.add_argument("--token-budget", type=int, default=16000)
+    rc.add_argument("--approve-external", action="store_true")
+    rc.add_argument("--save-artifacts", action="store_true")
+
+    tn = sub.add_parser("test-nvidia", help="Validate NVIDIA NIM configuration and optionally run a minimal ping.")
+    tn.add_argument("--model", default=None)
+    tn.add_argument("--approve-external", action="store_true")
+
+    sub.add_parser("worker-status", help="Inspect optional background research worker state and queue.")
+
+    wc = sub.add_parser("worker-control", help="Enable, pause, or stop the optional background worker.")
+    wc.add_argument("--action", required=True, choices=["enable", "pause", "stop"])
+    wc.add_argument("--max-experiments", type=int, default=None)
+    wc.add_argument("--max-requests", type=int, default=None)
+    wc.add_argument("--daily-budget", type=int, default=None)
+    wc.add_argument("--token-budget", type=int, default=None)
+    wc.add_argument("--schedule-seconds", type=int, default=None)
+
+    we = sub.add_parser("worker-enqueue", help="Enqueue an approved historical research job into the bounded queue.")
+    we.add_argument("--dataset-path", required=True)
+    we.add_argument("--symbol", required=True)
+    we.add_argument("--timeframe", required=True)
+    we.add_argument("--strategy-override", default=None)
+    we.add_argument("--provider", choices=["local_deterministic", "nvidia_nim"], default="local_deterministic")
+    we.add_argument("--model", default=None)
+    we.add_argument("--seed", type=int, default=42)
+    we.add_argument("--max-rounds", type=int, default=1)
+
+    sub.add_parser("worker-tick", help="Process at most one approved queued research job if worker is enabled.")
 
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
@@ -92,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
             mt5_diag = MT5ReadOnlyAdapter().diagnostics(symbols=tuple(args.symbols))
         except Exception as exc:  # noqa: BLE001
             mt5_diag = {"connected": False, "read_only_enforced": True, "trading_enabled": False, "error": str(exc)}
+        nim_cfg = NvidiaNimConfig.from_env(allow_external_transmission=False)
+        nim = NvidiaNimProvider(config=nim_cfg, storage=storage)
         return _emit(
             {
                 "ok": True,
@@ -100,6 +145,12 @@ def main(argv: list[str] | None = None) -> int:
                 "data_root": str(storage.root),
                 "data_root_accessible": storage_ok,
                 "mt5": mt5_diag,
+                "nvidia_nim": {
+                    "enabled": nim_cfg.enabled,
+                    "api_key_configured": nim.has_api_key(),
+                    "model": nim_cfg.model,
+                    "supported_models": list(SUPPORTED_NVIDIA_MODELS),
+                },
             }
         )
 
@@ -110,13 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         for sym in args.symbols:
             for tf in args.timeframes:
                 try:
-                    manifest = sync_mt5_dataset(
-                        symbol=sym,
-                        timeframe=tf,
-                        days=args.days,
-                        config=cfg,
-                        adapter=adapter,
-                    )
+                    manifest = sync_mt5_dataset(symbol=sym, timeframe=tf, days=args.days, config=cfg, adapter=adapter)
                     results.append(manifest)
                 except Exception as exc:  # noqa: BLE001
                     errors.append({"symbol": sym, "timeframe": tf, "error": str(exc)})
@@ -140,9 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         df = storage.read_parquet(Path(args.dataset_path))
         spec = get_instrument_spec(args.symbol)
         raw_params = (
-            base64.b64decode(args.params_b64).decode("utf-8")
-            if args.params_b64
-            else args.params_json
+            base64.b64decode(args.params_b64).decode("utf-8") if args.params_b64 else args.params_json
         )
         params = json.loads(raw_params)
         if not isinstance(params, dict):
@@ -155,10 +198,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.commission if args.commission is not None else spec.commission_per_lot_round_turn
             ),
         )
-        risk_cfg = RiskConfig(
-            initial_equity=args.initial_equity,
-            fixed_lots=args.fixed_lots,
-        )
+        risk_cfg = RiskConfig(initial_equity=args.initial_equity, fixed_lots=args.fixed_lots)
         bt_cfg = BacktestConfig(
             symbol=spec.symbol,
             timeframe=args.timeframe.upper(),
@@ -200,10 +240,28 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
 
+    if args.command == "test-nvidia":
+        nim_cfg = NvidiaNimConfig.from_env(
+            allow_external_transmission=bool(args.approve_external),
+            model_override=args.model,
+        )
+        nim = NvidiaNimProvider(config=nim_cfg, storage=storage)
+        res = nim.test_connection(model=args.model, allow_external_transmission=bool(args.approve_external))
+        return _emit(res, exit_code=0 if res.get("ok") else 0)
+
     if args.command == "run-research-cycle":
         df = storage.read_parquet(Path(args.dataset_path))
         memory = ResearchMemoryStore(storage)
-        coordinator = ResearchCoordinatorAgent(memory=memory)
+        nim_cfg = NvidiaNimConfig.from_env(
+            allow_external_transmission=bool(args.approve_external),
+            model_override=args.model,
+            max_requests_per_cycle=args.max_api_requests,
+            token_budget_per_cycle=args.token_budget,
+        )
+        if args.provider == "nvidia_nim" and args.approve_external:
+            nim_cfg.enabled = True
+        nim = NvidiaNimProvider(config=nim_cfg, storage=storage, rng_seed=args.seed)
+        coordinator = ResearchCoordinatorAgent(memory=memory, nim_provider=nim)
         output = coordinator.run_cycle(
             df,
             symbol=args.symbol,
@@ -211,8 +269,51 @@ def main(argv: list[str] | None = None) -> int:
             dataset_ref=str(args.dataset_path),
             experiment_id=args.experiment_id,
             seed=args.seed,
+            requested_provider=args.provider,
+            model_override=args.model,
+            strategy_override=args.strategy_override,
+            initial_equity=args.initial_equity,
+            fixed_lots=args.fixed_lots,
+            max_rounds=args.max_rounds,
+            storage=storage,
+            save_artifacts=bool(args.save_artifacts),
         )
         return _emit({"ok": True, "engine_version": ENGINE_VERSION, **output})
+
+    if args.command == "worker-status":
+        worker = BackgroundResearchWorker(storage)
+        return _emit({"ok": True, **worker.status_snapshot()})
+
+    if args.command == "worker-control":
+        worker = BackgroundResearchWorker(storage)
+        st = worker.control(
+            args.action,
+            max_experiments_per_session=args.max_experiments,
+            max_requests_per_experiment=args.max_requests,
+            daily_request_budget=args.daily_budget,
+            token_budget=args.token_budget,
+            schedule_interval_seconds=args.schedule_seconds,
+        )
+        return _emit({"ok": True, "state": asdict(st)})
+
+    if args.command == "worker-enqueue":
+        worker = BackgroundResearchWorker(storage)
+        job = worker.enqueue(
+            dataset_path=args.dataset_path,
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+            strategy_override=args.strategy_override,
+            requested_provider=args.provider,
+            model_override=args.model,
+            random_seed=args.seed,
+            max_rounds=args.max_rounds,
+        )
+        return _emit({"ok": True, "job": asdict(job)})
+
+    if args.command == "worker-tick":
+        worker = BackgroundResearchWorker(storage)
+        res = worker.process_one()
+        return _emit({"ok": True, **res})
 
     return 1
 

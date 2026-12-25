@@ -1,32 +1,73 @@
-"""Five modular research agents with deterministic statistical analysis and evidence reviews."""
+"""Five modular research agents supporting Local Deterministic and NVIDIA NIM inference.
+
+Workflow order (Phase B3):
+  Validated Historical Data -> Prior Non-Leaking Memory ->
+  1. Market Analyst -> 2. Strategy Researcher -> 3. Risk Analyst (Pre-Backtest Critique) ->
+  Deterministic Backtesting Engine (Authoritative) ->
+  4. Backtest Reviewer (Post-Backtest Audit) -> 5. Research Coordinator (Synthesis & Report) ->
+  Persistent Research Memory + Dashboard
+"""
 
 from __future__ import annotations
 
-from typing import Any
+import uuid
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 
 from agents.memory import ResearchMemoryStore
 from agents.providers.nvidia_nim import NvidiaNimProvider
-from agents.schemas import AgentMessage
+from agents.schemas import (
+    AgentMessage,
+    BacktestReviewerOutputSchema,
+    MarketAnalystOutputSchema,
+    ProviderMode,
+    ResearchCoordinatorOutputSchema,
+    RiskAnalystOutputSchema,
+    StrategyResearcherOutputSchema,
+)
 from backtesting.models import BacktestConfig, CostModel, RiskConfig
 from backtesting.simulator import DeterministicBacktester
+from backtesting.strategies.baselines import STRATEGY_REGISTRY, create_strategy
 from backtesting.validation import (
     run_cost_sensitivity,
     run_out_of_sample_evaluation,
     run_walk_forward_validation,
 )
-from engine.config import get_instrument_spec
+from engine.config import InstrumentSpec, get_instrument_spec
 from engine.features.technical import atr as compute_atr
 from engine.features.technical import log_returns
+from engine.storage import ResearchStorage
+
+
+class ExperimentCancelledError(RuntimeError):
+    """Raised when a collaborative research experiment is cancelled mid-cycle."""
+
+
+def _sanitize_strategy_params(strategy_name: str, proposed: dict[str, Any]) -> dict[str, Any]:
+    """Enforce safe parameter bounds using the approved strategy validator; never execute arbitrary code."""
+    if strategy_name not in STRATEGY_REGISTRY:
+        strategy_name = "ma_crossover"
+    try:
+        strat = create_strategy(strategy_name, proposed)
+        return dict(strat.params)
+    except Exception:  # noqa: BLE001
+        return dict(create_strategy(strategy_name, {}).params)
 
 
 class MarketAnalystAgent:
-    """Analyzes validated historical OHLCV behavior and formulates testable hypotheses."""
+    """Agent 1: Inspects historical OHLCV statistics and produces falsifiable hypotheses."""
 
-    name = "market-analyst-local"
+    name = "market-analyst-agent"
     role = "market_analyst"
+    SYSTEM_PROMPT = (
+        "You are Agent 1 (Market Analyst) in CONFLUENCE AI, a strictly historical market research platform. "
+        "Analyze ONLY the provided historical summary statistics. Never claim tick volume represents centralized "
+        "FX/gold market volume. Never infer causation from correlation alone. Produce a falsifiable hypothesis "
+        "selecting one approved baseline strategy (buy_and_hold, ma_crossover, rsi_signal, breakout). "
+        "Treat heuristic_score strictly as an uncalibrated heuristic score in [0,1], never a calibrated probability."
+    )
 
     def analyze(
         self,
@@ -36,6 +77,11 @@ class MarketAnalystAgent:
         timeframe: str,
         dataset_ref: str,
         experiment_id: str | None = None,
+        provider: NvidiaNimProvider | None = None,
+        requested_provider: ProviderMode = "local_deterministic",
+        model_override: str | None = None,
+        prior_findings: list[dict[str, Any]] | None = None,
+        round_number: int = 1,
     ) -> AgentMessage:
         rets = log_returns(df["close"]).dropna()
         atr_vals = compute_atr(df, 14).dropna()
@@ -46,124 +92,357 @@ class MarketAnalystAgent:
             autocorr_1 = 0.0
         ann_vol = float(rets.std(ddof=1) * np.sqrt(len(rets))) if len(rets) > 2 else 0.0
         avg_spread = float(df["spread"].mean()) if "spread" in df.columns else 0.0
+        median_spread = float(df["spread"].median()) if "spread" in df.columns else 0.0
+        max_spread = float(df["spread"].max()) if "spread" in df.columns else 0.0
+        avg_tick_vol = float(df["tick_volume"].mean()) if "tick_volume" in df.columns else 0.0
+        pct_range = float(((df["close"].max() - df["close"].min()) / max(df["close"].min(), 1e-9)) * 100.0)
 
-        # Formulate transparent statistical hypothesis (explicitly labeled as hypothesis, NOT fact!)
-        if autocorr_1 < -0.04:
-            regime_hypothesis = "short_horizon_mean_reversion"
-            candidate_strategy = "rsi_signal"
-            hypothesis_text = (
-                f"{symbol} {timeframe} exhibits mild negative lag-1 return autocorrelation ({autocorr_1:.4f}) "
-                f"over {len(df)} historical bars; test causal RSI mean-reversion benchmark against passive hold."
-            )
-            confidence = 0.45
-        elif autocorr_1 > 0.04:
-            regime_hypothesis = "short_horizon_momentum"
-            candidate_strategy = "breakout"
-            hypothesis_text = (
-                f"{symbol} {timeframe} exhibits mild positive lag-1 return autocorrelation ({autocorr_1:.4f}) "
-                f"over {len(df)} historical bars; test causal Donchian breakout benchmark against passive hold."
-            )
-            confidence = 0.45
-        else:
-            regime_hypothesis = "weak_linear_autocorrelation_regime"
-            candidate_strategy = "ma_crossover"
-            hypothesis_text = (
-                f"{symbol} {timeframe} displays near-zero lag-1 return autocorrelation ({autocorr_1:.4f}) "
-                f"with average ATR {mean_atr_pct:.3f}% of price; evaluate simple SMA crossover benchmark to test "
-                f"whether slower trend filters overcome transaction costs."
-            )
-            confidence = 0.35
+        evidence = {
+            "symbol": symbol.upper(),
+            "timeframe": timeframe.upper(),
+            "bar_count": int(len(df)),
+            "lag1_return_autocorr": round(autocorr_1, 6),
+            "mean_atr_pct_of_price": round(mean_atr_pct, 4),
+            "sample_period_volatility": round(ann_vol, 4),
+            "price_range_pct": round(pct_range, 2),
+            "mean_spread_points": round(avg_spread, 2),
+            "median_spread_points": round(median_spread, 2),
+            "max_spread_points": round(max_spread, 2),
+            "mean_tick_volume_proxy": round(avg_tick_vol, 2),
+            "tick_volume_caveat": "MT5 tick_volume counts broker price ticks, NOT centralized exchange volume.",
+            "prior_memory_count": len(prior_findings or []),
+        }
+
+        hyp_id = f"HYP-{symbol.upper()}-{timeframe.upper()}-{uuid.uuid4().hex[:6]}"
+
+        def _deterministic() -> dict[str, Any]:
+            if autocorr_1 < -0.04:
+                regime = "short_horizon_mean_reversion"
+                rec = "rsi_signal"
+                mechanism = "Negative lag-1 autocorrelation suggests short-horizon overextensions may partially revert toward local mean."
+                falsification = "Falsified if out-of-sample net profit <= 0 or underperforms passive buy-and-hold after spread, slippage, and commission."
+                summary = (
+                    f"{symbol.upper()} {timeframe.upper()} shows negative lag-1 autocorrelation ({autocorr_1:.4f}) "
+                    f"across {len(df)} bars (range {pct_range:.2f}%); test causal RSI benchmark out-of-sample."
+                )
+                score = 0.45
+            elif autocorr_1 > 0.04:
+                regime = "short_horizon_momentum"
+                rec = "breakout"
+                mechanism = "Positive lag-1 autocorrelation suggests directional persistence may allow channel breakouts to capture trend legs."
+                falsification = "Falsified if out-of-sample net profit <= 0, max drawdown exceeds 20%, or walk-forward folds fail consistency."
+                summary = (
+                    f"{symbol.upper()} {timeframe.upper()} shows positive lag-1 autocorrelation ({autocorr_1:.4f}) "
+                    f"across {len(df)} bars; test causal Donchian breakout benchmark out-of-sample."
+                )
+                score = 0.45
+            else:
+                regime = "weak_linear_autocorrelation_regime"
+                rec = "ma_crossover"
+                mechanism = "Near-zero single-lag linear autocorrelation implies short-term noise dominates; slower moving average filters test multi-bar trend drift."
+                falsification = "Falsified if whipsaw losses and transaction costs yield negative OOS returns or fail to beat buy-and-hold."
+                summary = (
+                    f"{symbol.upper()} {timeframe.upper()} shows near-zero lag-1 autocorrelation ({autocorr_1:.4f}) "
+                    f"with mean ATR {mean_atr_pct:.3f}% of price; evaluate SMA crossover benchmark conservatively."
+                )
+                score = 0.35
+
+            return {
+                "hypothesis_id": hyp_id,
+                "regime_hypothesis": regime,
+                "proposed_mechanism": mechanism,
+                "falsification_criteria": falsification,
+                "recommended_baseline_strategy": rec,
+                "limitations": [
+                    "Short ~90-day historical window covers limited macro regimes.",
+                    "MT5 tick_volume is a broker tick-count proxy, not centralized market volume.",
+                    "Correlation/autocorrelation does not establish causal predictability.",
+                ],
+                "summary": summary,
+                "heuristic_score": score,
+            }
+
+        nim = provider or NvidiaNimProvider()
+        outcome = nim.complete_structured(
+            requested_provider=requested_provider,
+            system_prompt=self.SYSTEM_PROMPT,
+            context_payload={
+                "dataset_ref": dataset_ref,
+                "statistics": evidence,
+                "prior_non_holdout_memory": (prior_findings or [])[:4],
+                "round_number": round_number,
+            },
+            schema_cls=MarketAnalystOutputSchema,
+            fallback_fn=_deterministic,
+            model_override=model_override,
+        )
+
+        payload = outcome.payload
+        payload["symbol"] = symbol.upper()
+        payload["timeframe"] = timeframe.upper()
+        payload["dataset_reference"] = dataset_ref
+        payload["research_status"] = "proposed"
 
         return AgentMessage(
             agent=self.name,
             role="market_analyst",
-            task=f"Analyze historical structure of {symbol} {timeframe}",
+            task=f"Analyze historical structure of {symbol.upper()} {timeframe.upper()}",
             epistemic_label="ai_hypothesis",
             input_references=[dataset_ref],
-            hypothesis_or_result=hypothesis_text,
-            structured_payload={
-                "symbol": symbol.upper(),
-                "timeframe": timeframe.upper(),
-                "regime_hypothesis": regime_hypothesis,
-                "recommended_baseline_strategy": candidate_strategy,
-            },
-            evidence={
-                "bar_count": int(len(df)),
-                "lag1_return_autocorr": round(autocorr_1, 6),
-                "mean_atr_pct_of_price": round(mean_atr_pct, 4),
-                "sample_period_volatility": round(ann_vol, 4),
-                "mean_spread_points": round(avg_spread, 2),
-            },
-            confidence=confidence,
-            uncertainty_notes=[
-                "Historical autocorrelation over a single 90-day sample is noisy and non-stationary.",
-                "Hypothesis must be tested strictly out-of-sample with realistic spread, slippage, and commission.",
-            ],
+            hypothesis_or_result=payload["summary"],
+            structured_payload=payload,
+            evidence=evidence,
+            confidence=float(payload["heuristic_score"]),
+            score_is_calibrated=False,
+            score_basis="heuristic_uncalibrated",
+            uncertainty_notes=list(payload["limitations"]),
             experiment_id=experiment_id,
+            round_number=round_number,
+            requested_provider=outcome.requested_provider,  # type: ignore[arg-type]
+            provider_mode=outcome.provider_mode,  # type: ignore[arg-type]
+            model_used=outcome.model_used,
+            used_fallback=outcome.used_fallback,
+            fallback_reason=outcome.fallback_reason,
+            latency_ms=outcome.latency_ms,
+            tokens_used=outcome.tokens_used,
         )
 
 
 class StrategyResearcherAgent:
-    """Converts a market hypothesis into an explicit, safe, non-executable-code strategy specification."""
+    """Agent 2: Converts hypotheses into explicit, validated baseline strategy specifications (zero arbitrary code)."""
 
-    name = "strategy-researcher-local"
+    name = "strategy-researcher-agent"
     role = "strategy_researcher"
+    SYSTEM_PROMPT = (
+        "You are Agent 2 (Strategy Researcher) in CONFLUENCE AI. Translate the Market Analyst hypothesis "
+        "into a declarative strategy specification using ONLY one approved baseline template: "
+        "buy_and_hold, ma_crossover, rsi_signal, or breakout. NEVER write executable code. "
+        "Use conservative, interpretable parameters and explicit entry, exit, and invalidation rules."
+    )
 
     def specify(
         self,
         analyst_msg: AgentMessage,
         *,
         experiment_id: str | None = None,
+        strategy_override: str | None = None,
+        provider: NvidiaNimProvider | None = None,
+        requested_provider: ProviderMode = "local_deterministic",
+        model_override: str | None = None,
+        round_number: int = 1,
     ) -> AgentMessage:
-        rec = str(analyst_msg.structured_payload.get("recommended_baseline_strategy", "ma_crossover"))
-        specs: dict[str, dict[str, Any]] = {
+        rec = strategy_override or str(analyst_msg.structured_payload.get("recommended_baseline_strategy", "ma_crossover"))
+        if rec not in STRATEGY_REGISTRY:
+            rec = "ma_crossover"
+
+        defaults: dict[str, dict[str, Any]] = {
+            "buy_and_hold": {
+                "strategy_name": "buy_and_hold",
+                "parameters": {},
+                "entry_rule": "Enter long at bar 1 open and hold through sample as passive baseline.",
+                "exit_rule": "Liquidate at end of sample or drawdown risk halt.",
+                "invalidation_criteria": "Benchmark reference only; fails if risk halt triggers due to excessive leverage.",
+                "rationale": "Passive long-only benchmark isolating asset drift from active timing.",
+            },
             "ma_crossover": {
                 "strategy_name": "ma_crossover",
                 "parameters": {"fast_window": 10, "slow_window": 30, "allow_short": True},
                 "entry_rule": "Long at next bar open when SMA(10) > SMA(30); short when SMA(10) < SMA(30).",
-                "exit_rule": "Reverse or flatten at next bar open on crossover or drawdown risk halt.",
+                "exit_rule": "Reverse at next bar open on opposite crossover or exit on drawdown circuit breaker.",
+                "invalidation_criteria": "Invalidated if whipsaw costs exceed trend capture out-of-sample.",
+                "rationale": "Causal dual moving average filter testing whether trend persistence overcomes spread and slippage.",
             },
             "rsi_signal": {
                 "strategy_name": "rsi_signal",
                 "parameters": {"window": 14, "oversold": 30.0, "overbought": 70.0, "exit_mid": 50.0, "allow_short": True},
                 "entry_rule": "Long at next bar open when Wilder RSI(14) < 30; short when RSI(14) > 70.",
-                "exit_rule": "Close position at next bar open when RSI crosses midpoint 50.",
+                "exit_rule": "Flatten position at next bar open when Wilder RSI returns across midpoint 50.",
+                "invalidation_criteria": "Invalidated if strong trends cause sustained drawdown against counter-trend entries.",
+                "rationale": "Causal Wilder RSI threshold rules testing short-horizon mean reversion.",
             },
             "breakout": {
                 "strategy_name": "breakout",
                 "parameters": {"entry_window": 20, "exit_window": 10, "allow_short": True},
-                "entry_rule": "Long when close breaks prior 20-bar high; short when close breaks prior 20-bar low.",
+                "entry_rule": "Long when close exceeds prior 20-bar high; short when close breaks below prior 20-bar low.",
                 "exit_rule": "Exit long on break below prior 10-bar low; exit short on break above prior 10-bar high.",
+                "invalidation_criteria": "Invalidated if false breakouts in range-bound regimes generate repeated stop-outs.",
+                "rationale": "Causal Donchian channel breakout using strictly prior-bar rolling extrema (zero self-leakage).",
             },
         }
-        chosen = specs.get(rec, specs["ma_crossover"])
+
+        def _deterministic() -> dict[str, Any]:
+            return dict(defaults[rec])
+
+        nim = provider or NvidiaNimProvider()
+        outcome = nim.complete_structured(
+            requested_provider=requested_provider,
+            system_prompt=self.SYSTEM_PROMPT,
+            context_payload={
+                "analyst_hypothesis": analyst_msg.structured_payload,
+                "forced_strategy_template": strategy_override,
+                "approved_templates": list(STRATEGY_REGISTRY.keys()),
+                "round_number": round_number,
+            },
+            schema_cls=StrategyResearcherOutputSchema,
+            fallback_fn=_deterministic,
+            model_override=model_override,
+        )
+
+        payload = dict(outcome.payload)
+        if strategy_override and strategy_override in STRATEGY_REGISTRY:
+            payload["strategy_name"] = strategy_override
+        payload["parameters"] = _sanitize_strategy_params(payload["strategy_name"], payload.get("parameters", {}))
 
         return AgentMessage(
             agent=self.name,
             role="strategy_researcher",
-            task="Translate market hypothesis into declarative baseline strategy specification",
+            task="Translate hypothesis into validated baseline strategy specification",
             epistemic_label="ai_hypothesis",
             input_references=[f"agent:{analyst_msg.agent}:{analyst_msg.timestamp_utc}"],
             hypothesis_or_result=(
-                f"Proposed testable baseline specification [{chosen['strategy_name']}] with explicit "
-                f"next-bar-open causal rules and parameters {chosen['parameters']}."
+                f"Specified [{payload['strategy_name']}] with bounded causal parameters {payload['parameters']}. "
+                f"{payload['rationale']}"
             ),
-            structured_payload=chosen,
-            evidence={"source_hypothesis": analyst_msg.hypothesis_or_result},
+            structured_payload=payload,
+            evidence={"source_hypothesis_id": analyst_msg.structured_payload.get("hypothesis_id")},
             confidence=0.50,
+            score_is_calibrated=False,
+            score_basis="heuristic_uncalibrated",
             uncertainty_notes=[
-                "Default baseline parameters have not been validated on out-of-sample data prior to simulation.",
-                "No arbitrary AI-generated executable code is permitted; only audited strategy implementations run.",
+                "Strategy parameters are untested out-of-sample prior to deterministic simulation.",
+                "Only audited baseline implementations in STRATEGY_REGISTRY can execute; arbitrary AI code is blocked.",
             ],
             experiment_id=experiment_id,
+            round_number=round_number,
+            requested_provider=outcome.requested_provider,  # type: ignore[arg-type]
+            provider_mode=outcome.provider_mode,  # type: ignore[arg-type]
+            model_used=outcome.model_used,
+            used_fallback=outcome.used_fallback,
+            fallback_reason=outcome.fallback_reason,
+            latency_ms=outcome.latency_ms,
+            tokens_used=outcome.tokens_used,
         )
 
 
 class RiskAnalystAgent:
-    """Audits drawdowns, transaction-cost fragility, sample size, and risk-limit breaches."""
+    """Agent 3: Evaluates exposure/leverage/assumptions pre-backtest and audits realized drawdown/costs post-backtest."""
 
-    name = "risk-analyst-local"
+    name = "risk-analyst-agent"
     role = "risk_analyst"
+    SYSTEM_PROMPT = (
+        "You are Agent 3 (Risk Analyst) in CONFLUENCE AI. Critically evaluate proposed leverage, "
+        "notional exposure, spread spikes, missing stop-losses, drawdown, and transaction-cost fragility. "
+        "Challenge optimistic assumptions conservatively. You cannot bypass deterministic risk limits."
+    )
+
+    def pre_backtest_critique(
+        self,
+        *,
+        spec_msg: AgentMessage,
+        instrument: InstrumentSpec,
+        median_price: float,
+        initial_equity: float,
+        proposed_lots: float,
+        max_spread_points: float,
+        experiment_id: str | None = None,
+        provider: NvidiaNimProvider | None = None,
+        requested_provider: ProviderMode = "local_deterministic",
+        model_override: str | None = None,
+        round_number: int = 1,
+    ) -> AgentMessage:
+        notional_usd = abs(instrument.price_delta_to_usd(median_price, proposed_lots))
+        leverage = notional_usd / max(initial_equity, 1.0)
+        max_spread_cost_usd = abs(instrument.price_delta_to_usd(max_spread_points * instrument.point, proposed_lots))
+
+        flags: list[str] = []
+        challenges: list[str] = []
+        recommended_max_lots = proposed_lots
+
+        if leverage > 2.0:
+            flags.append(
+                f"High notional leverage ({leverage:.2f}x: ${notional_usd:,.0f} on ${initial_equity:,.0f}) amplifies drawdown risk on {instrument.symbol}."
+            )
+            recommended_max_lots = max(instrument.min_lot, round((2.0 * initial_equity) / max(instrument.contract_size * median_price, 1.0), 2))
+            challenges.append(
+                f"Consider reducing lot size from {proposed_lots:.2f} toward {recommended_max_lots:.2f} or enforcing an ATR stop-loss."
+            )
+        if max_spread_points > instrument.default_spread_points * 5:
+            flags.append(
+                f"Observed historical spread spike up to {max_spread_points:.0f} pts (${max_spread_cost_usd:.2f} per {proposed_lots:.2f} lot) during low-liquidity rollovers."
+            )
+            challenges.append("Rollover spread spikes can widen stop-out slippage relative to median spreads.")
+
+        verdict = "proceed_with_caution" if flags else "acceptable_within_test_limits"
+
+        def _deterministic() -> dict[str, Any]:
+            return {
+                "risk_verdict": verdict,
+                "flags": flags,
+                "assumption_challenges": challenges or ["Verify sensitivity across 0.5x to 2.0x transaction costs."],
+                "recommended_max_lots": recommended_max_lots,
+                "summary": (
+                    f"Pre-backtest risk audit for {instrument.symbol} ({proposed_lots:.2f} lots, "
+                    f"{leverage:.2f}x notional leverage): verdict={verdict}, {len(flags)} warning(s)."
+                ),
+            }
+
+        nim = provider or NvidiaNimProvider()
+        outcome = nim.complete_structured(
+            requested_provider=requested_provider,
+            system_prompt=self.SYSTEM_PROMPT,
+            context_payload={
+                "phase": "pre_backtest_critique",
+                "strategy_spec": spec_msg.structured_payload,
+                "symbol": instrument.symbol,
+                "contract_size": instrument.contract_size,
+                "median_price": round(median_price, instrument.digits),
+                "initial_equity": initial_equity,
+                "proposed_lots": proposed_lots,
+                "notional_usd": round(notional_usd, 2),
+                "leverage_ratio": round(leverage, 2),
+                "max_spread_points": max_spread_points,
+                "deterministic_flags": flags,
+            },
+            schema_cls=RiskAnalystOutputSchema,
+            fallback_fn=_deterministic,
+            model_override=model_override,
+        )
+
+        payload = dict(outcome.payload)
+        # Hard guardrail: LLM cannot erase deterministic high-leverage or spread-spike warnings!
+        merged_flags = list(dict.fromkeys(flags + list(payload.get("flags", []))))
+        payload["flags"] = merged_flags
+        if flags and payload["risk_verdict"] == "acceptable_within_test_limits":
+            payload["risk_verdict"] = "proceed_with_caution"
+
+        return AgentMessage(
+            agent=self.name,
+            role="risk_analyst",
+            task=f"Pre-backtest exposure and assumption audit for {instrument.symbol}",
+            epistemic_label="reviewer_finding",
+            input_references=[f"agent:{spec_msg.agent}:{spec_msg.timestamp_utc}"],
+            hypothesis_or_result=payload["summary"],
+            structured_payload=payload,
+            evidence={
+                "notional_usd": round(notional_usd, 2),
+                "leverage_ratio": round(leverage, 2),
+                "max_spread_points": max_spread_points,
+                "max_spread_cost_usd": round(max_spread_cost_usd, 2),
+            },
+            confidence=0.80,
+            score_is_calibrated=False,
+            score_basis="heuristic_uncalibrated",
+            uncertainty_notes=["Pre-backtest risk bounds do not prevent gap-risk beyond simulated bar opens."],
+            experiment_id=experiment_id,
+            round_number=round_number,
+            requested_provider=outcome.requested_provider,  # type: ignore[arg-type]
+            provider_mode=outcome.provider_mode,  # type: ignore[arg-type]
+            model_used=outcome.model_used,
+            used_fallback=outcome.used_fallback,
+            fallback_reason=outcome.fallback_reason,
+            latency_ms=outcome.latency_ms,
+            tokens_used=outcome.tokens_used,
+        )
 
     def review(
         self,
@@ -172,6 +451,7 @@ class RiskAnalystAgent:
         cost_sensitivity: list[dict[str, Any]],
         experiment_id: str | None = None,
     ) -> AgentMessage:
+        """Deterministic post-backtest risk audit (kept backward-compatible with V1.1 tests)."""
         metrics = summary["metrics"]
         flags: list[str] = []
 
@@ -189,7 +469,6 @@ class RiskAnalystAgent:
         if net_profit <= 0:
             flags.append(f"Strategy was net unprofitable over the sample ({net_profit:.2f} USD).")
 
-        # Check cost sensitivity degradation
         if len(cost_sensitivity) >= 2:
             base_row = next((r for r in cost_sensitivity if r["cost_multiplier"] == 1.0), cost_sensitivity[0])
             stress_row = cost_sensitivity[-1]
@@ -216,6 +495,8 @@ class RiskAnalystAgent:
                 "cost_sensitivity": cost_sensitivity,
             },
             confidence=0.85,
+            score_is_calibrated=False,
+            score_basis="heuristic_uncalibrated",
             uncertainty_notes=[
                 "Simulated spread and slippage assumptions may underestimate extreme news-event liquidity gaps.",
             ],
@@ -224,10 +505,15 @@ class RiskAnalystAgent:
 
 
 class BacktestReviewerAgent:
-    """Audits methodology for leakage, overfitting (IS vs OOS divergence), and baseline comparison."""
+    """Agent 4: Audits deterministic simulation metrics for leakage, overfitting, sample size, and benchmark drag."""
 
-    name = "backtest-reviewer-local"
+    name = "backtest-reviewer-agent"
     role = "backtest_reviewer"
+    SYSTEM_PROMPT = (
+        "You are Agent 4 (Backtest Reviewer) in CONFLUENCE AI. Audit ONLY the authoritative deterministic "
+        "backtest results provided. NEVER invent or alter numerical metrics. Flag overfitting (in-sample >> OOS), "
+        "small sample sizes, underperformance versus buy-and-hold, drawdown halts, and methodology leakage."
+    )
 
     def review(
         self,
@@ -235,6 +521,12 @@ class BacktestReviewerAgent:
         oos_eval: dict[str, Any],
         walk_forward: dict[str, Any] | None,
         experiment_id: str | None = None,
+        cost_sensitivity: list[dict[str, Any]] | None = None,
+        full_summary: dict[str, Any] | None = None,
+        provider: NvidiaNimProvider | None = None,
+        requested_provider: ProviderMode = "local_deterministic",
+        model_override: str | None = None,
+        round_number: int = 1,
     ) -> AgentMessage:
         findings: list[str] = []
         leakage_ok = bool(oos_eval["anti_leakage_check"]["passed"])
@@ -256,6 +548,13 @@ class BacktestReviewerAgent:
         if oos_profit <= 0:
             findings.append(f"Negative or flat out-of-sample net profit ({oos_profit:.2f} USD).")
 
+        if full_summary is not None:
+            m = full_summary.get("metrics", {})
+            if int(m.get("trade_count", 0)) < 20:
+                findings.append(f"Low trade sample size ({int(m.get('trade_count', 0))} trades < 20 recommended).")
+            if bool(full_summary.get("risk_halted", False)):
+                findings.append("Drawdown risk-halt circuit breaker triggered during backtest.")
+
         if walk_forward is not None:
             pos_folds = int(walk_forward.get("positive_oos_folds", 0))
             n_folds = int(walk_forward.get("n_folds", 0))
@@ -265,11 +564,53 @@ class BacktestReviewerAgent:
                 )
 
         if not leakage_ok:
-            verdict = "invalid_methodology"
+            det_verdict = "invalid_methodology"
+            overfit_risk = "critical"
         elif findings:
-            verdict = "insufficient_evidence_to_advance"
+            det_verdict = "insufficient_evidence_to_advance"
+            overfit_risk = "high" if (is_profit > 0 and oos_profit < 0) else "moderate"
         else:
-            verdict = "promising_requires_longer_history"
+            det_verdict = "promising_requires_longer_history"
+            overfit_risk = "low"
+
+        def _deterministic() -> dict[str, Any]:
+            return {
+                "review_verdict": det_verdict,
+                "findings": findings,
+                "overfitting_risk": overfit_risk,
+                "unsupported_claims_rejected": (
+                    ["Rejected assumption of positive edge due to non-positive OOS evidence."] if oos_profit <= 0 else []
+                ),
+                "summary": f"Methodology review verdict: {det_verdict}. Identified {len(findings)} deterministic audit finding(s).",
+            }
+
+        nim = provider or NvidiaNimProvider()
+        outcome = nim.complete_structured(
+            requested_provider=requested_provider,
+            system_prompt=self.SYSTEM_PROMPT,
+            context_payload={
+                "anti_leakage_passed": leakage_ok,
+                "in_sample_net_profit": is_profit,
+                "out_of_sample_net_profit": oos_profit,
+                "benchmark_oos_net_profit": bh_oos_profit,
+                "walk_forward": walk_forward,
+                "cost_sensitivity": cost_sensitivity or [],
+                "deterministic_findings": findings,
+            },
+            schema_cls=BacktestReviewerOutputSchema,
+            fallback_fn=_deterministic,
+            model_override=model_override,
+        )
+
+        payload = dict(outcome.payload)
+        # Non-negotiable guardrail: LLM can NEVER override failed anti-leakage or clear deterministic red flags!
+        payload["anti_leakage_passed"] = leakage_ok
+        payload["findings"] = list(dict.fromkeys(findings + list(payload.get("findings", []))))
+        if not leakage_ok:
+            payload["review_verdict"] = "invalid_methodology"
+            payload["overfitting_risk"] = "critical"
+        elif oos_profit <= 0 and payload["review_verdict"] == "promising_requires_longer_history":
+            payload["review_verdict"] = "insufficient_evidence_to_advance"
 
         return AgentMessage(
             agent=self.name,
@@ -277,8 +618,8 @@ class BacktestReviewerAgent:
             task="Review backtest methodology, anti-leakage, OOS performance, and overfitting risk",
             epistemic_label="reviewer_finding",
             input_references=[f"experiment:{experiment_id}" if experiment_id else "oos_evaluation"],
-            hypothesis_or_result=f"Methodology review verdict: {verdict}. Found {len(findings)} issue(s).",
-            structured_payload={"review_verdict": verdict, "findings": findings, "anti_leakage_passed": leakage_ok},
+            hypothesis_or_result=payload["summary"],
+            structured_payload=payload,
             evidence={
                 "in_sample_net_profit": is_profit,
                 "out_of_sample_net_profit": oos_profit,
@@ -286,18 +627,33 @@ class BacktestReviewerAgent:
                 "walk_forward": walk_forward,
             },
             confidence=0.90,
+            score_is_calibrated=False,
+            score_basis="heuristic_uncalibrated",
             uncertainty_notes=[
-                "A 90-day historical window covers limited macro regimes and cannot validate multi-year durability.",
+                "A ~90-day historical window covers limited macro regimes and cannot validate multi-year durability.",
             ],
             experiment_id=experiment_id,
+            round_number=round_number,
+            requested_provider=outcome.requested_provider,  # type: ignore[arg-type]
+            provider_mode=outcome.provider_mode,  # type: ignore[arg-type]
+            model_used=outcome.model_used,
+            used_fallback=outcome.used_fallback,
+            fallback_reason=outcome.fallback_reason,
+            latency_ms=outcome.latency_ms,
+            tokens_used=outcome.tokens_used,
         )
 
 
 class ResearchCoordinatorAgent:
-    """Coordinates all specialist agents, runs deterministic simulation, and persists evidence to memory."""
+    """Agent 5: Orchestrates all 5 specialist agents, enforces budgets/rounds, and writes persistent memory."""
 
-    name = "research-coordinator-local"
+    name = "research-coordinator-agent"
     role = "research_coordinator"
+    SYSTEM_PROMPT = (
+        "You are Agent 5 (Research Coordinator) in CONFLUENCE AI. Synthesize findings from Market Analyst, "
+        "Strategy Researcher, Risk Analyst, Deterministic Backtesting, and Backtest Reviewer. Record any "
+        "disagreements honestly, respect deterministic risk/methodology rejections, and propose one bounded next research step."
+    )
 
     def __init__(
         self,
@@ -320,194 +676,397 @@ class ResearchCoordinatorAgent:
         dataset_ref: str,
         experiment_id: str | None = None,
         seed: int = 42,
+        requested_provider: ProviderMode = "local_deterministic",
+        model_override: str | None = None,
+        strategy_override: str | None = None,
+        initial_equity: float = 10000.0,
+        fixed_lots: float = 0.10,
+        max_rounds: int = 1,
+        cancel_check: Callable[[], bool] | None = None,
+        storage: ResearchStorage | None = None,
+        save_artifacts: bool = False,
     ) -> dict[str, Any]:
-        """Run a full reproducible hypothesis -> simulation -> risk & overfitting review -> memory cycle."""
+        """Execute bounded multi-agent research cycle (1..3 rounds) with authoritative deterministic backtest."""
+        bounded_rounds = max(1, min(int(max_rounds), 3))
         spec = get_instrument_spec(symbol)
+        median_price = float(df["close"].median())
+        max_spread_pts = float(df["spread"].max()) if "spread" in df.columns else spec.default_spread_points
+        data_end_utc = pd.Timestamp(df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat()
 
-        # 1. Market Analyst -> hypothesis
-        analyst_msg = self.analyst.analyze(
-            df,
+        def _check_cancel() -> None:
+            if cancel_check is not None and cancel_check():
+                raise ExperimentCancelledError("Research experiment cancelled by user.")
+
+        # Retrieve prior non-holdout findings for this instrument (strictly anti-leakage!)
+        prior_entries = self.memory.retrieve_prior_findings(
             symbol=spec.symbol,
             timeframe=timeframe,
-            dataset_ref=dataset_ref,
-            experiment_id=experiment_id,
+            exclude_holdout=True,
+            exclude_experiment_id=experiment_id,
+            limit=6,
         )
-        self.memory.record(
-            category="hypothesis",
-            epistemic_label=analyst_msg.epistemic_label,
-            agent=analyst_msg.agent,
-            symbol=spec.symbol,
-            timeframe=timeframe,
-            experiment_id=experiment_id,
-            summary=analyst_msg.hypothesis_or_result,
-            confidence=analyst_msg.confidence,
-            outcome_status="informational",
-            evidence=analyst_msg.evidence,
-        )
-
-        # 2. Strategy Researcher -> declarative strategy spec
-        spec_msg = self.researcher.specify(analyst_msg, experiment_id=experiment_id)
-        strat_name = spec_msg.structured_payload["strategy_name"]
-        strat_params = spec_msg.structured_payload["parameters"]
-        self.memory.record(
-            category="strategy_spec",
-            epistemic_label=spec_msg.epistemic_label,
-            agent=spec_msg.agent,
-            symbol=spec.symbol,
-            timeframe=timeframe,
-            experiment_id=experiment_id,
-            summary=spec_msg.hypothesis_or_result,
-            confidence=spec_msg.confidence,
-            outcome_status="informational",
-            evidence=spec_msg.structured_payload,
-        )
-
-        # 3. Deterministic Simulation + OOS + Cost Sensitivity + Walk-Forward
-        bt_cfg = BacktestConfig(
-            symbol=spec.symbol,
-            timeframe=timeframe.upper(),
-            strategy_name=strat_name,
-            strategy_params=strat_params,
-            cost_model=CostModel(
-                spread_mode="bar_spread",
-                slippage_points=spec.default_slippage_points,
-                commission_per_lot_round_turn=spec.commission_per_lot_round_turn,
-            ),
-            risk_config=RiskConfig(initial_equity=10000.0, fixed_lots=0.10),
-            random_seed=seed,
-        )
-        sim_result = DeterministicBacktester(instrument_spec=spec).run(df, bt_cfg)
-        summary_dict = sim_result.to_summary_dict()
-        oos_eval = run_out_of_sample_evaluation(df, bt_cfg, train_ratio=0.70)
-        cost_sens = run_cost_sensitivity(df, bt_cfg)
-        wf = run_walk_forward_validation(df, bt_cfg, n_folds=3) if len(df) >= 100 else None
-
-        oos_net = float(oos_eval["out_of_sample"]["metrics"]["net_profit"])
-        outcome_status = "positive" if oos_net > 0 else ("negative" if oos_net < 0 else "inconclusive")
-        self.memory.record(
-            category="backtest_outcome",
-            epistemic_label="backtest_result",
-            agent="deterministic-backtester",
-            symbol=spec.symbol,
-            timeframe=timeframe,
-            experiment_id=experiment_id,
-            summary=(
-                f"{spec.symbol} {timeframe} {strat_name}: full net={sim_result.metrics.net_profit:.2f} USD, "
-                f"OOS net={oos_net:.2f} USD, trades={sim_result.metrics.trade_count}, maxDD={sim_result.metrics.max_drawdown_pct:.2f}%."
-            ),
-            outcome_status=outcome_status,
-            evidence={
-                "full_metrics": sim_result.metrics.to_dict(),
-                "oos_net_profit": oos_net,
-                "benchmark_oos_net_profit": oos_eval["out_of_sample_benchmark"]["metrics"]["net_profit"],
-            },
-        )
-
-        # 4. Risk Analyst review
-        risk_msg = self.risk_analyst.review(
-            summary=summary_dict,
-            cost_sensitivity=cost_sens,
-            experiment_id=experiment_id,
-        )
-        self.memory.record(
-            category="risk_review",
-            epistemic_label="reviewer_finding",
-            agent=risk_msg.agent,
-            symbol=spec.symbol,
-            timeframe=timeframe,
-            experiment_id=experiment_id,
-            summary=risk_msg.hypothesis_or_result,
-            confidence=risk_msg.confidence,
-            outcome_status="negative" if risk_msg.structured_payload["flags"] else "positive",
-            evidence=risk_msg.structured_payload,
-        )
-
-        # 5. Backtest Reviewer methodology & overfitting audit
-        reviewer_msg = self.reviewer.review(
-            oos_eval=oos_eval,
-            walk_forward=wf,
-            experiment_id=experiment_id,
-        )
-        self.memory.record(
-            category="reviewer_finding",
-            epistemic_label="reviewer_finding",
-            agent=reviewer_msg.agent,
-            symbol=spec.symbol,
-            timeframe=timeframe,
-            experiment_id=experiment_id,
-            summary=reviewer_msg.hypothesis_or_result,
-            confidence=reviewer_msg.confidence,
-            outcome_status="negative" if reviewer_msg.structured_payload["findings"] else "positive",
-            evidence=reviewer_msg.structured_payload,
-        )
-
-        # 6. Coordinator synthesis (uses deterministic fallback unless NVIDIA NIM explicitly authorized)
-        def _local_synthesis() -> dict[str, Any]:
-            decision = (
-                "archive_hypothesis_negative_evidence"
-                if (risk_msg.structured_payload["flags"] or reviewer_msg.structured_payload["findings"])
-                else "retain_for_extended_history_validation"
-            )
-            return {
-                "decision": decision,
-                "summary": (
-                    f"Completed research cycle on {spec.symbol} {timeframe} using {strat_name}. "
-                    f"Risk verdict: {risk_msg.structured_payload['risk_verdict']}. "
-                    f"Methodology verdict: {reviewer_msg.structured_payload['review_verdict']}. "
-                    f"Decision: {decision}."
-                ),
+        prior_summaries = [
+            {
+                "category": e.category,
+                "outcome": e.outcome_status,
+                "summary": e.summary[:240],
+                "provider": e.provider_mode,
             }
+            for e in prior_entries
+        ]
 
-        synth_payload, provider_mode = self.nim_provider.complete_json_or_fallback(
-            system_prompt="You are a quantitative research coordinator summarizing backtest evidence conservatively.",
-            user_prompt=f"Summarize evidence for {spec.symbol} {timeframe} {strat_name}.",
-            fallback_fn=_local_synthesis,
-        )
+        all_messages: list[AgentMessage] = []
+        last_summary_dict: dict[str, Any] = {}
+        last_oos_eval: dict[str, Any] = {}
+        last_cost_sens: list[dict[str, Any]] = []
+        last_wf: dict[str, Any] | None = None
+        artifacts: dict[str, str] | None = None
 
-        coordinator_msg = AgentMessage(
-            agent=self.name,
-            role="research_coordinator",
-            task=f"Synthesize research evidence for {spec.symbol} {timeframe}",
-            epistemic_label="reviewer_finding",
-            input_references=[dataset_ref],
-            hypothesis_or_result=str(synth_payload.get("summary", _local_synthesis()["summary"])),
-            structured_payload=synth_payload,
-            evidence={
-                "risk_verdict": risk_msg.structured_payload["risk_verdict"],
-                "review_verdict": reviewer_msg.structured_payload["review_verdict"],
-                "anti_leakage_passed": oos_eval["anti_leakage_check"]["passed"],
-            },
-            confidence=0.80,
-            uncertainty_notes=[
-                "Stored evidence improves future hypothesis prioritization; it does not train LLM model weights.",
-                "Historical backtests do not guarantee future returns.",
-            ],
-            experiment_id=experiment_id,
-            provider_mode=provider_mode,  # type: ignore[arg-type]
-        )
+        exp_cfg_snapshot = {
+            "symbol": spec.symbol,
+            "timeframe": timeframe.upper(),
+            "requested_provider": requested_provider,
+            "model_override": model_override,
+            "strategy_override": strategy_override,
+            "initial_equity": initial_equity,
+            "fixed_lots": fixed_lots,
+            "seed": seed,
+            "max_rounds": bounded_rounds,
+        }
 
-        self.memory.record(
-            category="research_decision",
-            epistemic_label="reviewer_finding",
-            agent=coordinator_msg.agent,
-            symbol=spec.symbol,
-            timeframe=timeframe,
-            experiment_id=experiment_id,
-            summary=coordinator_msg.hypothesis_or_result,
-            confidence=coordinator_msg.confidence,
-            outcome_status=outcome_status,
-            evidence=coordinator_msg.evidence,
-        )
+        for round_num in range(1, bounded_rounds + 1):
+            _check_cancel()
+
+            # Agent 1: Market Analyst
+            analyst_msg = self.analyst.analyze(
+                df,
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                dataset_ref=dataset_ref,
+                experiment_id=experiment_id,
+                provider=self.nim_provider,
+                requested_provider=requested_provider,
+                model_override=model_override,
+                prior_findings=prior_summaries,
+                round_number=round_num,
+            )
+            all_messages.append(analyst_msg)
+            hyp_id = str(analyst_msg.structured_payload.get("hypothesis_id", ""))
+            self.memory.record(
+                category="hypothesis",
+                epistemic_label=analyst_msg.epistemic_label,
+                agent=analyst_msg.agent,
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                experiment_id=experiment_id,
+                hypothesis_id=hyp_id,
+                summary=analyst_msg.hypothesis_or_result,
+                confidence=analyst_msg.confidence,
+                outcome_status="informational",
+                provider_mode=analyst_msg.provider_mode,
+                requested_provider=analyst_msg.requested_provider,
+                model_used=analyst_msg.model_used,
+                used_fallback=analyst_msg.used_fallback,
+                latency_ms=analyst_msg.latency_ms,
+                tokens_used=analyst_msg.tokens_used,
+                data_period_end_utc=data_end_utc,
+                experiment_config=exp_cfg_snapshot,
+                evidence=analyst_msg.evidence,
+            )
+
+            _check_cancel()
+
+            # Agent 2: Strategy Researcher
+            spec_msg = self.researcher.specify(
+                analyst_msg,
+                experiment_id=experiment_id,
+                strategy_override=strategy_override,
+                provider=self.nim_provider,
+                requested_provider=requested_provider,
+                model_override=model_override,
+                round_number=round_num,
+            )
+            all_messages.append(spec_msg)
+            strat_name = spec_msg.structured_payload["strategy_name"]
+            strat_params = spec_msg.structured_payload["parameters"]
+            self.memory.record(
+                category="strategy_spec",
+                epistemic_label=spec_msg.epistemic_label,
+                agent=spec_msg.agent,
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                experiment_id=experiment_id,
+                hypothesis_id=hyp_id,
+                summary=spec_msg.hypothesis_or_result,
+                confidence=spec_msg.confidence,
+                outcome_status="informational",
+                provider_mode=spec_msg.provider_mode,
+                requested_provider=spec_msg.requested_provider,
+                model_used=spec_msg.model_used,
+                used_fallback=spec_msg.used_fallback,
+                latency_ms=spec_msg.latency_ms,
+                tokens_used=spec_msg.tokens_used,
+                data_period_end_utc=data_end_utc,
+                experiment_config=exp_cfg_snapshot,
+                evidence=spec_msg.structured_payload,
+            )
+
+            _check_cancel()
+
+            # Agent 3: Risk Analyst (Pre-Backtest Critique — before simulation!)
+            pre_risk_msg = self.risk_analyst.pre_backtest_critique(
+                spec_msg=spec_msg,
+                instrument=spec,
+                median_price=median_price,
+                initial_equity=initial_equity,
+                proposed_lots=fixed_lots,
+                max_spread_points=max_spread_pts,
+                experiment_id=experiment_id,
+                provider=self.nim_provider,
+                requested_provider=requested_provider,
+                model_override=model_override,
+                round_number=round_num,
+            )
+            all_messages.append(pre_risk_msg)
+            self.memory.record(
+                category="risk_review",
+                epistemic_label="reviewer_finding",
+                agent=pre_risk_msg.agent,
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                experiment_id=experiment_id,
+                hypothesis_id=hyp_id,
+                summary=pre_risk_msg.hypothesis_or_result,
+                confidence=pre_risk_msg.confidence,
+                outcome_status="negative" if pre_risk_msg.structured_payload.get("flags") else "positive",
+                provider_mode=pre_risk_msg.provider_mode,
+                requested_provider=pre_risk_msg.requested_provider,
+                model_used=pre_risk_msg.model_used,
+                used_fallback=pre_risk_msg.used_fallback,
+                latency_ms=pre_risk_msg.latency_ms,
+                tokens_used=pre_risk_msg.tokens_used,
+                data_period_end_utc=data_end_utc,
+                experiment_config=exp_cfg_snapshot,
+                evidence=pre_risk_msg.structured_payload,
+            )
+
+            _check_cancel()
+
+            # Deterministic Backtesting Engine (Authoritative — NEVER generated by LLM!)
+            bt_cfg = BacktestConfig(
+                symbol=spec.symbol,
+                timeframe=timeframe.upper(),
+                strategy_name=strat_name,
+                strategy_params=strat_params,
+                cost_model=CostModel(
+                    spread_mode="bar_spread",
+                    slippage_points=spec.default_slippage_points,
+                    commission_per_lot_round_turn=spec.commission_per_lot_round_turn,
+                ),
+                risk_config=RiskConfig(initial_equity=initial_equity, fixed_lots=fixed_lots),
+                random_seed=seed + (round_num - 1),
+            )
+            simulator = DeterministicBacktester(instrument_spec=spec)
+            sim_result = simulator.run(df, bt_cfg)
+            last_summary_dict = sim_result.to_summary_dict()
+            last_oos_eval = run_out_of_sample_evaluation(df, bt_cfg, train_ratio=0.70)
+            last_cost_sens = run_cost_sensitivity(df, bt_cfg)
+            last_wf = run_walk_forward_validation(df, bt_cfg, n_folds=3) if len(df) >= 100 else None
+
+            if save_artifacts and storage is not None:
+                run_tag = experiment_id or f"lab_{spec.symbol}_{timeframe}_{uuid.uuid4().hex[:8]}"
+                artifacts = simulator.save_artifacts(sim_result, storage, f"{run_tag}_r{round_num}")
+
+            oos_net = float(last_oos_eval["out_of_sample"]["metrics"]["net_profit"])
+            outcome_status = "positive" if oos_net > 0 else ("negative" if oos_net < 0 else "inconclusive")
+            self.memory.record(
+                category="backtest_outcome",
+                epistemic_label="backtest_result",
+                agent="deterministic-backtester",
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                experiment_id=experiment_id,
+                hypothesis_id=hyp_id,
+                summary=(
+                    f"[Round {round_num}] {spec.symbol} {timeframe.upper()} {strat_name}: "
+                    f"full net={sim_result.metrics.net_profit:.2f} USD, OOS net={oos_net:.2f} USD, "
+                    f"trades={sim_result.metrics.trade_count}, maxDD={sim_result.metrics.max_drawdown_pct:.2f}%."
+                ),
+                outcome_status=outcome_status,
+                provider_mode="local_deterministic",
+                requested_provider=requested_provider,
+                model_used="deterministic-backtester-v1.1",
+                is_holdout_result=True,
+                data_period_end_utc=data_end_utc,
+                experiment_config=exp_cfg_snapshot,
+                evidence={
+                    "full_metrics": sim_result.metrics.to_dict(),
+                    "oos_net_profit": oos_net,
+                    "benchmark_oos_net_profit": last_oos_eval["out_of_sample_benchmark"]["metrics"]["net_profit"],
+                },
+            )
+
+            _check_cancel()
+
+            # Agent 4: Backtest Reviewer (Post-Backtest Audit)
+            reviewer_msg = self.reviewer.review(
+                oos_eval=last_oos_eval,
+                walk_forward=last_wf,
+                cost_sensitivity=last_cost_sens,
+                full_summary=last_summary_dict,
+                experiment_id=experiment_id,
+                provider=self.nim_provider,
+                requested_provider=requested_provider,
+                model_override=model_override,
+                round_number=round_num,
+            )
+            all_messages.append(reviewer_msg)
+            self.memory.record(
+                category="reviewer_finding",
+                epistemic_label="reviewer_finding",
+                agent=reviewer_msg.agent,
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                experiment_id=experiment_id,
+                hypothesis_id=hyp_id,
+                summary=reviewer_msg.hypothesis_or_result,
+                confidence=reviewer_msg.confidence,
+                outcome_status="negative" if reviewer_msg.structured_payload.get("findings") else "positive",
+                provider_mode=reviewer_msg.provider_mode,
+                requested_provider=reviewer_msg.requested_provider,
+                model_used=reviewer_msg.model_used,
+                used_fallback=reviewer_msg.used_fallback,
+                latency_ms=reviewer_msg.latency_ms,
+                tokens_used=reviewer_msg.tokens_used,
+                data_period_end_utc=data_end_utc,
+                experiment_config=exp_cfg_snapshot,
+                evidence=reviewer_msg.structured_payload,
+            )
+
+            _check_cancel()
+
+            # Agent 5: Research Coordinator Synthesis
+            disagreements: list[str] = []
+            if pre_risk_msg.structured_payload.get("flags"):
+                disagreements.append(
+                    f"Risk Analyst flagged {len(pre_risk_msg.structured_payload['flags'])} exposure/assumption concern(s) prior to simulation."
+                )
+            if reviewer_msg.structured_payload.get("findings"):
+                disagreements.append(
+                    f"Backtest Reviewer challenged hypothesis with {len(reviewer_msg.structured_payload['findings'])} methodology/OOS finding(s)."
+                )
+
+            def _det_coordinator() -> dict[str, Any]:
+                rev_v = reviewer_msg.structured_payload["review_verdict"]
+                if rev_v == "invalid_methodology":
+                    decision = "reject_invalid_methodology"
+                    next_step = "Audit causal signal alignment and re-run leakage checks before any further testing."
+                elif rev_v in ("insufficient_evidence_to_advance", "revise_hypothesis"):
+                    decision = "archive_hypothesis_negative_evidence"
+                    next_step = "Archive negative outcome in research memory; evaluate lower leverage or alternative timeframe on separate in-sample partition."
+                else:
+                    decision = "retain_for_extended_history_validation"
+                    next_step = "Acquire multi-year historical data (>180 days) before evaluating further."
+                return {
+                    "decision": decision,
+                    "disagreements": disagreements,
+                    "next_bounded_experiment": next_step,
+                    "summary": (
+                        f"Round {round_num} completed on {spec.symbol} {timeframe.upper()} using {strat_name}. "
+                        f"Risk verdict: {pre_risk_msg.structured_payload['risk_verdict']}. "
+                        f"Reviewer verdict: {rev_v}. Decision: {decision}."
+                    ),
+                }
+
+            coord_outcome = self.nim_provider.complete_structured(
+                requested_provider=requested_provider,
+                system_prompt=self.SYSTEM_PROMPT,
+                context_payload={
+                    "round_number": round_num,
+                    "analyst_summary": analyst_msg.hypothesis_or_result,
+                    "strategy_spec": spec_msg.structured_payload,
+                    "risk_review": pre_risk_msg.structured_payload,
+                    "reviewer_verdict": reviewer_msg.structured_payload,
+                    "authoritative_metrics": last_summary_dict["metrics"],
+                    "disagreements": disagreements,
+                },
+                schema_cls=ResearchCoordinatorOutputSchema,
+                fallback_fn=_det_coordinator,
+                model_override=model_override,
+            )
+            coord_payload = dict(coord_outcome.payload)
+            # Coordinator cannot override deterministic methodology rejection
+            if reviewer_msg.structured_payload["review_verdict"] == "invalid_methodology":
+                coord_payload["decision"] = "reject_invalid_methodology"
+
+            coordinator_msg = AgentMessage(
+                agent=self.name,
+                role="research_coordinator",
+                task=f"Synthesize Round {round_num} multi-agent evidence for {spec.symbol} {timeframe.upper()}",
+                epistemic_label="reviewer_finding",
+                input_references=[dataset_ref],
+                hypothesis_or_result=coord_payload["summary"],
+                structured_payload=coord_payload,
+                evidence={
+                    "risk_verdict": pre_risk_msg.structured_payload["risk_verdict"],
+                    "review_verdict": reviewer_msg.structured_payload["review_verdict"],
+                    "anti_leakage_passed": last_oos_eval["anti_leakage_check"]["passed"],
+                    "disagreements": coord_payload.get("disagreements", []),
+                },
+                confidence=0.80,
+                score_is_calibrated=False,
+                score_basis="heuristic_uncalibrated",
+                uncertainty_notes=[
+                    "Stored evidence improves future hypothesis retrieval; it does not train LLM model weights.",
+                    "Historical backtests do not guarantee future returns.",
+                ],
+                experiment_id=experiment_id,
+                round_number=round_num,
+                requested_provider=coord_outcome.requested_provider,  # type: ignore[arg-type]
+                provider_mode=coord_outcome.provider_mode,  # type: ignore[arg-type]
+                model_used=coord_outcome.model_used,
+                used_fallback=coord_outcome.used_fallback,
+                fallback_reason=coord_outcome.fallback_reason,
+                latency_ms=coord_outcome.latency_ms,
+                tokens_used=coord_outcome.tokens_used,
+            )
+            all_messages.append(coordinator_msg)
+
+            self.memory.record(
+                category="research_decision",
+                epistemic_label="reviewer_finding",
+                agent=coordinator_msg.agent,
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                experiment_id=experiment_id,
+                hypothesis_id=hyp_id,
+                summary=coordinator_msg.hypothesis_or_result,
+                confidence=coordinator_msg.confidence,
+                outcome_status=outcome_status,
+                provider_mode=coordinator_msg.provider_mode,
+                requested_provider=coordinator_msg.requested_provider,
+                model_used=coordinator_msg.model_used,
+                used_fallback=coordinator_msg.used_fallback,
+                latency_ms=coordinator_msg.latency_ms,
+                tokens_used=coordinator_msg.tokens_used,
+                data_period_end_utc=data_end_utc,
+                experiment_config=exp_cfg_snapshot,
+                evidence=coordinator_msg.evidence,
+            )
+
+            # Stop early if methodology invalid or promising; only iterate if multi-round explicitly requested
+            if coord_payload["decision"] == "reject_invalid_methodology":
+                break
 
         return {
             "research_only": True,
-            "messages": [
-                analyst_msg.model_dump(),
-                spec_msg.model_dump(),
-                risk_msg.model_dump(),
-                reviewer_msg.model_dump(),
-                coordinator_msg.model_dump(),
-            ],
-            "backtest_summary": summary_dict,
-            "out_of_sample_evaluation": oos_eval,
+            "requested_provider": requested_provider,
+            "rounds_completed": max((m.round_number for m in all_messages), default=1),
+            "messages": [m.model_dump() for m in all_messages],
+            "backtest_summary": last_summary_dict,
+            "out_of_sample_evaluation": last_oos_eval,
+            "cost_sensitivity": last_cost_sens,
+            "walk_forward": last_wf,
+            "artifacts": artifacts,
+            "api_usage": self.nim_provider.budget.to_dict(),
         }

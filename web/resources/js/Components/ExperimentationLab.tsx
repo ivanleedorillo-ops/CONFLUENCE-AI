@@ -1,0 +1,862 @@
+import React, { useState } from 'react';
+import { router } from '@inertiajs/react';
+
+export interface LabDatasetOption {
+    uuid: string;
+    symbol: string;
+    timeframe: string;
+    bar_count: number;
+    status: string;
+}
+
+export interface LabStrategyOption {
+    uuid: string;
+    name: string;
+    version: number;
+    status: string;
+}
+
+export interface LabExperimentSummary {
+    uuid: string;
+    name: string;
+    status: string;
+    random_seed: number | null;
+    lab_mode?: boolean;
+    ai_provider?: string;
+    ai_model?: string;
+    strategy: { uuid: string; name: string; version: number } | null;
+    dataset: { uuid: string; symbol: string; timeframe: string; bar_count: number } | null;
+    started_at: string | null;
+    finished_at: string | null;
+    latest_run: {
+        uuid: string;
+        status: string;
+        net_profit: string | null;
+        max_drawdown_pct: string | null;
+        trade_count: number;
+        out_of_sample_net_profit: number | null;
+    } | null;
+}
+
+export interface ProviderComparisonBucket {
+    entries_count: number;
+    experiments_count: number;
+    fallback_count: number;
+    fallback_rate_pct: number | null;
+    reviewer_rejection_rate_pct: number | null;
+    total_tokens: number;
+    avg_latency_ms: number | null;
+    mean_oos_net_profit: number | null;
+}
+
+export interface LabAndWorkerState {
+    default_provider: string;
+    nvidia_nim: {
+        enabled: boolean;
+        api_key_configured: boolean;
+        base_url: string;
+        default_model: string;
+        supported_models: string[];
+        daily_request_budget: number;
+        daily_token_budget: number;
+    };
+    today_api_usage: {
+        requests: number;
+        tokens: number;
+        rate_limits: number;
+        errors: number;
+    };
+    provider_comparison: {
+        local_deterministic?: ProviderComparisonBucket;
+        nvidia_nim?: ProviderComparisonBucket;
+    } | null;
+    worker: {
+        state: {
+            enabled: boolean;
+            status: string;
+            max_experiments_per_session: number;
+            max_requests_per_experiment: number;
+            daily_request_budget: number;
+            token_budget: number;
+            max_queue_depth: number;
+            schedule_interval_seconds: number;
+            allow_external_provider: boolean;
+            session_completed_count: number;
+            failed_job_count: number;
+            recovered_job_count: number;
+            current_job_id: string | null;
+            last_successful_cycle_utc: string | null;
+            next_scheduled_cycle_utc: string | null;
+        };
+        queue_depth: number;
+        recent_jobs: Array<{
+            job_id: string;
+            symbol: string;
+            timeframe: string;
+            strategy_override: string | null;
+            requested_provider: string;
+            status: string;
+            error_message: string | null;
+            created_at_utc: string;
+        }>;
+    };
+}
+
+interface AgentMessageRecord {
+    agent: string;
+    role: string;
+    task: string;
+    epistemic_label: string;
+    hypothesis_or_result: string;
+    confidence: number;
+    score_is_calibrated: boolean;
+    requested_provider: string;
+    provider_mode: string;
+    model_used: string;
+    used_fallback: boolean;
+    fallback_reason: string | null;
+    latency_ms: number;
+    tokens_used: number;
+    round_number: number;
+    structured_payload: Record<string, unknown>;
+    uncertainty_notes: string[];
+}
+
+interface LabReportDetail {
+    uuid: string;
+    name: string;
+    status: string;
+    latest_run_uuid: string | null;
+    lab_report: {
+        requested_provider?: string;
+        rounds_completed?: number;
+        messages?: AgentMessageRecord[];
+        api_usage?: Record<string, unknown>;
+        backtest_summary?: { metrics?: Record<string, unknown> };
+    } | null;
+}
+
+interface ConnectionTestResult {
+    ok: boolean;
+    status: string;
+    model?: string;
+    latency_ms?: number | null;
+    usage?: { total_tokens?: number; estimated?: boolean } | null;
+    rate_limit_hits?: number;
+    message: string;
+}
+
+function getCsrfToken(): string {
+    const cookieMatch = document.cookie.match(/XSRF-TOKEN=([^;]+)/);
+    return cookieMatch ? decodeURIComponent(cookieMatch[1]) : '';
+}
+
+function providerBadge(mode: string, usedFallback: boolean): string {
+    if (usedFallback) return 'border-amber-700 bg-amber-950 text-amber-200';
+    if (mode === 'nvidia_nim') return 'border-emerald-700 bg-emerald-950 text-emerald-200';
+    return 'border-cyan-800 bg-cyan-950 text-cyan-200';
+}
+
+export function ExperimentationLab({
+    datasets,
+    strategies,
+    experiments,
+    labState,
+    onInspectBacktest,
+}: {
+    datasets: LabDatasetOption[];
+    strategies: LabStrategyOption[];
+    experiments: LabExperimentSummary[];
+    labState: LabAndWorkerState;
+    onInspectBacktest: (runUuid: string) => void;
+}) {
+    const validDatasets = datasets.filter((d) => d.status !== 'invalid');
+    const activeStrategies = strategies.filter((s) => s.status === 'active' || s.status === 'draft');
+
+    // NVIDIA Connection Test state
+    const [testModel, setTestModel] = useState(labState.nvidia_nim.default_model || 'meta/llama-3.1-70b-instruct');
+    const [approvePing, setApprovePing] = useState(false);
+    const [testingConn, setTestingConn] = useState(false);
+    const [connResult, setConnResult] = useState<ConnectionTestResult | null>(null);
+
+    // Lab Experiment Launcher state
+    const [expName, setExpName] = useState('5-Agent Research Lab Cycle');
+    const [datasetUuid, setDatasetUuid] = useState(validDatasets[0]?.uuid ?? '');
+    const [strategyUuid, setStrategyUuid] = useState(activeStrategies[0]?.uuid ?? '');
+    const [provider, setProvider] = useState<'local_deterministic' | 'nvidia_nim'>('local_deterministic');
+    const [model, setModel] = useState(labState.nvidia_nim.default_model || 'meta/llama-3.1-70b-instruct');
+    const [initialEquity, setInitialEquity] = useState('10000');
+    const [fixedLots, setFixedLots] = useState('0.10');
+    const [randomSeed, setRandomSeed] = useState('42');
+    const [maxRounds, setMaxRounds] = useState('1');
+    const [maxApiRequests, setMaxApiRequests] = useState('8');
+    const [tokenBudget, setTokenBudget] = useState('16000');
+    const [executionMode, setExecutionMode] = useState<'sync' | 'async'>('sync');
+    const [approveExternalRun, setApproveExternalRun] = useState(false);
+    const [busy, setBusy] = useState<string | null>(null);
+
+    // Inspected 5-agent timeline
+    const [inspectedLab, setInspectedLab] = useState<LabReportDetail | null>(null);
+    const [loadingTimeline, setLoadingTimeline] = useState(false);
+
+    // Worker enqueue form state
+    const [workerDsUuid, setWorkerDsUuid] = useState(validDatasets[0]?.uuid ?? '');
+    const [workerStrat, setWorkerStrat] = useState('ma_crossover');
+    const [workerSeed, setWorkerSeed] = useState('42');
+
+    const handleTestNvidiaConnection = async () => {
+        setTestingConn(true);
+        setConnResult(null);
+        try {
+            const resp = await fetch('/research/nvidia/test-connection', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    'X-XSRF-TOKEN': getCsrfToken(),
+                },
+                body: JSON.stringify({ model: testModel, approve_external: approvePing }),
+            });
+            const data = (await resp.json()) as ConnectionTestResult;
+            setConnResult(data);
+        } catch (err) {
+            setConnResult({
+                ok: false,
+                status: 'connection_failed',
+                message: err instanceof Error ? err.message : 'Unable to reach local server endpoint.',
+            });
+        } finally {
+            setTestingConn(false);
+        }
+    };
+
+    const handleStartLabExperiment = (e: React.FormEvent) => {
+        e.preventDefault();
+        const ds = datasetUuid || validDatasets[0]?.uuid;
+        const st = strategyUuid || activeStrategies[0]?.uuid;
+        if (!ds || !st) return;
+
+        setBusy('start-lab');
+        router.post(
+            '/research/lab/experiments',
+            {
+                name: expName,
+                dataset_uuid: ds,
+                strategy_uuid: st,
+                provider,
+                model,
+                initial_equity: Number(initialEquity),
+                fixed_lots: Number(fixedLots),
+                random_seed: Number(randomSeed),
+                max_rounds: Number(maxRounds),
+                max_api_requests: Number(maxApiRequests),
+                token_budget: Number(tokenBudget),
+                pin_strategy: true,
+                approve_external: provider === 'nvidia_nim' ? approveExternalRun : false,
+                execution_mode: executionMode,
+            },
+            { preserveScroll: true, onFinish: () => setBusy(null) }
+        );
+    };
+
+    const handleInspectTimeline = async (uuid: string) => {
+        setLoadingTimeline(true);
+        try {
+            const resp = await fetch(`/api/research/lab/experiments/${encodeURIComponent(uuid)}`, {
+                headers: { Accept: 'application/json' },
+            });
+            if (resp.ok) {
+                setInspectedLab((await resp.json()) as LabReportDetail);
+            }
+        } finally {
+            setLoadingTimeline(false);
+        }
+    };
+
+    const handleWorkerAction = (action: 'enable' | 'pause' | 'stop' | 'tick') => {
+        setBusy(`worker-${action}`);
+        router.post('/research/worker/control', { action }, { preserveScroll: true, onFinish: () => setBusy(null) });
+    };
+
+    const handleWorkerEnqueue = (e: React.FormEvent) => {
+        e.preventDefault();
+        const ds = workerDsUuid || validDatasets[0]?.uuid;
+        if (!ds) return;
+        setBusy('worker-enqueue');
+        router.post(
+            '/research/worker/enqueue',
+            {
+                dataset_uuid: ds,
+                strategy_name: workerStrat,
+                provider: 'local_deterministic',
+                random_seed: Number(workerSeed),
+                max_rounds: 1,
+            },
+            { preserveScroll: true, onFinish: () => setBusy(null) }
+        );
+    };
+
+    const nim = labState.nvidia_nim;
+    const usage = labState.today_api_usage;
+    const wState = labState.worker.state;
+
+    return (
+        <div className="space-y-6">
+            <div>
+                <p className="text-xs font-semibold uppercase tracking-widest text-cyan-400">
+                    V1.2 Multi-Agent Research Laboratory
+                </p>
+                <h1 className="text-2xl font-bold">AI Experimentation Lab</h1>
+                <p className="mt-1 text-sm text-slate-400">
+                    Run controlled 5-agent experiments (Market Analyst → Strategy Researcher → Risk Analyst → Deterministic Backtest → Backtest Reviewer → Research Coordinator). Deterministic math remains authoritative; broker execution is permanently disabled.
+                </p>
+            </div>
+
+            {/* 1. NVIDIA NIM Provider Status, API Budget & Test Connection */}
+            <div className="grid gap-4 lg:grid-cols-3">
+                <section className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h2 className="text-base font-semibold text-slate-100">NVIDIA NIM Provider Status &amp; Connection Test</h2>
+                            <p className="text-xs text-slate-400">
+                                API keys are read strictly from server environment (.env) and are never sent to the browser.
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                            <span
+                                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                                    nim.api_key_configured
+                                        ? 'border-emerald-700 bg-emerald-950 text-emerald-300'
+                                        : 'border-amber-700 bg-amber-950 text-amber-300'
+                                }`}
+                            >
+                                {nim.api_key_configured ? 'API Key Configured (Env)' : 'Configuration Required (No Key)'}
+                            </span>
+                            <span
+                                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                                    nim.enabled
+                                        ? 'border-cyan-700 bg-cyan-950 text-cyan-300'
+                                        : 'border-slate-700 bg-slate-950 text-slate-400'
+                                }`}
+                            >
+                                {nim.enabled ? 'NVIDIA Provider Enabled' : 'Local Deterministic Default'}
+                            </span>
+                        </div>
+                    </div>
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                        <div>
+                            <label className="block text-xs text-slate-400">Target NVIDIA Model</label>
+                            <select
+                                value={testModel}
+                                onChange={(e) => setTestModel(e.target.value)}
+                                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono"
+                            >
+                                {nim.supported_models.map((m) => (
+                                    <option key={m} value={m}>
+                                        {m}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                        <div className="flex flex-col justify-end gap-2">
+                            <label className="flex items-center gap-2 text-xs text-slate-300">
+                                <input
+                                    type="checkbox"
+                                    checked={approvePing}
+                                    onChange={(e) => setApprovePing(e.target.checked)}
+                                    className="rounded border-slate-600 bg-slate-950"
+                                />
+                                Authorize one minimal harmless NVIDIA ping request
+                            </label>
+                            <button
+                                type="button"
+                                disabled={testingConn}
+                                onClick={handleTestNvidiaConnection}
+                                className="rounded-lg border border-cyan-700 bg-cyan-950 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                            >
+                                {testingConn ? 'Testing NVIDIA Connection...' : 'Test NVIDIA Connection'}
+                            </button>
+                        </div>
+                    </div>
+
+                    {connResult && (
+                        <div
+                            className={`rounded-lg border p-3 text-xs ${
+                                connResult.ok
+                                    ? 'border-emerald-700 bg-emerald-950/50 text-emerald-200'
+                                    : 'border-amber-700 bg-amber-950/50 text-amber-200'
+                            }`}
+                        >
+                            <div className="font-semibold uppercase tracking-wide">
+                                Status: {connResult.status}
+                                {connResult.latency_ms ? ` · ${connResult.latency_ms} ms` : ''}
+                                {connResult.usage?.total_tokens ? ` · ${connResult.usage.total_tokens} tokens` : ''}
+                            </div>
+                            <p className="mt-1">{connResult.message}</p>
+                        </div>
+                    )}
+                </section>
+
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+                    <h2 className="text-base font-semibold text-slate-100">Daily API Usage &amp; Budgets</h2>
+                    <div className="space-y-2 text-xs font-mono">
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Requests Today</span>
+                            <span className="text-slate-100">
+                                {usage.requests} / {nim.daily_request_budget}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Tokens Today</span>
+                            <span className="text-slate-100">
+                                {usage.tokens.toLocaleString()} / {nim.daily_token_budget.toLocaleString()}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Rate Limit (429) Hits</span>
+                            <span className={usage.rate_limits > 0 ? 'text-amber-300' : 'text-slate-300'}>
+                                {usage.rate_limits}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Provider Errors</span>
+                            <span className={usage.errors > 0 ? 'text-rose-300' : 'text-slate-300'}>{usage.errors}</span>
+                        </div>
+                    </div>
+                    <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-800">
+                        Budgets halt external requests before exceeding configured caps. Usage counters reflect local telemetry, not billing invoices.
+                    </p>
+                </section>
+            </div>
+
+            {/* 2. Lab Launcher + Experiment History */}
+            <div className="grid gap-6 lg:grid-cols-3">
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+                    <h2 className="text-base font-semibold text-slate-100">Configure Lab Experiment</h2>
+                    {validDatasets.length === 0 || activeStrategies.length === 0 ? (
+                        <p className="mt-3 text-xs text-amber-300">
+                            Register at least one validated dataset and baseline strategy first.
+                        </p>
+                    ) : (
+                        <form onSubmit={handleStartLabExperiment} className="mt-4 space-y-3 text-xs">
+                            <div>
+                                <label className="block text-slate-400">Experiment Name</label>
+                                <input
+                                    type="text"
+                                    required
+                                    value={expName}
+                                    onChange={(e) => setExpName(e.target.value)}
+                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm"
+                                />
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label className="block text-slate-400">Historical Dataset</label>
+                                    <select
+                                        value={datasetUuid || validDatasets[0]?.uuid}
+                                        onChange={(e) => setDatasetUuid(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    >
+                                        {validDatasets.map((d) => (
+                                            <option key={d.uuid} value={d.uuid}>
+                                                {d.symbol} {d.timeframe}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="block text-slate-400">Strategy Template</label>
+                                    <select
+                                        value={strategyUuid || activeStrategies[0]?.uuid}
+                                        onChange={(e) => setStrategyUuid(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    >
+                                        {activeStrategies.map((s) => (
+                                            <option key={s.uuid} value={s.uuid}>
+                                                {s.name} v{s.version}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label className="block text-slate-400">AI Provider</label>
+                                    <select
+                                        value={provider}
+                                        onChange={(e) => setProvider(e.target.value as 'local_deterministic' | 'nvidia_nim')}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    >
+                                        <option value="local_deterministic">Local Deterministic</option>
+                                        <option value="nvidia_nim">NVIDIA NIM (Opt-In)</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="block text-slate-400">Model</label>
+                                    <select
+                                        value={model}
+                                        disabled={provider !== 'nvidia_nim'}
+                                        onChange={(e) => setModel(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 disabled:opacity-50"
+                                    >
+                                        {nim.supported_models.map((m) => (
+                                            <option key={m} value={m}>
+                                                {m}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            </div>
+                            <div className="grid grid-cols-3 gap-2">
+                                <div>
+                                    <label className="block text-slate-400">Capital ($)</label>
+                                    <input
+                                        type="number"
+                                        value={initialEquity}
+                                        onChange={(e) => setInitialEquity(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-slate-400">Lots</label>
+                                    <input
+                                        type="number"
+                                        step="0.01"
+                                        value={fixedLots}
+                                        onChange={(e) => setFixedLots(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-slate-400">Seed</label>
+                                    <input
+                                        type="number"
+                                        value={randomSeed}
+                                        onChange={(e) => setRandomSeed(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    />
+                                </div>
+                            </div>
+                            <div className="grid grid-cols-3 gap-2">
+                                <div>
+                                    <label className="block text-slate-400">Max Rounds</label>
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        max={3}
+                                        value={maxRounds}
+                                        onChange={(e) => setMaxRounds(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-slate-400">Max API Req</label>
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        max={20}
+                                        value={maxApiRequests}
+                                        onChange={(e) => setMaxApiRequests(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-slate-400">Token Cap</label>
+                                    <input
+                                        type="number"
+                                        min={500}
+                                        step={500}
+                                        value={tokenBudget}
+                                        onChange={(e) => setTokenBudget(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    />
+                                </div>
+                            </div>
+                            <div>
+                                <label className="block text-slate-400">Execution Mode</label>
+                                <select
+                                    value={executionMode}
+                                    onChange={(e) => setExecutionMode(e.target.value as 'sync' | 'async')}
+                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                >
+                                    <option value="sync">Run Immediately (Bounded)</option>
+                                    <option value="async">Queue Asynchronous Laravel Job</option>
+                                </select>
+                            </div>
+                            {provider === 'nvidia_nim' && (
+                                <label className="flex items-start gap-2 rounded-lg border border-amber-800 bg-amber-950/40 p-2.5 text-[11px] text-amber-200">
+                                    <input
+                                        type="checkbox"
+                                        checked={approveExternalRun}
+                                        onChange={(e) => setApproveExternalRun(e.target.checked)}
+                                        className="mt-0.5 rounded border-amber-600 bg-slate-950"
+                                    />
+                                    I explicitly authorize sending minimized summary statistics (no raw datasets) to NVIDIA NIM within configured budgets.
+                                </label>
+                            )}
+                            <button
+                                type="submit"
+                                disabled={busy !== null}
+                                className="w-full rounded-lg border border-cyan-700 bg-cyan-950 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                            >
+                                {busy === 'start-lab' ? 'Running 5-Agent Cycle...' : 'Start Lab Experiment'}
+                            </button>
+                        </form>
+                    )}
+                </section>
+
+                <section className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                    <h2 className="text-base font-semibold text-slate-100">Experimentation Lab History &amp; Agent Timeline</h2>
+                    {experiments.length === 0 ? (
+                        <p className="text-xs text-slate-400">No experiments recorded yet.</p>
+                    ) : (
+                        <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                            {experiments.map((exp) => (
+                                <div key={exp.uuid} className="rounded-lg border border-slate-800 bg-slate-950 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                                    <div>
+                                        <div className="font-semibold text-slate-100">{exp.name}</div>
+                                        <div className="text-[11px] text-slate-400">
+                                            {exp.dataset ? `${exp.dataset.symbol} ${exp.dataset.timeframe}` : '—'} ·{' '}
+                                            {exp.strategy ? `${exp.strategy.name} v${exp.strategy.version}` : '—'} ·{' '}
+                                            <span className="text-cyan-300">{exp.ai_provider ?? 'local_deterministic'}</span>
+                                        </div>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] uppercase text-slate-300">
+                                            {exp.status}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleInspectTimeline(exp.uuid)}
+                                            className="rounded border border-cyan-700 bg-cyan-950 px-2.5 py-1 text-[11px] text-cyan-200 hover:bg-cyan-900"
+                                        >
+                                            Agent Timeline
+                                        </button>
+                                        {exp.latest_run && (
+                                            <button
+                                                type="button"
+                                                onClick={() => onInspectBacktest(exp.latest_run!.uuid)}
+                                                className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                                            >
+                                                Charts
+                                            </button>
+                                        )}
+                                        <a
+                                            href={`/api/research/lab/experiments/${encodeURIComponent(exp.uuid)}/export`}
+                                            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                                        >
+                                            Export JSON
+                                        </a>
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+
+                    {loadingTimeline && (
+                        <div className="rounded-lg border border-cyan-800 bg-cyan-950/40 p-3 text-xs text-cyan-200">
+                            Loading 5-agent execution timeline...
+                        </div>
+                    )}
+
+                    {inspectedLab && (
+                        <div className="rounded-xl border border-cyan-800/80 bg-slate-950 p-4 space-y-3">
+                            <div className="flex items-center justify-between">
+                                <h3 className="text-sm font-semibold text-cyan-300">
+                                    Agent Timeline: {inspectedLab.name}
+                                </h3>
+                                <button
+                                    type="button"
+                                    onClick={() => setInspectedLab(null)}
+                                    className="text-xs text-slate-400 hover:text-slate-200"
+                                >
+                                    Close
+                                </button>
+                            </div>
+                            {!inspectedLab.lab_report?.messages?.length ? (
+                                <p className="text-xs text-slate-400">
+                                    This experiment ran in standalone backtest mode (no 5-agent lab timeline attached). Launch via AI Experimentation Lab above to record all 5 agents.
+                                </p>
+                            ) : (
+                                <div className="space-y-2.5">
+                                    {inspectedLab.lab_report.messages.map((m, idx) => (
+                                        <div key={`${m.role}-${idx}`} className="rounded-lg border border-slate-800 bg-slate-900 p-3 text-xs space-y-1">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <span className="font-semibold uppercase text-cyan-300">
+                                                        R{m.round_number} · {m.role.replace(/_/g, ' ')}
+                                                    </span>
+                                                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${providerBadge(m.provider_mode, m.used_fallback)}`}>
+                                                        {m.used_fallback ? 'FALLBACK → LOCAL DETERMINISTIC' : m.provider_mode.toUpperCase()} ({m.model_used})
+                                                    </span>
+                                                </div>
+                                                <span className="font-mono text-[11px] text-slate-500">
+                                                    {m.latency_ms}ms · {m.tokens_used} tok · Heuristic {(m.confidence * 100).toFixed(0)}% (Uncalibrated)
+                                                </span>
+                                            </div>
+                                            <p className="text-slate-200">{m.hypothesis_or_result}</p>
+                                            {m.fallback_reason && (
+                                                <p className="text-[11px] text-amber-300">Fallback note: {m.fallback_reason}</p>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </section>
+            </div>
+
+            {/* 3. Controlled Provider Comparison + Optional Background Research Worker */}
+            <div className="grid gap-6 lg:grid-cols-2">
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+                    <h2 className="text-base font-semibold text-slate-100">
+                        Controlled Provider Comparison (Local vs NVIDIA NIM)
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                        Metrics computed strictly from recorded research-memory runs. Zero fabricated NVIDIA activity.
+                    </p>
+                    <table className="w-full text-left text-xs font-mono">
+                        <thead className="border-b border-slate-800 text-slate-400">
+                            <tr>
+                                <th className="py-2">Metric</th>
+                                <th className="py-2">Local Deterministic</th>
+                                <th className="py-2">NVIDIA NIM</th>
+                            </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                            {[
+                                ['Experiments', labState.provider_comparison?.local_deterministic?.experiments_count ?? 0, labState.provider_comparison?.nvidia_nim?.experiments_count ?? 0],
+                                ['Memory Entries', labState.provider_comparison?.local_deterministic?.entries_count ?? 0, labState.provider_comparison?.nvidia_nim?.entries_count ?? 0],
+                                ['Fallback Rate', labState.provider_comparison?.local_deterministic?.fallback_rate_pct !== null && labState.provider_comparison?.local_deterministic?.fallback_rate_pct !== undefined ? `${labState.provider_comparison.local_deterministic.fallback_rate_pct}%` : 'N/A', labState.provider_comparison?.nvidia_nim?.fallback_rate_pct !== null && labState.provider_comparison?.nvidia_nim?.fallback_rate_pct !== undefined ? `${labState.provider_comparison.nvidia_nim.fallback_rate_pct}%` : 'N/A'],
+                                ['Reviewer Rejection %', labState.provider_comparison?.local_deterministic?.reviewer_rejection_rate_pct !== null && labState.provider_comparison?.local_deterministic?.reviewer_rejection_rate_pct !== undefined ? `${labState.provider_comparison.local_deterministic.reviewer_rejection_rate_pct}%` : 'N/A', labState.provider_comparison?.nvidia_nim?.reviewer_rejection_rate_pct !== null && labState.provider_comparison?.nvidia_nim?.reviewer_rejection_rate_pct !== undefined ? `${labState.provider_comparison.nvidia_nim.reviewer_rejection_rate_pct}%` : 'N/A'],
+                                ['Total Tokens', labState.provider_comparison?.local_deterministic?.total_tokens ?? 0, labState.provider_comparison?.nvidia_nim?.total_tokens ?? 0],
+                                ['Avg Latency (ms)', labState.provider_comparison?.local_deterministic?.avg_latency_ms ?? 'N/A', labState.provider_comparison?.nvidia_nim?.avg_latency_ms ?? 'N/A'],
+                                ['Mean OOS Net ($)', labState.provider_comparison?.local_deterministic?.mean_oos_net_profit ?? 'N/A', labState.provider_comparison?.nvidia_nim?.mean_oos_net_profit ?? 'N/A'],
+                            ].map(([label, loc, nimVal]) => (
+                                <tr key={String(label)}>
+                                    <td className="py-1.5 text-slate-400">{label}</td>
+                                    <td className="py-1.5 text-cyan-200">{String(loc)}</td>
+                                    <td className="py-1.5 text-emerald-200">{String(nimVal)}</td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </section>
+
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h2 className="text-base font-semibold text-slate-100">Optional Background Research Worker</h2>
+                            <p className="text-[11px] text-slate-400">
+                                Disabled by default. Processes approved local jobs while local services and PC remain running (stops on PC shutdown).
+                            </p>
+                        </div>
+                        <span
+                            className={`rounded-full border px-2.5 py-0.5 text-[11px] uppercase font-medium ${
+                                wState.enabled && wState.status === 'running'
+                                    ? 'border-emerald-700 bg-emerald-950 text-emerald-300'
+                                    : wState.status === 'paused'
+                                    ? 'border-amber-700 bg-amber-950 text-amber-300'
+                                    : 'border-slate-700 bg-slate-950 text-slate-400'
+                            }`}
+                        >
+                            {wState.status}
+                        </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-xs font-mono">
+                        <div className="rounded border border-slate-800 bg-slate-950 p-2">
+                            <div className="text-slate-500">Queue Depth</div>
+                            <div className="text-slate-100 font-semibold">{labState.worker.queue_depth} / {wState.max_queue_depth}</div>
+                        </div>
+                        <div className="rounded border border-slate-800 bg-slate-950 p-2">
+                            <div className="text-slate-500">Session Done</div>
+                            <div className="text-slate-100 font-semibold">{wState.session_completed_count} / {wState.max_experiments_per_session}</div>
+                        </div>
+                        <div className="rounded border border-slate-800 bg-slate-950 p-2">
+                            <div className="text-slate-500">Failed / Recov</div>
+                            <div className="text-slate-100 font-semibold">{wState.failed_job_count} / {wState.recovered_job_count}</div>
+                        </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                        <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => handleWorkerAction('enable')}
+                            className="rounded border border-emerald-700 bg-emerald-950 px-3 py-1.5 text-xs text-emerald-200 hover:bg-emerald-900 disabled:opacity-50"
+                        >
+                            Enable Worker
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => handleWorkerAction('pause')}
+                            className="rounded border border-amber-700 bg-amber-950 px-3 py-1.5 text-xs text-amber-200 hover:bg-amber-900 disabled:opacity-50"
+                        >
+                            Pause
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => handleWorkerAction('stop')}
+                            className="rounded border border-rose-700 bg-rose-950 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-900 disabled:opacity-50"
+                        >
+                            Stop
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null || !wState.enabled}
+                            onClick={() => handleWorkerAction('tick')}
+                            className="rounded border border-cyan-700 bg-cyan-950 px-3 py-1.5 text-xs text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                        >
+                            Process 1 Queued Job
+                        </button>
+                    </div>
+
+                    {validDatasets.length > 0 && (
+                        <form onSubmit={handleWorkerEnqueue} className="flex flex-wrap items-end gap-2 pt-2 border-t border-slate-800 text-xs">
+                            <select
+                                value={workerDsUuid || validDatasets[0]?.uuid}
+                                onChange={(e) => setWorkerDsUuid(e.target.value)}
+                                className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                            >
+                                {validDatasets.map((d) => (
+                                    <option key={d.uuid} value={d.uuid}>
+                                        {d.symbol} {d.timeframe}
+                                    </option>
+                                ))}
+                            </select>
+                            <select
+                                value={workerStrat}
+                                onChange={(e) => setWorkerStrat(e.target.value)}
+                                className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                            >
+                                <option value="ma_crossover">ma_crossover</option>
+                                <option value="rsi_signal">rsi_signal</option>
+                                <option value="breakout">breakout</option>
+                                <option value="buy_and_hold">buy_and_hold</option>
+                            </select>
+                            <input
+                                type="number"
+                                value={workerSeed}
+                                onChange={(e) => setWorkerSeed(e.target.value)}
+                                className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                title="Random seed"
+                            />
+                            <button
+                                type="submit"
+                                disabled={busy !== null}
+                                className="rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-slate-200 hover:bg-slate-700"
+                            >
+                                Enqueue Local Job
+                            </button>
+                        </form>
+                    )}
+                </section>
+            </div>
+        </div>
+    );
+}

@@ -1,0 +1,305 @@
+<?php
+
+namespace App\Http\Controllers\Research;
+
+use App\Http\Controllers\Controller;
+use App\Jobs\RunLabExperimentJob;
+use App\Models\Experiment;
+use App\Models\MarketDataset;
+use App\Models\Strategy;
+use App\Services\Research\ExperimentService;
+use App\Services\Research\PythonEngineBridge;
+use App\Services\Research\SafePathValidator;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Throwable;
+
+class ResearchLabController extends Controller
+{
+    public function __construct(
+        private readonly PythonEngineBridge $engineBridge,
+        private readonly ExperimentService $experimentService,
+        private readonly SafePathValidator $pathValidator,
+    ) {
+    }
+
+    /**
+     * Dedicated minimal harmless NVIDIA NIM connection test (never runs a research cycle).
+     */
+    public function testNvidiaConnection(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'model' => ['nullable', 'string', 'max:128'],
+            'approve_external' => ['sometimes', 'boolean'],
+        ]);
+
+        try {
+            $result = $this->engineBridge->testNvidiaConnection(
+                model: $validated['model'] ?? null,
+                approveExternal: (bool) ($validated['approve_external'] ?? false),
+            );
+
+            return response()->json($result);
+        } catch (Throwable $e) {
+            return response()->json([
+                'ok' => false,
+                'status' => 'connection_failed',
+                'message' => 'Connection check error: '.$e->getMessage(),
+                'errors' => [$e->getMessage()],
+            ], 500);
+        }
+    }
+
+    /**
+     * Launch a V1.2 multi-agent AI Experimentation Lab run (local deterministic or explicitly approved NVIDIA NIM).
+     */
+    public function startLabExperiment(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'name' => ['required', 'string', 'max:150'],
+            'dataset_uuid' => ['required', 'uuid'],
+            'strategy_uuid' => ['required', 'uuid'],
+            'provider' => ['required', 'string', 'in:local_deterministic,nvidia_nim'],
+            'model' => ['nullable', 'string', 'max:128'],
+            'initial_equity' => ['sometimes', 'numeric', 'min:100', 'max:10000000'],
+            'fixed_lots' => ['sometimes', 'numeric', 'min:0.01', 'max:10'],
+            'random_seed' => ['sometimes', 'integer', 'min:0', 'max:2147483647'],
+            'max_rounds' => ['sometimes', 'integer', 'min:1', 'max:3'],
+            'max_api_requests' => ['sometimes', 'integer', 'min:1', 'max:20'],
+            'token_budget' => ['sometimes', 'integer', 'min:500', 'max:100000'],
+            'pin_strategy' => ['sometimes', 'boolean'],
+            'approve_external' => ['sometimes', 'boolean'],
+            'execution_mode' => ['sometimes', 'string', 'in:sync,async'],
+        ]);
+
+        $provider = $validated['provider'];
+        $approveExternal = (bool) ($validated['approve_external'] ?? false);
+
+        if ($provider === 'nvidia_nim') {
+            if (! config('confluence.nvidia_nim.enabled') || empty(config('confluence.nvidia_nim.api_key'))) {
+                return back()->with('flash', [
+                    'type' => 'error',
+                    'message' => 'NVIDIA NIM is disabled or NVIDIA_NIM_API_KEY is missing in .env. Switch to Local Deterministic mode or configure .env first.',
+                ]);
+            }
+            if (! $approveExternal) {
+                return back()->with('flash', [
+                    'type' => 'warning',
+                    'message' => 'External NVIDIA NIM requests require explicit authorization checkbox confirmation before starting.',
+                ]);
+            }
+        }
+
+        $dataset = MarketDataset::query()->where('uuid', $validated['dataset_uuid'])->firstOrFail();
+        $strategy = Strategy::query()->where('uuid', $validated['strategy_uuid'])->firstOrFail();
+
+        // Duplicate running guard for same name + dataset + strategy
+        $duplicateActive = Experiment::query()
+            ->where('market_dataset_id', $dataset->id)
+            ->where('strategy_id', $strategy->id)
+            ->where('name', $validated['name'])
+            ->whereIn('status', [Experiment::STATUS_PENDING, Experiment::STATUS_RUNNING])
+            ->exists();
+
+        if ($duplicateActive) {
+            return back()->with('flash', [
+                'type' => 'warning',
+                'message' => "An identical experiment [{$validated['name']}] is already pending or running.",
+            ]);
+        }
+
+        try {
+            $options = [
+                'provider' => $provider,
+                'model' => $validated['model'] ?? config('confluence.nvidia_nim.model'),
+                'initial_equity' => (float) ($validated['initial_equity'] ?? 10000.0),
+                'fixed_lots' => (float) ($validated['fixed_lots'] ?? 0.10),
+                'max_rounds' => (int) ($validated['max_rounds'] ?? 1),
+                'max_api_requests' => (int) ($validated['max_api_requests'] ?? 8),
+                'token_budget' => (int) ($validated['token_budget'] ?? 16000),
+                'pin_strategy' => (bool) ($validated['pin_strategy'] ?? true),
+                'approve_external' => $approveExternal,
+            ];
+
+            $experiment = $this->experimentService->create($strategy, $dataset, [
+                'name' => $validated['name'],
+                'random_seed' => (int) ($validated['random_seed'] ?? 42),
+                'configuration' => [
+                    'lab_mode' => true,
+                    'ai_provider' => $options['provider'],
+                    'ai_model' => $options['model'],
+                    'initial_equity' => $options['initial_equity'],
+                    'fixed_lots' => $options['fixed_lots'],
+                    'max_rounds' => $options['max_rounds'],
+                    'max_api_requests' => $options['max_api_requests'],
+                    'token_budget' => $options['token_budget'],
+                    'pin_strategy' => $options['pin_strategy'],
+                ],
+            ]);
+
+            if (($validated['execution_mode'] ?? 'sync') === 'async') {
+                RunLabExperimentJob::dispatch($experiment->uuid, $options);
+
+                return back()->with('flash', [
+                    'type' => 'success',
+                    'message' => "Lab experiment [{$experiment->name}] queued asynchronously (UUID {$experiment->uuid}).",
+                ]);
+            }
+
+            $result = $this->engineBridge->executeLabExperiment($experiment, $options);
+            $run = $result['run'];
+
+            return back()->with('flash', [
+                'type' => 'success',
+                'message' => "5-Agent Lab experiment completed ({$run->trade_count} trades, net {$run->net_profit} USD, provider={$provider}).",
+            ]);
+        } catch (Throwable $e) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'Experimentation Lab run failed: '.$e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Load the 5-agent execution timeline, evidence, disagreements, and API usage for a lab experiment.
+     */
+    public function showLabExperiment(Experiment $experiment): JsonResponse
+    {
+        $experiment->load(['strategy', 'marketDataset', 'backtestRuns']);
+        $latestRun = $experiment->backtestRuns->sortByDesc('id')->first();
+
+        $labReport = null;
+        $reportCandidate = $experiment->results_path ?? ($latestRun?->metrics['ai_lab']['lab_report_path'] ?? null);
+        if (is_string($reportCandidate) && str_ends_with($reportCandidate, '_lab_report.json')) {
+            try {
+                $safe = $this->pathValidator->assertExistingFileWithinRoot($reportCandidate);
+                $decoded = json_decode((string) file_get_contents($safe), true);
+                if (is_array($decoded)) {
+                    $labReport = $decoded;
+                }
+            } catch (Throwable) {
+                $labReport = null;
+            }
+        }
+
+        return response()->json([
+            'uuid' => $experiment->uuid,
+            'name' => $experiment->name,
+            'status' => $experiment->status,
+            'random_seed' => $experiment->random_seed,
+            'configuration' => $experiment->configuration,
+            'started_at' => $experiment->started_at?->toIso8601String(),
+            'finished_at' => $experiment->finished_at?->toIso8601String(),
+            'strategy' => $experiment->strategy ? [
+                'name' => $experiment->strategy->name,
+                'version' => $experiment->strategy->version,
+            ] : null,
+            'dataset' => $experiment->marketDataset ? [
+                'symbol' => $experiment->marketDataset->symbol,
+                'timeframe' => $experiment->marketDataset->timeframe,
+                'bar_count' => $experiment->marketDataset->bar_count,
+            ] : null,
+            'latest_run_uuid' => $latestRun?->uuid,
+            'lab_report' => $labReport,
+        ]);
+    }
+
+    /**
+     * Download the structured JSON research report for an experiment.
+     */
+    public function exportLabReport(Experiment $experiment): Response
+    {
+        $data = $this->showLabExperiment($experiment)->getData(true);
+        $filename = 'confluence_research_report_'.substr($experiment->uuid, 0, 8).'.json';
+
+        return response(json_encode($data, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), 200, [
+            'Content-Type' => 'application/json',
+            'Content-Disposition' => "attachment; filename=\"{$filename}\"",
+        ]);
+    }
+
+    /**
+     * Explicit user control for the optional, disabled-by-default background research worker.
+     */
+    public function controlWorker(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'action' => ['required', 'string', 'in:enable,pause,stop,tick'],
+            'max_experiments' => ['sometimes', 'integer', 'min:1', 'max:50'],
+            'max_requests' => ['sometimes', 'integer', 'min:1', 'max:20'],
+            'daily_budget' => ['sometimes', 'integer', 'min:1', 'max:1000'],
+            'token_budget' => ['sometimes', 'integer', 'min:500', 'max:200000'],
+            'schedule_seconds' => ['sometimes', 'integer', 'min:30', 'max:86400'],
+        ]);
+
+        try {
+            if ($validated['action'] === 'tick') {
+                $res = $this->engineBridge->workerTick();
+                $msg = ($res['processed'] ?? false)
+                    ? "Background worker processed job {$res['job_id']} ({$res['status']})."
+                    : 'Worker tick skipped: '.($res['reason'] ?? 'idle');
+
+                return back()->with('flash', ['type' => 'success', 'message' => $msg]);
+            }
+
+            $this->engineBridge->workerControl($validated['action'], [
+                'max_experiments' => $validated['max_experiments'] ?? null,
+                'max_requests' => $validated['max_requests'] ?? null,
+                'daily_budget' => $validated['daily_budget'] ?? null,
+                'token_budget' => $validated['token_budget'] ?? null,
+                'schedule_seconds' => $validated['schedule_seconds'] ?? null,
+            ]);
+
+            return back()->with('flash', [
+                'type' => 'success',
+                'message' => "Background research worker updated: action={$validated['action']}.",
+            ]);
+        } catch (Throwable $e) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'Worker control failed: '.$e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Enqueue an approved historical research job into the bounded worker queue.
+     */
+    public function enqueueWorkerJob(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'dataset_uuid' => ['required', 'uuid'],
+            'strategy_name' => ['nullable', 'string', 'in:buy_and_hold,ma_crossover,rsi_signal,breakout'],
+            'provider' => ['required', 'string', 'in:local_deterministic,nvidia_nim'],
+            'model' => ['nullable', 'string', 'max:128'],
+            'random_seed' => ['sometimes', 'integer', 'min:0', 'max:2147483647'],
+            'max_rounds' => ['sometimes', 'integer', 'min:1', 'max:3'],
+        ]);
+
+        $dataset = MarketDataset::query()->where('uuid', $validated['dataset_uuid'])->firstOrFail();
+
+        try {
+            $res = $this->engineBridge->workerEnqueue(
+                dataset: $dataset,
+                strategyOverride: $validated['strategy_name'] ?? null,
+                provider: $validated['provider'],
+                model: $validated['model'] ?? null,
+                seed: (int) ($validated['random_seed'] ?? 42),
+                maxRounds: (int) ($validated['max_rounds'] ?? 1),
+            );
+
+            return back()->with('flash', [
+                'type' => 'success',
+                'message' => 'Enqueued background research job: '.($res['job']['job_id'] ?? 'queued'),
+            ]);
+        } catch (Throwable $e) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'Unable to enqueue job: '.$e->getMessage(),
+            ]);
+        }
+    }
+}

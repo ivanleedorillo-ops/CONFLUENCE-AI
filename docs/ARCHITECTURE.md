@@ -1,51 +1,46 @@
-# System Architecture
+# System Architecture (V1.1 + V1.2)
 
-CONFLUENCE AI enforces a clean boundary between web presentation, structured metadata persistence, deterministic numerical simulation, read-only market data acquisition, and optional AI reasoning.
+## End-to-End Multi-Agent Research Architecture
 
-## High-Level Topology
-
-```
-+-------------------------------------------------------------------+
-|  React 19 + TypeScript + Tailwind CSS 4 + Inertia.js (web/)       |
-|  Dark Research Terminal — Read/Trigger Only, Zero Business Logic  |
-+-------------------------------+-----------------------------------+
-                                | HTTP + CSRF (UUID route keys)
-+-------------------------------v-----------------------------------+
-|  Laravel 13 Application (web/app/)                                |
-|  - Research Controllers (DashboardController, ResearchActions)    |
-|  - Research Services (Registries, State Machines, Audit, Path)    |
-|  - 6 Eloquent Models (guarded='*', HasUuids, Secret-in-JSON Guard)|
-|  - PythonEngineBridge (arg-array Process::run, Base64 JSON params)|
-+----------------+--------------------------------+-----------------+
-                 |                                |
-                 v                                v
-+--------------------------------+  +-------------------------------+
-| MariaDB (`confluence_ai`)      |  | Python 3.12 (.venv)           |
-| 15 tables (6 research tables)  |  | - engine/ (MT5 RO, Validator) |
-| Structured metadata & audit    |  | - backtesting/ (Simulator)    |
-| NEVER stores raw candle blobs  |  | - agents/ (5 Agents + Memory) |
-+--------------------------------+  +---------------+---------------+
-                                                    |
-                                                    v
-                                    +-------------------------------+
-                                    | E:\CONFLUENCE-DATA            |
-                                    | - market_data/raw (Parquet)   |
-                                    | - market_data/processed       |
-                                    | - backtest_results (JSON)     |
-                                    | - research_memory (JSONL)     |
-                                    | - experiments / reports / etc |
-                                    +-------------------------------+
+```text
+          HISTORICAL MARKET DATA (Parquet on E:\CONFLUENCE-DATA)
+                             |
+                             v
+             DATA VALIDATION (UTC, OHLC, Rollover vs Holiday Gaps)
+                             |
+                             v
+           NON-LEAKING MEMORY RETRIEVAL (Excludes Holdout & Future)
+                             |
+                             v
+       AGENT 1: MARKET ANALYST (Local Deterministic or NVIDIA NIM)
+                             |
+                             v
+     AGENT 2: STRATEGY RESEARCHER (Approved Templates Only — Zero Eval)
+                             |
+                             v
+       AGENT 3: RISK ANALYST (Pre-Backtest Leverage & Spread Audit)
+                             |
+                             v
+      DETERMINISTIC BACKTESTING ENGINE (Authoritative — Never LLM)
+                             |
+                             v
+      AGENT 4: BACKTEST REVIEWER (IS vs OOS, Leakage, Overfitting)
+                             |
+                             v
+     AGENT 5: RESEARCH COORDINATOR (Synthesis, Disagreements, Next Step)
+                             |
+                             v
+     PERSISTENT RESEARCH MEMORY (JSONL) + MARIADB + VISUAL DASHBOARD
 ```
 
-## Directory Ownership
+## Provider Abstraction (`agents/providers/nvidia_nim.py`)
 
-| Directory | Purpose |
-|---|---|
-| `web/` | Laravel 13 backend, Eloquent models, research services, Inertia/React UI |
-| `config/` | Instrument contract specifications (`instruments.json` — XAUUSD vs EURUSD) |
-| `engine/` | Read-only MT5 adapter, UTC OHLCV normalization, validation, causal features, atomic storage, CLI |
-| `backtesting/` | Deterministic next-bar-open simulator, 4 baseline strategies, metrics, OOS/walk-forward validation |
-| `agents/` | 5 modular research agents, Pydantic schemas, optional NVIDIA NIM adapter, persistent memory store |
-| `tests/` | Python `pytest` test suite |
-| `docs/` | Maintained architecture, security, methodology, testing, and ADR documentation |
-| `E:\CONFLUENCE-DATA` | External research storage root for Parquet candle histories, backtest artifacts, and memory logs |
+- **Mode 1 — `local_deterministic`**: Executes audited mathematical/statistical logic locally with 0 external calls, 0 tokens, and full reproducibility.
+- **Mode 2 — `nvidia_nim`**: Invokes NVIDIA OpenAI-compatible `/chat/completions` strictly when `NVIDIA_NIM_ENABLED=true`, `NVIDIA_NIM_API_KEY` is present in server environment, `allow_external_transmission=True` is explicitly granted, and cycle/daily request & token budgets remain available.
+- **Schema Guard & Honest Fallback**: Every NVIDIA response is parsed and validated against role-specific Pydantic v2 schemas (`MarketAnalystOutputSchema`, `StrategyResearcherOutputSchema`, `RiskAnalystOutputSchema`, `BacktestReviewerOutputSchema`, `ResearchCoordinatorOutputSchema`). Any HTTP failure, timeout, 429 exhaustion, malformed JSON, or schema rejection triggers a clean local fallback labeled transparently as `used_fallback=true`, `provider_mode="local_deterministic"`.
+
+## Optional Background Research Worker (`agents/worker.py` + `RunLabExperimentJob`)
+
+- Disabled by default (`enabled=false`, `status="stopped"`).
+- Persists state and bounded queue (default max depth 20) to `E:\CONFLUENCE-DATA\checkpoints\worker_state.json` and `worker_queue.json`.
+- Prevents duplicate jobs via SHA-256 `job_key`, recovers stale `running` locks after crashes, blocks unauthorized external NVIDIA calls (`allow_external_provider=false` by default), and stops cleanly whenever the local PC shuts down.

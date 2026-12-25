@@ -1,35 +1,27 @@
-# Quantitative Research Methodology
+# Quantitative Research Methodology & V1.1 Verification Findings
 
-CONFLUENCE AI treats backtesting as scientific hypothesis falsification, never as curve-fitting for marketing curves.
+## V1.1 Independent Quantitative Audit Findings
 
-## Core Principles
+1. **Accounting Verification**: All 4 completed baseline runs reconciled with `0.000000` drift between `reported net_profit` and `sum(trade.net_pnl_usd)` and `0.000000` max per-trade reconciliation error (`gross_pnl - spread - slippage - commission == net_pnl`).
+2. **XAUUSD >30% Drawdown Root Cause (Verified Real Market Physics)**:
+   - Over Sep–Dec 2026, Spot Gold (`XAUUSD`) traded between `$3,435.90` and `$4,268.41/oz` (`24.23%` 90-day range, single H1 candle range up to `$184.13/oz`).
+   - At median `$3,935/oz`, `0.10 lot` (`10 oz`) carries `$39,350` notional exposure on a `$10,000` test account (`3.93x` leverage) vs `EURUSD` `0.10 lot` (`$11,125` notional = `1.11x` leverage). Without a stop-loss, normal Gold volatility pushed drawdowns past the `30%` circuit breaker.
+3. **52 XAUUSD Data Gaps Root Cause (Verified Market Schedule)**:
+   - `50 / 52` non-weekend gaps in `XAUUSD M15/H1` are recurring daily CME/broker maintenance rollovers (`22:00/22:45 → 00:00/01:00 UTC`).
+   - `2 / 52` gaps are holiday early closes (`2026-11-26` US Thanksgiving, `2026-12-24` Christmas Eve).
+   - `XAUUSD H4` and `EURUSD M15/H1/H4` exhibit **0** unexpected gaps (`12` normal weekend closures each).
+   - `EURUSD` MT5 feed reports `0` spread on median bars; the simulator explicitly falls back to `default_spread_points` (`12 pts`) on zero-spread bars rather than assuming zero cost.
+4. **Confirmed V1.1 Defects Fixed**:
+   - **Sortino Ratio**: Migrated from negative-subset std to true full-sample downside semi-deviation (`sqrt(mean(min(r_t, 0)^2))`).
+   - **Daily Rollover Classification**: Separated `daily_rollover_gap_count` from `weekend_gap_count` and true `unexpected_gap_count`, plus added `zero_spread_bar_count`, `max_spread_points`, `sample_span_days`, and `max_open_gap_pct`.
+   - **Post-Stop-Loss Cooldown**: Blocked same-direction immediate next-bar re-entry after intrabar `stop_loss` until the strategy signal resets.
+   - **Walk-Forward Fold 1 Sizing**: Scaled initial training window to `max(min_train_bars, 35% of dataset)` instead of fixed 40 bars.
+   - **CostModel Slippage Multiplier**: Decoupled `slippage_multiplier` from `spread_multiplier`, added `bar_close` to `EquityPoint` and `peak_leverage_ratio` to `PerformanceMetrics`.
+   - **Heuristic Scores**: Explicitly labeled all agent confidence scores as `score_is_calibrated = false` (`heuristic_uncalibrated`).
+5. **90-Day Sample Limitation**: Any sample under `180` days triggers an explicit data-validation warning because ~90 days spans too few macro regimes to validate long-term robustness.
 
-1. **Zero Look-Ahead Leakage (`next_bar_open` Execution)**
-   - Every indicator and strategy signal at bar index `t` may read strictly from closed OHLCV rows `[0..t]`.
-   - Orders triggered by `signal[t]` execute strictly at `bar[t+1].open`.
-   - Automated prefix/future-perturbation testing (`backtesting.validation.check_no_lookahead_leakage`) perturbs bars `[k..N]` and verifies `signals[0..k-1]` remain identical.
+## Anti-Overfitting & Memory Retrieval Guardrails
 
-2. **MT5 BID-Price Bar & Instrument-Specific Accounting**
-   - MT5 historical candles represent **BID** prices.
-   - Long entries and short exits fill at **ASK** (`bid + spread + slippage`).
-   - Long exits and short entries fill at **BID** (`bid - slippage`).
-   - Round-turn commission is split 50/50 across entry and exit.
-   - Distinct contract specifications are enforced via `config/instruments.json`:
-     - **XAUUSD**: `contract_size = 100`, `point = 0.01`, `digits = 2` ($1.00 per 0.01 move per 1.0 lot)
-     - **EURUSD**: `contract_size = 100000`, `point = 0.00001`, `digits = 5` ($1.00 per 0.00001 move per 1.0 lot)
-
-3. **Data Quality Without Silent Fabrication**
-   - Timestamps are normalized to UTC and audited for duplicates, ordering, invalid OHLC relationships, negative volumes/spreads, and incomplete current forming candles.
-   - Standard FX/Gold weekend closures are distinguished from non-weekend gaps (for example, Spot Gold `XAUUSD` exhibits a recurring ~1–2 hour daily rollover maintenance pause around `22:45–01:00 UTC`).
-   - Missing candles are **reported transparently and never invented or forward-filled**.
-
-4. **Anti-Overfitting Validation Suite**
-   - **Chronological Train/Test Split (default 70/30)**: strict temporal ordering (`max(train_ts) < min(test_ts)`), explicitly labeled `in_sample` vs `out_of_sample`.
-   - **Passive Baseline Comparison**: every OOS test is compared against `buy_and_hold` over the exact same OOS window.
-   - **Transaction-Cost Sensitivity**: scales spread, slippage, and commission across `0.5x`, `1.0x`, `1.5x`, `2.0x`.
-   - **Expanding-Window Walk-Forward**: evaluates consistency across multiple chronological folds.
-   - **Anti-Cherry-Picking**: unsuccessful experiments, failed strategies, and negative hypotheses are permanently recorded in MariaDB and `E:\CONFLUENCE-DATA\research_memory\memory_log.jsonl`.
-
-5. **Honest Metric Reporting**
-   - Uncomputable statistics (`win_rate_pct` with 0 trades, `profit_factor` with 0 losing trades, Sharpe/Sortino with zero volatility) remain `null` / `N/A` and are never fabricated.
-   - Historical profitability NEVER guarantees future returns.
+- Chronological train/test separation (`70/30`), untouched holdout comparison against `buy_and_hold`, cost sensitivity (`0.5x–2.0x`), walk-forward folds, and future-perturbation anti-leakage verification.
+- `ResearchMemoryStore.retrieve_prior_findings()` excludes `is_holdout_result=True` entries and enforces optional `before_utc` cutoffs so future holdout results never leak into earlier research stages.
+- Deterministic risk and anti-leakage rejections CANNOT be overridden by an LLM agent.

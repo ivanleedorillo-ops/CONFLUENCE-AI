@@ -1,4 +1,4 @@
-"""Structured Pydantic schemas for CONFLUENCE AI research agent messages and memory."""
+"""Strict Pydantic v2 schemas for CONFLUENCE AI V1.2 multi-agent outputs, hypotheses, and memory."""
 
 from __future__ import annotations
 
@@ -23,9 +23,75 @@ EpistemicLabel = Literal[
     "reviewer_finding",
 ]
 
+ApprovedStrategyName = Literal["buy_and_hold", "ma_crossover", "rsi_signal", "breakout"]
+ProviderMode = Literal["local_deterministic", "nvidia_nim"]
+
+
+class MarketAnalystOutputSchema(BaseModel):
+    """Strict validated schema for Agent 1 (Market Analyst) — works for both local & NVIDIA NIM."""
+
+    hypothesis_id: str = Field(..., min_length=3, max_length=80)
+    regime_hypothesis: str = Field(..., min_length=3, max_length=120)
+    proposed_mechanism: str = Field(..., min_length=10, max_length=600)
+    falsification_criteria: str = Field(..., min_length=10, max_length=600)
+    recommended_baseline_strategy: ApprovedStrategyName
+    limitations: list[str] = Field(..., min_length=1)
+    summary: str = Field(..., min_length=10, max_length=800)
+    heuristic_score: float = Field(..., ge=0.0, le=1.0)
+
+
+class StrategyResearcherOutputSchema(BaseModel):
+    """Strict validated schema for Agent 2 (Strategy Researcher) — approved templates ONLY, zero arbitrary code."""
+
+    strategy_name: ApprovedStrategyName
+    parameters: dict[str, int | float | bool] = Field(default_factory=dict)
+    entry_rule: str = Field(..., min_length=10, max_length=500)
+    exit_rule: str = Field(..., min_length=10, max_length=500)
+    invalidation_criteria: str = Field(..., min_length=10, max_length=500)
+    rationale: str = Field(..., min_length=10, max_length=600)
+
+
+class RiskAnalystOutputSchema(BaseModel):
+    """Strict validated schema for Agent 3 (Risk Analyst) pre- and post-backtest critique."""
+
+    risk_verdict: Literal["acceptable_within_test_limits", "proceed_with_caution", "reject_or_revise"]
+    flags: list[str] = Field(default_factory=list)
+    assumption_challenges: list[str] = Field(default_factory=list)
+    recommended_max_lots: float = Field(..., gt=0.0, le=10.0)
+    summary: str = Field(..., min_length=10, max_length=700)
+
+
+class BacktestReviewerOutputSchema(BaseModel):
+    """Strict validated schema for Agent 4 (Backtest Reviewer) post-simulation audit."""
+
+    review_verdict: Literal[
+        "promising_requires_longer_history",
+        "insufficient_evidence_to_advance",
+        "revise_hypothesis",
+        "invalid_methodology",
+    ]
+    findings: list[str] = Field(default_factory=list)
+    overfitting_risk: Literal["low", "moderate", "high", "critical"]
+    unsupported_claims_rejected: list[str] = Field(default_factory=list)
+    summary: str = Field(..., min_length=10, max_length=700)
+
+
+class ResearchCoordinatorOutputSchema(BaseModel):
+    """Strict validated schema for Agent 5 (Research Coordinator) synthesis & next bounded step."""
+
+    decision: Literal[
+        "archive_hypothesis_negative_evidence",
+        "revise_parameters_in_sample_only",
+        "retain_for_extended_history_validation",
+        "reject_invalid_methodology",
+    ]
+    disagreements: list[str] = Field(default_factory=list)
+    next_bounded_experiment: str = Field(..., min_length=10, max_length=500)
+    summary: str = Field(..., min_length=10, max_length=900)
+
 
 class AgentMessage(BaseModel):
-    """Structured, validated output emitted by every research agent."""
+    """Structured, validated envelope emitted by every research agent."""
 
     agent: str = Field(..., min_length=1, max_length=100)
     role: AgentRole
@@ -36,10 +102,19 @@ class AgentMessage(BaseModel):
     structured_payload: dict[str, Any] = Field(default_factory=dict)
     evidence: dict[str, Any] = Field(default_factory=dict)
     confidence: float = Field(..., ge=0.0, le=1.0)
+    score_is_calibrated: bool = False
+    score_basis: Literal["heuristic_uncalibrated", "empirically_calibrated"] = "heuristic_uncalibrated"
     uncertainty_notes: list[str] = Field(default_factory=list)
     timestamp_utc: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     experiment_id: str | None = None
-    provider_mode: Literal["local_deterministic", "nvidia_nim"] = "local_deterministic"
+    round_number: int = 1
+    requested_provider: ProviderMode = "local_deterministic"
+    provider_mode: ProviderMode = "local_deterministic"
+    model_used: str = "local-deterministic-v1"
+    used_fallback: bool = False
+    fallback_reason: str | None = None
+    latency_ms: float = 0.0
+    tokens_used: int = 0
     disclaimer: str = (
         "Agent output represents a research hypothesis or analytical review — never a verified guarantee of future market returns."
     )
@@ -71,10 +146,21 @@ class ResearchMemoryEntry(BaseModel):
     symbol: str | None = None
     timeframe: str | None = None
     experiment_id: str | None = None
+    hypothesis_id: str | None = None
     summary: str
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    score_is_calibrated: bool = False
     outcome_status: Literal["positive", "negative", "inconclusive", "informational"] = "informational"
+    provider_mode: ProviderMode = "local_deterministic"
+    requested_provider: ProviderMode = "local_deterministic"
+    model_used: str = "local-deterministic-v1"
+    used_fallback: bool = False
+    latency_ms: float = 0.0
+    tokens_used: int = 0
+    is_holdout_result: bool = False
+    data_period_end_utc: str | None = None
+    experiment_config: dict[str, Any] = Field(default_factory=dict)
     evidence: dict[str, Any] = Field(default_factory=dict)
     learning_note: str = (
-        "Retained in structured research memory to guide future hypothesis selection; does not retrain LLM weights."
+        "Retained in structured research memory for retrieval-guided hypothesis selection; does not retrain LLM weights."
     )

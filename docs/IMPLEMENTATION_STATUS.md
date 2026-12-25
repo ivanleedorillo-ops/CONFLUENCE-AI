@@ -1,23 +1,21 @@
-# Implementation Status
+# Implementation Status (V1 + V1.1 + V1.2)
 
-Distinction between **Verified Implemented** (tested and executed in this workspace) and **Planned Future Work**.
+## Verified Implemented
 
-## Verified Implemented (V1 MVP Complete)
+| Release | Module | Verified Status |
+|---|---|---|
+| **V1** | 6 Eloquent models, 6 Research Services, Read-Only MT5 Adapter, 6 validated 90-day Parquet datasets (`XAUUSD`/`EURUSD` × `M15`/`H1`/`H4`), Deterministic Simulator, 4 Baseline Strategies | Complete & verified |
+| **V1.1** | Independent mathematical audit, 6 MariaDB SHA-256 checksum checks, XAUUSD drawdown & 52-gap root-cause investigation, 5 confirmed defect fixes (Sortino, rollover classification, SL cooldown, WF Fold 1, CostModel slippage multiplier) | Complete & verified |
+| **V1.1** | Visual Intelligence Dashboard (`BacktestCharts.tsx`): Interactive SVG Equity Curve with Trade Markers & Risk-Halt Annotations, Underwater Drawdown Chart with duration & threshold line, IS vs OOS vs Buy-and-Hold Chart, Cost Sensitivity Bar Chart + Table, Walk-Forward Folds, Failed-Run Diagnostics Inspector | Complete & verified |
+| **V1.1** | Agent falsifiability audit & explicit `heuristic_uncalibrated` score labeling | Complete & verified |
+| **V1.2** | Secure NVIDIA NIM provider (`NvidiaNimProvider`), `Test NVIDIA Connection` endpoint & UI, outbound context redaction/minimization, per-cycle & daily request/token budgets, backoff + jitter | Complete & verified (mocked; live external calls remain **disabled pending user API key & approval**) |
+| **V1.2** | All 5 agents upgraded (`MarketAnalyst`, `StrategyResearcher`, `RiskAnalyst` pre-backtest critique, `BacktestReviewer`, `ResearchCoordinator`) supporting both Local Deterministic and NVIDIA NIM with strict Pydantic schemas and honest fallback | Complete & verified |
+| **V1.2** | **AI Experimentation Lab** dashboard tab, 5-agent execution timeline, provider/model/fallback badges, JSON report export, Controlled Provider Comparison table, async `RunLabExperimentJob` | Complete & verified |
+| **V1.2** | Enhanced persistent `ResearchMemoryStore` with temporal/holdout anti-leakage retrieval & provider comparison index | Complete & verified |
+| **V1.2** | Optional disabled-by-default `BackgroundResearchWorker` with bounded queue, duplicate guard, crash recovery, pause/stop/enable/tick controls | Complete & verified |
 
-| Area | Verification Evidence |
-|---|---|
-| **Milestone 4B — Eloquent Models** | 6 models completed (`MarketDataset`, `ResearchAgent`, `Strategy`, `Experiment`, `BacktestRun`, `AuditEvent`), `RejectsCredentialsInJson` trait, 13 model tests passing on SQLite `:memory:` |
-| **Milestone 4C — Research Services** | `SafePathValidator`, `AuditEventService`, `MarketDatasetRegistry`, `ResearchAgentRegistry`, `StrategyRegistry`, `ExperimentService`, `BacktestResultService`, 6 service integration test suites passing |
-| **Milestone 5A — Python Research Engine & MT5 Read-Only Data** | Project-local `.venv` with pinned `requirements.txt`; read-only `MT5ReadOnlyAdapter`; UTC OHLCV normalizer & validator; causal technical features; atomic `E:\CONFLUENCE-DATA` Parquet storage; 6 real 90-day datasets (`XAUUSD` & `EURUSD` × `M15`, `H1`, `H4`) synced, validated, and registered in MariaDB |
-| **Milestone 5B — Deterministic Backtesting & Validation** | `DeterministicBacktester` (`next_bar_open`, MT5 BID-bar spread/slippage/commission, distinct XAUUSD/EURUSD specs, drawdown circuit breaker); 4 baselines (`buy_and_hold`, `ma_crossover`, `rsi_signal`, `breakout`); chronological OOS + passive benchmark + cost sensitivity + walk-forward + anti-leakage verification; real baseline backtests executed & persisted to MariaDB + `E:\CONFLUENCE-DATA\backtest_results` |
-| **Phase 5 — Laravel + React Dashboard Integration** | `PythonEngineBridge`, `DashboardController`, `ResearchActionController`, Artisan commands, dynamic Inertia page resolver, Tailwind CSS 4 TSX source scanning, strict `tsconfig.json`, 9-module dark research terminal backed strictly by real DB/storage records; 22 PHPUnit tests + `tsc --noEmit` + Vite production build passing |
-| **Phase 6 — Modular AI Research Layer & Memory** | 5 research agents (`MarketAnalyst`, `StrategyResearcher`, `RiskAnalyst`, `BacktestReviewer`, `ResearchCoordinator`), Pydantic `AgentMessage` schemas, optional `NvidiaNimProvider` (disabled by default, explicit external transmission gate), persistent JSONL `ResearchMemoryStore`; 26 pytest tests passing; 2 live research cycles recorded to `E:\CONFLUENCE-DATA\research_memory` |
+## Pending User Action / Not Yet Activated
 
-## Planned / Not Yet Implemented (Post-MVP)
-
-- Interactive equity-curve & drawdown SVG/Canvas charts rendered from `equity_curve.json` inside the Backtest Results detail drawer
-- Background Laravel Queue workers for long-running multi-year parameter sweeps / walk-forward batch jobs
-- Multi-year historical data archival beyond the initial 90-day window (1–5 years)
-- User authentication & role-based access control if deployed beyond single-user localhost
-- Automated browser E2E test suite (Playwright) against the live dashboard
-- Optional human-approved NVIDIA NIM interactive analysis panel when the user explicitly opts in and supplies `NVIDIA_NIM_API_KEY`
+- **Live NVIDIA NIM Smoke Test**: Pending user configuring `NVIDIA_NIM_API_KEY` locally in `web/.env`, setting `NVIDIA_NIM_ENABLED=true`, and explicitly approving an outbound test request.
+- **Host Apache VirtualHost Hardening**: Pending admin approval (documented in [SECURITY.md](./SECURITY.md)).
+- **Multi-Year Historical Datasets**: Current MT5 archive covers ~90 days; multi-year retrieval (1–5 years) is recommended before drawing strong statistical conclusions.

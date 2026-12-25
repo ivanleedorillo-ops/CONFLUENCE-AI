@@ -2,6 +2,7 @@
 
 namespace App\Services\Research;
 
+use App\Models\AuditEvent;
 use App\Models\BacktestRun;
 use App\Models\Experiment;
 use App\Models\MarketDataset;
@@ -15,6 +16,8 @@ class PythonEngineBridge
         private readonly MarketDatasetRegistry $datasetRegistry,
         private readonly ExperimentService $experimentService,
         private readonly BacktestResultService $backtestService,
+        private readonly SafePathValidator $pathValidator,
+        private readonly AuditEventService $audit,
     ) {
     }
 
@@ -43,6 +46,39 @@ class PythonEngineBridge
     public function diagnostics(): array
     {
         return $this->invokeCli(['diagnostics'], timeoutSeconds: 30);
+    }
+
+    /**
+     * Validate local NVIDIA NIM settings and optionally send one minimal harmless connection ping.
+     *
+     * @return array<string, mixed>
+     */
+    public function testNvidiaConnection(?string $model = null, bool $approveExternal = false): array
+    {
+        $args = ['test-nvidia'];
+        if ($model !== null && trim($model) !== '') {
+            $args[] = '--model';
+            $args[] = trim($model);
+        }
+        if ($approveExternal) {
+            $args[] = '--approve-external';
+        }
+
+        $payload = $this->invokeCli($args, timeoutSeconds: 45, forwardNimEnv: $approveExternal);
+
+        $this->audit->record(
+            eventType: 'nvidia.connection_test',
+            context: [
+                'ok' => (bool) ($payload['ok'] ?? false),
+                'status' => $payload['status'] ?? 'unknown',
+                'model' => $payload['model'] ?? $model,
+                'latency_ms' => $payload['latency_ms'] ?? null,
+                'approved_external' => $approveExternal,
+            ],
+            severity: ($payload['ok'] ?? false) ? AuditEvent::SEVERITY_INFO : AuditEvent::SEVERITY_WARNING,
+        );
+
+        return $payload;
     }
 
     /**
@@ -204,13 +240,266 @@ class PythonEngineBridge
     }
 
     /**
+     * Execute a V1.2 multi-agent collaborative Experimentation Lab cycle (local deterministic or approved NVIDIA NIM).
+     *
+     * @param  array<string, mixed>  $options
+     * @return array{run: BacktestRun, lab_report_path: string, payload: array<string, mixed>}
+     */
+    public function executeLabExperiment(
+        Experiment $experiment,
+        array $options = [],
+        ?string $correlationId = null
+    ): array {
+        $experiment->loadMissing(['strategy', 'marketDataset', 'researchAgent']);
+
+        $strategy = $experiment->strategy;
+        $dataset = $experiment->marketDataset;
+        $cfg = $experiment->configuration ?? [];
+
+        $requestedProvider = (string) ($options['provider'] ?? $cfg['ai_provider'] ?? 'local_deterministic');
+        $model = isset($options['model']) ? (string) $options['model'] : (isset($cfg['ai_model']) ? (string) $cfg['ai_model'] : null);
+        $approveExternal = (bool) ($options['approve_external'] ?? $cfg['approve_external'] ?? false);
+        $maxRounds = max(1, min((int) ($options['max_rounds'] ?? $cfg['max_rounds'] ?? 1), 3));
+        $maxApiRequests = max(1, min((int) ($options['max_api_requests'] ?? $cfg['max_api_requests'] ?? 8), 20));
+        $tokenBudget = max(500, min((int) ($options['token_budget'] ?? $cfg['token_budget'] ?? 16000), 100000));
+        $initialEquity = (float) ($options['initial_equity'] ?? $cfg['initial_equity'] ?? 10000.0);
+        $fixedLots = (float) ($options['fixed_lots'] ?? $cfg['fixed_lots'] ?? 0.10);
+        $seed = (int) ($experiment->random_seed ?? 42);
+        $useStrategyOverride = (bool) ($options['pin_strategy'] ?? $cfg['pin_strategy'] ?? true);
+
+        $runningExp = $this->experimentService->start($experiment, $correlationId);
+        $run = $this->backtestService->startRun(
+            $runningExp,
+            engineVersion: '0.1.0',
+            costAssumptions: [
+                'spread_mode' => 'bar_spread',
+                'initial_equity' => $initialEquity,
+                'fixed_lots' => $fixedLots,
+                'requested_provider' => $requestedProvider,
+            ],
+            correlationId: $correlationId
+        );
+
+        try {
+            $args = [
+                'run-research-cycle',
+                '--dataset-path', $dataset->storage_path,
+                '--symbol', $dataset->symbol,
+                '--timeframe', $dataset->timeframe,
+                '--experiment-id', $runningExp->uuid,
+                '--seed', (string) $seed,
+                '--provider', $requestedProvider,
+                '--initial-equity', (string) $initialEquity,
+                '--fixed-lots', (string) $fixedLots,
+                '--max-rounds', (string) $maxRounds,
+                '--max-api-requests', (string) $maxApiRequests,
+                '--token-budget', (string) $tokenBudget,
+                '--save-artifacts',
+            ];
+
+            if ($useStrategyOverride && $strategy?->name) {
+                $args[] = '--strategy-override';
+                $args[] = $strategy->name;
+            }
+            if ($model !== null && trim($model) !== '') {
+                $args[] = '--model';
+                $args[] = trim($model);
+            }
+            if ($requestedProvider === 'nvidia_nim' && $approveExternal) {
+                $args[] = '--approve-external';
+            }
+
+            $payload = $this->invokeCli(
+                $args,
+                timeoutSeconds: 240,
+                forwardNimEnv: ($requestedProvider === 'nvidia_nim' && $approveExternal)
+            );
+
+            if (! ($payload['ok'] ?? false)) {
+                throw new RuntimeException((string) ($payload['error'] ?? 'Multi-agent research cycle failed.'));
+            }
+
+            // Persist complete 5-agent lab report atomically inside E:\CONFLUENCE-DATA\experiments
+            $labReportPath = $this->pathValidator->assertSafePathWithinRoot(
+                $this->pathValidator->dataRoot().DIRECTORY_SEPARATOR.'experiments'.DIRECTORY_SEPARATOR.$runningExp->uuid.'_lab_report.json'
+            );
+            $dir = dirname($labReportPath);
+            if (! is_dir($dir)) {
+                mkdir($dir, 0777, true);
+            }
+            file_put_contents($labReportPath, json_encode($payload, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+
+            $summary = $payload['backtest_summary'] ?? [];
+            $metrics = $summary['metrics'] ?? [];
+            $artifacts = $payload['artifacts'] ?? [];
+
+            $completedRun = $this->backtestService->recordCompletion($run, [
+                'initial_equity' => $metrics['initial_equity'] ?? $initialEquity,
+                'final_equity' => $metrics['final_equity'] ?? $initialEquity,
+                'net_profit' => $metrics['net_profit'] ?? 0.0,
+                'trade_count' => $metrics['trade_count'] ?? 0,
+                'max_drawdown_pct' => $metrics['max_drawdown_pct'] ?? null,
+                'win_rate_pct' => $metrics['win_rate_pct'] ?? null,
+                'profit_factor' => $metrics['profit_factor'] ?? null,
+                'cost_assumptions' => $summary['cost_assumptions'] ?? $run->cost_assumptions,
+                'metrics' => [
+                    'summary' => $metrics,
+                    'risk_halted' => $summary['risk_halted'] ?? false,
+                    'execution_model' => $summary['execution_model'] ?? 'next_bar_open',
+                    'validation' => [
+                        'out_of_sample_evaluation' => $payload['out_of_sample_evaluation'] ?? null,
+                        'cost_sensitivity' => $payload['cost_sensitivity'] ?? [],
+                        'walk_forward' => $payload['walk_forward'] ?? null,
+                    ],
+                    'ai_lab' => [
+                        'requested_provider' => $payload['requested_provider'] ?? $requestedProvider,
+                        'rounds_completed' => $payload['rounds_completed'] ?? 1,
+                        'api_usage' => $payload['api_usage'] ?? null,
+                        'agent_count' => count($payload['messages'] ?? []),
+                        'lab_report_path' => $labReportPath,
+                    ],
+                    'disclaimer' => $summary['disclaimer'] ?? null,
+                ],
+                'trades_path' => $artifacts['trades_path'] ?? null,
+                'report_path' => $artifacts['report_path'] ?? null,
+            ], $correlationId);
+
+            $this->experimentService->complete(
+                $runningExp,
+                resultsPath: $labReportPath,
+                correlationId: $correlationId
+            );
+
+            $this->audit->record(
+                eventType: AuditEventService::EVENT_AI_REVIEW_COMPLETED,
+                context: [
+                    'experiment_uuid' => $runningExp->uuid,
+                    'requested_provider' => $requestedProvider,
+                    'rounds_completed' => $payload['rounds_completed'] ?? 1,
+                    'requests_used' => $payload['api_usage']['requests_used'] ?? 0,
+                    'tokens_used' => $payload['api_usage']['tokens_used'] ?? 0,
+                ],
+                subjectType: Experiment::class,
+                subjectIdentifier: $runningExp->uuid,
+                correlationId: $correlationId,
+            );
+
+            return [
+                'run' => $completedRun,
+                'lab_report_path' => $labReportPath,
+                'payload' => $payload,
+            ];
+        } catch (Throwable $e) {
+            $this->backtestService->recordFailure($run, $e->getMessage(), [], $correlationId);
+            $this->experimentService->fail($runningExp, $e->getMessage(), $correlationId);
+            throw $e;
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function workerStatus(): array
+    {
+        return $this->invokeCli(['worker-status'], timeoutSeconds: 20);
+    }
+
+    /**
+     * @param  array<string, int|null>  $limits
+     * @return array<string, mixed>
+     */
+    public function workerControl(string $action, array $limits = []): array
+    {
+        $args = ['worker-control', '--action', $action];
+        $flagMap = [
+            'max_experiments' => '--max-experiments',
+            'max_requests' => '--max-requests',
+            'daily_budget' => '--daily-budget',
+            'token_budget' => '--token-budget',
+            'schedule_seconds' => '--schedule-seconds',
+        ];
+        foreach ($flagMap as $key => $flag) {
+            if (isset($limits[$key]) && $limits[$key] !== null) {
+                $args[] = $flag;
+                $args[] = (string) $limits[$key];
+            }
+        }
+
+        $res = $this->invokeCli($args, timeoutSeconds: 20);
+        $this->audit->record(
+            eventType: 'worker.control',
+            context: ['action' => $action, 'limits' => $limits],
+        );
+
+        return $res;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function workerEnqueue(MarketDataset $dataset, ?string $strategyOverride, string $provider, ?string $model, int $seed, int $maxRounds): array
+    {
+        $args = [
+            'worker-enqueue',
+            '--dataset-path', $dataset->storage_path,
+            '--symbol', $dataset->symbol,
+            '--timeframe', $dataset->timeframe,
+            '--provider', $provider,
+            '--seed', (string) $seed,
+            '--max-rounds', (string) max(1, min($maxRounds, 3)),
+        ];
+        if ($strategyOverride !== null && $strategyOverride !== '') {
+            $args[] = '--strategy-override';
+            $args[] = $strategyOverride;
+        }
+        if ($model !== null && trim($model) !== '') {
+            $args[] = '--model';
+            $args[] = trim($model);
+        }
+
+        $res = $this->invokeCli($args, timeoutSeconds: 20);
+        $this->audit->record(
+            eventType: 'worker.enqueued',
+            context: [
+                'symbol' => $dataset->symbol,
+                'timeframe' => $dataset->timeframe,
+                'provider' => $provider,
+                'job_id' => $res['job']['job_id'] ?? null,
+            ],
+        );
+
+        return $res;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function workerTick(): array
+    {
+        $res = $this->invokeCli(['worker-tick'], timeoutSeconds: 180);
+        $this->audit->record(
+            eventType: 'worker.tick',
+            context: [
+                'processed' => (bool) ($res['processed'] ?? false),
+                'job_id' => $res['job_id'] ?? null,
+                'status' => $res['status'] ?? null,
+            ],
+        );
+
+        return $res;
+    }
+
+    /**
      * Invoke the Python research CLI using an explicit argument array (no shell interpolation).
      *
      * @param  list<string>  $subcommandArgs
      * @return array<string, mixed>
      */
-    private function invokeCli(array $subcommandArgs, int $timeoutSeconds = 120): array
-    {
+    private function invokeCli(
+        array $subcommandArgs,
+        int $timeoutSeconds = 120,
+        bool $forwardNimEnv = false
+    ): array {
         $command = array_merge(
             [
                 $this->pythonBinary(),
@@ -222,7 +511,23 @@ class PythonEngineBridge
             $subcommandArgs
         );
 
+        $env = [
+            'NVIDIA_NIM_BASE_URL' => (string) config('confluence.nvidia_nim.base_url', 'https://integrate.api.nvidia.com/v1'),
+            'NVIDIA_NIM_MODEL' => (string) config('confluence.nvidia_nim.model', 'meta/llama-3.1-70b-instruct'),
+            'NVIDIA_NIM_ENABLED' => ($forwardNimEnv && config('confluence.nvidia_nim.enabled')) ? 'true' : 'false',
+            'NVIDIA_NIM_DAILY_REQUEST_BUDGET' => (string) config('confluence.nvidia_nim.daily_request_budget', 200),
+            'NVIDIA_NIM_DAILY_TOKEN_BUDGET' => (string) config('confluence.nvidia_nim.daily_token_budget', 250000),
+            'CONFLUENCE_AI_PROVIDER' => (string) config('confluence.ai_provider', 'local'),
+        ];
+
+        $apiKey = (string) (config('confluence.nvidia_nim.api_key') ?? '');
+        if ($apiKey !== '') {
+            // Forward API key strictly via child process environment — NEVER via CLI arguments or logs!
+            $env['NVIDIA_NIM_API_KEY'] = $apiKey;
+        }
+
         $result = Process::path($this->repoRoot())
+            ->env($env)
             ->timeout($timeoutSeconds)
             ->run($command);
 

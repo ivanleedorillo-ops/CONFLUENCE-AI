@@ -1,0 +1,248 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Jobs\RunLabExperimentJob;
+use App\Models\BacktestRun;
+use App\Models\Experiment;
+use App\Models\MarketDataset;
+use App\Models\Strategy;
+use App\Services\Research\MarketDatasetRegistry;
+use App\Services\Research\StrategyRegistry;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+class ResearchLabAndWorkerTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private string $tempDataRoot;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->assertSame('sqlite', config('database.default'));
+        $this->assertSame(':memory:', config('database.connections.sqlite.database'));
+
+        $this->tempDataRoot = sys_get_temp_dir().DIRECTORY_SEPARATOR.'confluence_lab_'.Str::random(8);
+        mkdir($this->tempDataRoot.DIRECTORY_SEPARATOR.'market_data'.DIRECTORY_SEPARATOR.'processed', 0777, true);
+        mkdir($this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results', 0777, true);
+        mkdir($this->tempDataRoot.DIRECTORY_SEPARATOR.'experiments', 0777, true);
+        config(['confluence.data_root' => $this->tempDataRoot]);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->cleanDir($this->tempDataRoot);
+        parent::tearDown();
+    }
+
+    private function cleanDir(string $dir): void
+    {
+        if (! is_dir($dir)) {
+            return;
+        }
+        foreach (scandir($dir) ?: [] as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $p = $dir.DIRECTORY_SEPARATOR.$item;
+            is_dir($p) ? $this->cleanDir($p) : @unlink($p);
+        }
+        @rmdir($dir);
+    }
+
+    private function makeDatasetAndStrategy(): array
+    {
+        $file = $this->tempDataRoot.DIRECTORY_SEPARATOR.'market_data'.DIRECTORY_SEPARATOR.'processed'.DIRECTORY_SEPARATOR.'XAUUSD_H1.parquet';
+        file_put_contents($file, 'sample-parquet-bytes');
+
+        $dataset = app(MarketDatasetRegistry::class)->register([
+            'symbol' => 'XAUUSD',
+            'timeframe' => 'H1',
+            'source' => 'mt5',
+            'status' => MarketDataset::STATUS_VALIDATED,
+            'period_start' => '2026-09-28T00:00:00Z',
+            'period_end' => '2026-12-25T00:00:00Z',
+            'bar_count' => 1410,
+            'storage_path' => $file,
+        ]);
+
+        $strategy = app(StrategyRegistry::class)->register([
+            'name' => 'ma_crossover',
+            'status' => Strategy::STATUS_ACTIVE,
+            'parameters' => ['fast_window' => 10, 'slow_window' => 30],
+        ]);
+
+        return [$dataset, $strategy];
+    }
+
+    public function test_nvidia_connection_endpoint_returns_configuration_required_without_exposing_secrets(): void
+    {
+        Process::fake([
+            '*' => Process::result(output: json_encode([
+                'ok' => false,
+                'status' => 'configuration_required',
+                'model' => 'meta/llama-3.1-70b-instruct',
+                'message' => 'NVIDIA_NIM_API_KEY is not configured in server environment (.env).',
+                'errors' => ['NVIDIA_NIM_API_KEY missing'],
+            ], JSON_THROW_ON_ERROR)),
+        ]);
+
+        $this->postJson('/research/nvidia/test-connection', [
+            'model' => 'meta/llama-3.1-70b-instruct',
+            'approve_external' => false,
+        ])
+            ->assertOk()
+            ->assertJson([
+                'ok' => false,
+                'status' => 'configuration_required',
+            ]);
+
+        $this->assertDatabaseHas('audit_events', [
+            'event_type' => 'nvidia.connection_test',
+        ]);
+    }
+
+    public function test_lab_blocks_unapproved_or_unconfigured_nvidia_provider(): void
+    {
+        [$dataset, $strategy] = $this->makeDatasetAndStrategy();
+        config(['confluence.nvidia_nim.enabled' => false, 'confluence.nvidia_nim.api_key' => null]);
+
+        $this->post('/research/lab/experiments', [
+            'name' => 'Blocked NVIDIA Lab Run',
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_uuid' => $strategy->uuid,
+            'provider' => 'nvidia_nim',
+            'approve_external' => true,
+        ])->assertRedirect();
+
+        $this->assertSame(0, Experiment::count());
+    }
+
+    public function test_lab_executes_five_agent_sync_cycle_exports_report_and_queues_async_job(): void
+    {
+        [$dataset, $strategy] = $this->makeDatasetAndStrategy();
+
+        $tradesPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'lab_trades.json';
+        $reportPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'lab_report.json';
+        file_put_contents($tradesPath, json_encode([['trade_id' => 1, 'net_pnl_usd' => -45.0]]));
+        file_put_contents($reportPath, json_encode(['ok' => true]));
+
+        Process::fake([
+            '*' => Process::result(output: json_encode([
+                'ok' => true,
+                'engine_version' => '0.1.0',
+                'research_only' => true,
+                'requested_provider' => 'local_deterministic',
+                'rounds_completed' => 1,
+                'messages' => [
+                    ['agent' => 'market-analyst-agent', 'role' => 'market_analyst', 'provider_mode' => 'local_deterministic', 'hypothesis_or_result' => 'Hypothesis'],
+                    ['agent' => 'strategy-researcher-agent', 'role' => 'strategy_researcher', 'provider_mode' => 'local_deterministic', 'hypothesis_or_result' => 'Spec'],
+                    ['agent' => 'risk-analyst-agent', 'role' => 'risk_analyst', 'provider_mode' => 'local_deterministic', 'hypothesis_or_result' => 'Risk'],
+                    ['agent' => 'backtest-reviewer-agent', 'role' => 'backtest_reviewer', 'provider_mode' => 'local_deterministic', 'hypothesis_or_result' => 'Review'],
+                    ['agent' => 'research-coordinator-agent', 'role' => 'research_coordinator', 'provider_mode' => 'local_deterministic', 'hypothesis_or_result' => 'Synthesis'],
+                ],
+                'backtest_summary' => [
+                    'execution_model' => 'next_bar_open',
+                    'risk_halted' => false,
+                    'cost_assumptions' => ['spread_mode' => 'bar_spread'],
+                    'disclaimer' => 'Simulation only.',
+                    'metrics' => [
+                        'initial_equity' => 10000.0,
+                        'final_equity' => 9955.0,
+                        'net_profit' => -45.0,
+                        'trade_count' => 1,
+                        'max_drawdown_pct' => 0.45,
+                        'win_rate_pct' => 0.0,
+                        'profit_factor' => 0.0,
+                    ],
+                ],
+                'out_of_sample_evaluation' => [
+                    'anti_leakage_check' => ['passed' => true],
+                ],
+                'cost_sensitivity' => [],
+                'walk_forward' => null,
+                'artifacts' => [
+                    'trades_path' => $tradesPath,
+                    'report_path' => $reportPath,
+                ],
+                'api_usage' => ['requests_used' => 0, 'tokens_used' => 0],
+            ], JSON_THROW_ON_ERROR)),
+        ]);
+
+        $this->post('/research/lab/experiments', [
+            'name' => 'Local 5-Agent Lab Test',
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_uuid' => $strategy->uuid,
+            'provider' => 'local_deterministic',
+            'max_rounds' => 1,
+            'execution_mode' => 'sync',
+        ])->assertRedirect();
+
+        $exp = Experiment::query()->where('name', 'Local 5-Agent Lab Test')->firstOrFail();
+        $this->assertSame(Experiment::STATUS_COMPLETED, $exp->status);
+        $this->assertSame(1, BacktestRun::where('experiment_id', $exp->id)->count());
+
+        // Inspect agent timeline API & JSON report download
+        $this->getJson("/api/research/lab/experiments/{$exp->uuid}")
+            ->assertOk()
+            ->assertJsonCount(5, 'lab_report.messages');
+
+        $this->get("/api/research/lab/experiments/{$exp->uuid}/export")
+            ->assertOk()
+            ->assertHeader('Content-Type', 'application/json');
+
+        // Async queued execution + duplicate guard
+        Queue::fake();
+        $this->post('/research/lab/experiments', [
+            'name' => 'Async Lab Run',
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_uuid' => $strategy->uuid,
+            'provider' => 'local_deterministic',
+            'execution_mode' => 'async',
+        ])->assertRedirect();
+
+        Queue::assertPushed(RunLabExperimentJob::class, 1);
+
+        // Submitting duplicate active name must be blocked
+        $this->post('/research/lab/experiments', [
+            'name' => 'Async Lab Run',
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_uuid' => $strategy->uuid,
+            'provider' => 'local_deterministic',
+            'execution_mode' => 'async',
+        ])->assertRedirect();
+
+        Queue::assertPushed(RunLabExperimentJob::class, 1);
+    }
+
+    public function test_background_worker_control_and_enqueue_routes_audit_safely(): void
+    {
+        [$dataset] = $this->makeDatasetAndStrategy();
+
+        Process::fake([
+            '*' => Process::result(output: json_encode([
+                'ok' => true,
+                'state' => ['enabled' => false, 'status' => 'stopped'],
+                'job' => ['job_id' => 'job-test-123'],
+                'processed' => false,
+                'reason' => 'Worker is stopped',
+            ], JSON_THROW_ON_ERROR)),
+        ]);
+
+        $this->post('/research/worker/control', ['action' => 'stop'])->assertRedirect();
+        $this->post('/research/worker/enqueue', [
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_name' => 'ma_crossover',
+            'provider' => 'local_deterministic',
+        ])->assertRedirect();
+
+        $this->assertDatabaseHas('audit_events', ['event_type' => 'worker.control']);
+        $this->assertDatabaseHas('audit_events', ['event_type' => 'worker.enqueued']);
+    }
+}

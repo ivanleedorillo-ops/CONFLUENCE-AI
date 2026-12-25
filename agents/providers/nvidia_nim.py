@@ -1,24 +1,113 @@
-"""Optional NVIDIA NIM API provider adapter with strict safety gates and local fallback.
+"""Secure NVIDIA NIM API provider adapter with strict budgets, schema validation, redaction, and honest fallback.
 
-Safety invariants:
-  - Disabled by default unless NVIDIA_NIM_ENABLED=true AND NVIDIA_NIM_API_KEY is set in env.
-  - Never transmits research data externally unless allow_external_transmission=True is explicitly granted.
-  - Never logs or serializes API keys.
-  - Implements rate limiting, timeouts, exponential backoff retries, and usage logging.
+NON-NEGOTIABLE SAFETY INVARIANTS:
+  - Disabled by default (`NVIDIA_NIM_ENABLED=false`, `CONFLUENCE_AI_PROVIDER=local`).
+  - Never transmits research data externally unless `allow_external_transmission=True` is explicitly granted.
+  - Never hardcodes, logs, returns, or stores API keys in memory/audit/exceptions.
+  - Minimizes and redacts outbound context; never sends full raw OHLCV datasets.
+  - Never disguises deterministic fallback output as NVIDIA-generated reasoning.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import random
+import re
 import time
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, TypeVar
 
 import httpx
+from pydantic import BaseModel, ValidationError
+
+from engine.storage import ResearchStorage
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+SUPPORTED_NVIDIA_MODELS: tuple[str, ...] = (
+    "meta/llama-3.1-70b-instruct",
+    "meta/llama-3.3-70b-instruct",
+    "meta/llama-3.1-8b-instruct",
+    "mistralai/mixtral-8x22b-instruct-v0.1",
+    "nvidia/llama-3.1-nemotron-70b-instruct",
+    "qwen/qwen2.5-72b-instruct",
+)
+
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$")
+_SECRET_VALUE_RE = re.compile(
+    r"(nvapi-[A-Za-z0-9_\-]{6,}|sk-[A-Za-z0-9_\-]{8,}|Bearer\s+[A-Za-z0-9._\-]{8,}|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----)",
+    re.IGNORECASE,
+)
+_SENSITIVE_KEY_RE = re.compile(
+    r"(^|_)(password|passwd|secret|api_?key|private_?key|access_?token|refresh_?token|credential|authorization|storage_path|raw_path)($|_)",
+    re.IGNORECASE,
+)
+_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"']+")
+_MAX_OUTBOUND_BYTES = 16384
 
 
 class ExternalTransmissionBlockedError(PermissionError):
-    """Raised when attempting an external LLM API call without explicit authorization."""
+    """Raised when attempting an external LLM call without explicit user authorization."""
+
+
+class ProviderBudgetExhaustedError(RuntimeError):
+    """Raised when configured request or token budgets are exhausted."""
+
+
+def sanitize_error_text(text: str) -> str:
+    """Redact any credential-like substrings or local filesystem paths before logging or returning errors."""
+    cleaned = _SECRET_VALUE_RE.sub("[REDACTED_SECRET]", str(text))
+    cleaned = _WINDOWS_PATH_RE.sub("[REDACTED_PATH]", cleaned)
+    return cleaned[:400]
+
+
+def redact_outbound_payload(data: Any) -> Any:
+    """Recursively strip sensitive keys, credentials, local file paths, and oversized arrays before external transmission."""
+    if isinstance(data, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in data.items():
+            ks = str(k)
+            if _SENSITIVE_KEY_RE.search(ks):
+                continue
+            sanitized[ks] = redact_outbound_payload(v)
+        return sanitized
+    if isinstance(data, list):
+        # Prevent accidentally transmitting full raw candle histories or huge trade logs externally
+        bounded = data[:25]
+        return [redact_outbound_payload(item) for item in bounded]
+    if isinstance(data, str):
+        val = _SECRET_VALUE_RE.sub("[REDACTED_SECRET]", data)
+        val = _WINDOWS_PATH_RE.sub("[LOCAL_ARTIFACT]", val)
+        return val[:1000]
+    return data
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Safely parse a JSON object from an LLM response (stripping optional ```json fences)."""
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise
+        parsed = json.loads(text[start : end + 1])
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Model response JSON must be an object.")
+    return parsed
 
 
 @dataclass
@@ -27,8 +116,42 @@ class NimUsageRecord:
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    tokens_estimated: bool
     latency_ms: float
     status_code: int
+    timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+@dataclass
+class ApiBudgetState:
+    max_requests_per_cycle: int = 8
+    token_budget_per_cycle: int = 16000
+    daily_request_budget: int = 200
+    daily_token_budget: int = 250000
+    requests_used: int = 0
+    tokens_used: int = 0
+    prompt_tokens_used: int = 0
+    completion_tokens_used: int = 0
+    estimated_tokens_used: bool = False
+    rate_limit_hits: int = 0
+    retry_attempts: int = 0
+    provider_errors: int = 0
+    invalid_output_count: int = 0
+    fallback_count: int = 0
+
+    def remaining_cycle_requests(self) -> int:
+        return max(0, self.max_requests_per_cycle - self.requests_used)
+
+    def remaining_cycle_tokens(self) -> int:
+        return max(0, self.token_budget_per_cycle - self.tokens_used)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "remaining_cycle_requests": self.remaining_cycle_requests(),
+            "remaining_cycle_tokens": self.remaining_cycle_tokens(),
+            "usage_note": "Token usage is verified from provider response when available, or estimated locally otherwise; not an invoice.",
+        }
 
 
 @dataclass
@@ -41,63 +164,199 @@ class NvidiaNimConfig:
     backoff_base_seconds: float = 0.5
     min_request_interval_seconds: float = 0.5
     allow_external_transmission: bool = False
+    max_requests_per_cycle: int = 8
+    token_budget_per_cycle: int = 16000
+    daily_request_budget: int = 200
+    daily_token_budget: int = 250000
+    allow_custom_models: bool = True
 
     @classmethod
-    def from_env(cls, *, allow_external_transmission: bool = False) -> "NvidiaNimConfig":
+    def from_env(
+        cls,
+        *,
+        allow_external_transmission: bool = False,
+        model_override: str | None = None,
+        max_requests_per_cycle: int | None = None,
+        token_budget_per_cycle: int | None = None,
+    ) -> "NvidiaNimConfig":
         enabled_env = os.environ.get("NVIDIA_NIM_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+        provider_env = os.environ.get("CONFLUENCE_AI_PROVIDER", "local").strip().lower()
+        effective_enabled = enabled_env or provider_env == "nvidia_nim"
+
+        raw_model = (model_override or os.environ.get("NVIDIA_NIM_MODEL") or "meta/llama-3.1-70b-instruct").strip()
         return cls(
-            enabled=enabled_env,
+            enabled=effective_enabled,
             base_url=os.environ.get("NVIDIA_NIM_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/"),
-            model=os.environ.get("NVIDIA_NIM_MODEL", "meta/llama-3.1-70b-instruct"),
+            model=raw_model,
+            timeout_seconds=float(os.environ.get("NVIDIA_NIM_TIMEOUT_SECONDS", "30")),
+            max_retries=int(os.environ.get("NVIDIA_NIM_MAX_RETRIES", "3")),
             allow_external_transmission=allow_external_transmission,
+            max_requests_per_cycle=max_requests_per_cycle or int(os.environ.get("NVIDIA_NIM_MAX_REQUESTS_CYCLE", "8")),
+            token_budget_per_cycle=token_budget_per_cycle or int(os.environ.get("NVIDIA_NIM_TOKEN_BUDGET_CYCLE", "16000")),
+            daily_request_budget=int(os.environ.get("NVIDIA_NIM_DAILY_REQUEST_BUDGET", "200")),
+            daily_token_budget=int(os.environ.get("NVIDIA_NIM_DAILY_TOKEN_BUDGET", "250000")),
         )
 
 
+@dataclass
+class StructuredCompletionOutcome:
+    payload: dict[str, Any]
+    requested_provider: str
+    provider_mode: str
+    model_used: str
+    used_fallback: bool
+    fallback_reason: str | None
+    latency_ms: float
+    tokens_used: int
+
+
 class NvidiaNimProvider:
-    """Optional NVIDIA NIM chat-completions client with safe local fallback."""
+    """Secure NVIDIA NIM chat-completions client with budgets, telemetry, validation, and honest fallback."""
+
+    TELEMETRY_REL_PATH = Path("logs/nim_usage_telemetry.json")
 
     def __init__(
         self,
         config: NvidiaNimConfig | None = None,
         *,
         http_client: httpx.Client | None = None,
+        storage: ResearchStorage | None = None,
+        rng_seed: int = 42,
     ) -> None:
         self.config = config or NvidiaNimConfig.from_env(allow_external_transmission=False)
         self._client = http_client
+        self._storage = storage
+        self._rng = random.Random(rng_seed)
         self._last_request_monotonic: float = 0.0
-        self.usage_log: list[NimUsageRecord] = field(default_factory=list) if False else []
+        self.usage_log: list[NimUsageRecord] = []
+        self.budget = ApiBudgetState(
+            max_requests_per_cycle=self.config.max_requests_per_cycle,
+            token_budget_per_cycle=self.config.token_budget_per_cycle,
+            daily_request_budget=self.config.daily_request_budget,
+            daily_token_budget=self.config.daily_token_budget,
+        )
 
     def _api_key(self) -> str | None:
         key = os.environ.get("NVIDIA_NIM_API_KEY", "").strip()
         return key or None
 
+    def has_api_key(self) -> bool:
+        return self._api_key() is not None
+
+    def validate_model_name(self, model: str | None = None) -> tuple[bool, str | None]:
+        candidate = (model or self.config.model).strip()
+        if not candidate or not _MODEL_ID_RE.match(candidate):
+            return False, f"Invalid NVIDIA NIM model identifier [{candidate}]. Expected 'org/model-name'."
+        if not self.config.allow_custom_models and candidate not in SUPPORTED_NVIDIA_MODELS:
+            return False, f"Model [{candidate}] is not in approved catalog: {', '.join(SUPPORTED_NVIDIA_MODELS)}"
+        return True, None
+
+    def validate_local_config(self, model: str | None = None) -> dict[str, Any]:
+        errors: list[str] = []
+        if not self.config.base_url.startswith("https://") and not self.config.base_url.startswith("http://127.0.0.1"):
+            errors.append("NVIDIA_NIM_BASE_URL must use HTTPS.")
+        model_ok, model_err = self.validate_model_name(model)
+        if not model_ok and model_err:
+            errors.append(model_err)
+        key_present = self.has_api_key()
+        if not key_present:
+            errors.append("NVIDIA_NIM_API_KEY is not configured in server environment.")
+        return {
+            "valid": len(errors) == 0,
+            "api_key_configured": key_present,
+            "base_url": self.config.base_url,
+            "model": (model or self.config.model).strip(),
+            "enabled": self.config.enabled,
+            "errors": errors,
+        }
+
     def is_available(self) -> bool:
         return bool(
             self.config.enabled
             and self.config.allow_external_transmission
-            and self._api_key() is not None
+            and self.has_api_key()
+            and self.validate_model_name()[0]
         )
 
-    def complete_json_or_fallback(
+    def _read_daily_totals(self) -> tuple[int, int]:
+        if self._storage is None:
+            return 0, 0
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        path = self._storage.resolve_safe_path(self.TELEMETRY_REL_PATH)
+        if not path.is_file():
+            return 0, 0
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            day_rec = doc.get("days", {}).get(today, {})
+            return int(day_rec.get("requests", 0)), int(day_rec.get("tokens", 0))
+        except Exception:  # noqa: BLE001
+            return 0, 0
+
+    def _record_daily_telemetry(self, *, requests_delta: int, tokens_delta: int, rate_limited: bool, error: bool) -> None:
+        if self._storage is None:
+            return
+        self._storage.ensure_structure()
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        path = self._storage.resolve_safe_path(self.TELEMETRY_REL_PATH)
+        doc: dict[str, Any] = {"days": {}}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("days"), dict):
+                    doc = loaded
+            except Exception:  # noqa: BLE001
+                doc = {"days": {}}
+
+        day = doc["days"].get(today, {"requests": 0, "tokens": 0, "rate_limits": 0, "errors": 0})
+        day["requests"] = int(day.get("requests", 0)) + requests_delta
+        day["tokens"] = int(day.get("tokens", 0)) + tokens_delta
+        if rate_limited:
+            day["rate_limits"] = int(day.get("rate_limits", 0)) + 1
+        if error:
+            day["errors"] = int(day.get("errors", 0)) + 1
+        day["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        doc["days"][today] = day
+        self._storage.atomic_write_json(self.TELEMETRY_REL_PATH, doc, overwrite=True)
+
+    def _enforce_budgets(self) -> None:
+        if self.budget.requests_used >= self.budget.max_requests_per_cycle:
+            raise ProviderBudgetExhaustedError(
+                f"Cycle API request budget exhausted ({self.budget.requests_used}/{self.budget.max_requests_per_cycle})."
+            )
+        if self.budget.tokens_used >= self.budget.token_budget_per_cycle:
+            raise ProviderBudgetExhaustedError(
+                f"Cycle token budget exhausted ({self.budget.tokens_used}/{self.budget.token_budget_per_cycle})."
+            )
+        daily_reqs, daily_tokens = self._read_daily_totals()
+        if daily_reqs >= self.budget.daily_request_budget:
+            raise ProviderBudgetExhaustedError(
+                f"Daily API request budget exhausted ({daily_reqs}/{self.budget.daily_request_budget})."
+            )
+        if daily_tokens >= self.budget.daily_token_budget:
+            raise ProviderBudgetExhaustedError(
+                f"Daily token budget exhausted ({daily_tokens}/{self.budget.daily_token_budget})."
+            )
+
+    def _post_chat_completion(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
-        fallback_fn: Any,
-    ) -> tuple[dict[str, Any], str]:
-        """Attempt NVIDIA NIM ONLY if explicitly enabled and authorized; otherwise run local deterministic fallback."""
-        if not self.config.enabled or self._api_key() is None:
-            return fallback_fn(), "local_deterministic"
+        model: str,
+        max_tokens: int = 800,
+    ) -> tuple[str, NimUsageRecord]:
+        api_key = self._api_key()
+        if api_key is None:
+            raise RuntimeError("NVIDIA_NIM_API_KEY is not configured.")
 
-        if not self.config.allow_external_transmission:
-            raise ExternalTransmissionBlockedError(
-                "Refusing to send research data to NVIDIA NIM without explicit allow_external_transmission=True authorization."
+        self._enforce_budgets()
+
+        encoded_size = len((system_prompt + user_prompt).encode("utf-8"))
+        if encoded_size > _MAX_OUTBOUND_BYTES:
+            raise ValueError(
+                f"Outbound prompt size ({encoded_size} bytes) exceeds safe minimized context limit ({_MAX_OUTBOUND_BYTES} bytes)."
             )
 
-        api_key = self._api_key()
-        assert api_key is not None
-
-        # Respect minimum interval rate limit
         elapsed = time.monotonic() - self._last_request_monotonic
         if self._last_request_monotonic > 0 and elapsed < self.config.min_request_interval_seconds:
             time.sleep(self.config.min_request_interval_seconds - elapsed)
@@ -106,11 +365,12 @@ class NvidiaNimProvider:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
         }
         payload = {
-            "model": self.config.model,
+            "model": model,
             "temperature": 0.1,
-            "max_tokens": 1024,
+            "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -119,41 +379,345 @@ class NvidiaNimProvider:
 
         own_client = self._client is None
         client = self._client or httpx.Client(timeout=self.config.timeout_seconds)
+        last_error_msg = "Unknown provider error"
+
         try:
-            for attempt in range(self.config.max_retries):
+            for attempt in range(max(1, self.config.max_retries)):
                 t0 = time.monotonic()
                 try:
                     self._last_request_monotonic = t0
+                    self.budget.requests_used += 1
                     resp = client.post(url, headers=headers, json=payload)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
-                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.config.max_retries - 1:
-                        time.sleep(self.config.backoff_base_seconds * (2**attempt))
-                        continue
+                    if resp.status_code == 429:
+                        self.budget.rate_limit_hits += 1
+                        self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=True, error=False)
+                        last_error_msg = "NVIDIA NIM rate limit exceeded (HTTP 429)."
+                        if attempt < self.config.max_retries - 1:
+                            self.budget.retry_attempts += 1
+                            retry_after = resp.headers.get("Retry-After")
+                            if retry_after and retry_after.replace(".", "", 1).isdigit():
+                                wait_s = min(float(retry_after), 10.0)
+                            else:
+                                wait_s = self.config.backoff_base_seconds * (2**attempt) + self._rng.uniform(0.0, 0.2)
+                            time.sleep(wait_s)
+                            continue
+                        raise httpx.HTTPStatusError(last_error_msg, request=resp.request, response=resp)
+
+                    if resp.status_code in (401, 403):
+                        self.budget.provider_errors += 1
+                        self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
+                        raise PermissionError(f"NVIDIA NIM authentication failed (HTTP {resp.status_code}). Check NVIDIA_NIM_API_KEY.")
+
+                    if resp.status_code in (400, 404):
+                        self.budget.provider_errors += 1
+                        self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
+                        raise ValueError(f"NVIDIA NIM rejected request or model [{model}] (HTTP {resp.status_code}).")
+
+                    if resp.status_code in (500, 502, 503, 504):
+                        self.budget.provider_errors += 1
+                        self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
+                        last_error_msg = f"NVIDIA NIM transient server error (HTTP {resp.status_code})."
+                        if attempt < self.config.max_retries - 1:
+                            self.budget.retry_attempts += 1
+                            wait_s = self.config.backoff_base_seconds * (2**attempt) + self._rng.uniform(0.0, 0.2)
+                            time.sleep(wait_s)
+                            continue
+                        raise httpx.HTTPStatusError(last_error_msg, request=resp.request, response=resp)
 
                     resp.raise_for_status()
                     body = resp.json()
-                    usage = body.get("usage", {})
-                    self.usage_log.append(
-                        NimUsageRecord(
-                            model=self.config.model,
-                            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-                            completion_tokens=int(usage.get("completion_tokens", 0)),
-                            total_tokens=int(usage.get("total_tokens", 0)),
-                            latency_ms=latency_ms,
-                            status_code=resp.status_code,
-                        )
+                    choices = body.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        raise ValueError("NVIDIA NIM response missing 'choices' array.")
+                    content = choices[0].get("message", {}).get("content")
+                    if not isinstance(content, str) or not content.strip():
+                        raise ValueError("NVIDIA NIM response missing assistant message content.")
+
+                    usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+                    p_tok = int(usage.get("prompt_tokens") or 0)
+                    c_tok = int(usage.get("completion_tokens") or 0)
+                    t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+                    estimated = False
+                    if t_tok <= 0:
+                        # Conservative fallback token estimate (~4 chars/token) marked explicitly as estimated
+                        p_tok = max(1, len(system_prompt + user_prompt) // 4)
+                        c_tok = max(1, len(content) // 4)
+                        t_tok = p_tok + c_tok
+                        estimated = True
+                        self.budget.estimated_tokens_used = True
+
+                    self.budget.prompt_tokens_used += p_tok
+                    self.budget.completion_tokens_used += c_tok
+                    self.budget.tokens_used += t_tok
+                    self._record_daily_telemetry(requests_delta=1, tokens_delta=t_tok, rate_limited=False, error=False)
+
+                    rec = NimUsageRecord(
+                        model=model,
+                        prompt_tokens=p_tok,
+                        completion_tokens=c_tok,
+                        total_tokens=t_tok,
+                        tokens_estimated=estimated,
+                        latency_ms=latency_ms,
+                        status_code=resp.status_code,
                     )
-                    content = body["choices"][0]["message"]["content"]
-                    return {"raw_model_response": content, "usage": usage}, "nvidia_nim"
-                except httpx.HTTPError:
+                    self.usage_log.append(rec)
+                    return content, rec
+
+                except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                    self.budget.provider_errors += 1
+                    self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
+                    last_error_msg = f"NVIDIA NIM connection/timeout failure: {sanitize_error_text(str(exc))}"
                     if attempt < self.config.max_retries - 1:
-                        time.sleep(self.config.backoff_base_seconds * (2**attempt))
+                        self.budget.retry_attempts += 1
+                        wait_s = self.config.backoff_base_seconds * (2**attempt)
+                        time.sleep(wait_s)
                         continue
-                    # Graceful deterministic fallback on transient provider failure
-                    return fallback_fn(), "local_deterministic"
+                    raise RuntimeError(last_error_msg) from exc
         finally:
             if own_client:
                 client.close()
 
-        return fallback_fn(), "local_deterministic"
+        raise RuntimeError(last_error_msg)
+
+    def test_connection(
+        self,
+        *,
+        model: str | None = None,
+        allow_external_transmission: bool = False,
+    ) -> dict[str, Any]:
+        """Dedicated minimal harmless connection check — NEVER runs a research cycle."""
+        target_model = (model or self.config.model).strip()
+        cfg_check = self.validate_local_config(target_model)
+
+        if not cfg_check["api_key_configured"]:
+            return {
+                "ok": False,
+                "status": "configuration_required",
+                "model": target_model,
+                "latency_ms": None,
+                "usage": None,
+                "message": "NVIDIA_NIM_API_KEY is not configured in server environment (.env). Local deterministic mode remains fully operational.",
+                "errors": cfg_check["errors"],
+            }
+
+        if not cfg_check["valid"]:
+            return {
+                "ok": False,
+                "status": "invalid_configuration",
+                "model": target_model,
+                "latency_ms": None,
+                "usage": None,
+                "message": "; ".join(cfg_check["errors"]),
+                "errors": cfg_check["errors"],
+            }
+
+        if not (allow_external_transmission or self.config.allow_external_transmission):
+            return {
+                "ok": False,
+                "status": "approval_required",
+                "model": target_model,
+                "latency_ms": None,
+                "usage": None,
+                "message": "External NVIDIA NIM transmission is disabled until explicitly authorized by the user.",
+                "errors": [],
+            }
+
+        try:
+            raw_content, rec = self._post_chat_completion(
+                system_prompt="You are a connectivity check endpoint. Reply strictly with compact JSON.",
+                user_prompt='Return exactly: {"status":"ok","service":"confluence_ai_ping"}',
+                model=target_model,
+                max_tokens=48,
+            )
+            parsed_ok = True
+            try:
+                _extract_json_object(raw_content)
+            except Exception:  # noqa: BLE001
+                parsed_ok = False
+
+            return {
+                "ok": True,
+                "status": "connected",
+                "model": rec.model,
+                "latency_ms": rec.latency_ms,
+                "json_response_verified": parsed_ok,
+                "usage": {
+                    "prompt_tokens": rec.prompt_tokens,
+                    "completion_tokens": rec.completion_tokens,
+                    "total_tokens": rec.total_tokens,
+                    "estimated": rec.tokens_estimated,
+                },
+                "rate_limit_hits": self.budget.rate_limit_hits,
+                "message": f"Connected to NVIDIA NIM model [{rec.model}] in {rec.latency_ms:.1f} ms.",
+                "errors": [],
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "status": "connection_failed",
+                "model": target_model,
+                "latency_ms": None,
+                "usage": None,
+                "rate_limit_hits": self.budget.rate_limit_hits,
+                "message": sanitize_error_text(str(exc)),
+                "errors": [sanitize_error_text(str(exc))],
+            }
+
+    def complete_structured(
+        self,
+        *,
+        requested_provider: str,
+        system_prompt: str,
+        context_payload: dict[str, Any],
+        schema_cls: type[TModel],
+        fallback_fn: Callable[[], dict[str, Any]],
+        model_override: str | None = None,
+    ) -> StructuredCompletionOutcome:
+        """Execute either local deterministic logic OR validated NVIDIA NIM inference with honest fallback."""
+        req = "nvidia_nim" if requested_provider == "nvidia_nim" else "local_deterministic"
+        target_model = (model_override or self.config.model).strip()
+
+        if req == "local_deterministic":
+            t0 = time.monotonic()
+            local_data = fallback_fn()
+            validated = schema_cls(**local_data).model_dump()
+            return StructuredCompletionOutcome(
+                payload=validated,
+                requested_provider="local_deterministic",
+                provider_mode="local_deterministic",
+                model_used="local-deterministic-v1",
+                used_fallback=False,
+                fallback_reason=None,
+                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                tokens_used=0,
+            )
+
+        # Requested NVIDIA NIM: verify safety gates first!
+        if not self.config.allow_external_transmission:
+            raise ExternalTransmissionBlockedError(
+                "Refusing to send research data to NVIDIA NIM without explicit allow_external_transmission=True authorization."
+            )
+
+        if not self.config.enabled or not self.has_api_key():
+            self.budget.fallback_count += 1
+            reason = "NVIDIA NIM is disabled or NVIDIA_NIM_API_KEY is missing; executed local deterministic fallback."
+            t0 = time.monotonic()
+            validated = schema_cls(**fallback_fn()).model_dump()
+            return StructuredCompletionOutcome(
+                payload=validated,
+                requested_provider="nvidia_nim",
+                provider_mode="local_deterministic",
+                model_used="local-deterministic-v1",
+                used_fallback=True,
+                fallback_reason=reason,
+                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                tokens_used=0,
+            )
+
+        model_ok, model_err = self.validate_model_name(target_model)
+        if not model_ok:
+            self.budget.fallback_count += 1
+            t0 = time.monotonic()
+            validated = schema_cls(**fallback_fn()).model_dump()
+            return StructuredCompletionOutcome(
+                payload=validated,
+                requested_provider="nvidia_nim",
+                provider_mode="local_deterministic",
+                model_used="local-deterministic-v1",
+                used_fallback=True,
+                fallback_reason=model_err,
+                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                tokens_used=0,
+            )
+
+        minimized = redact_outbound_payload(context_payload)
+        schema_json = json.dumps(schema_cls.model_json_schema(), sort_keys=True)
+        user_prompt = (
+            "Respond ONLY with a single valid JSON object conforming strictly to this JSON Schema.\n"
+            f"SCHEMA:\n{schema_json}\n\n"
+            f"RESEARCH_CONTEXT:\n{json.dumps(minimized, sort_keys=True, default=str)}"
+        )
+
+        try:
+            raw_content, rec = self._post_chat_completion(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                model=target_model,
+                max_tokens=900,
+            )
+            parsed = _extract_json_object(raw_content)
+            validated = schema_cls(**parsed).model_dump()
+            return StructuredCompletionOutcome(
+                payload=validated,
+                requested_provider="nvidia_nim",
+                provider_mode="nvidia_nim",
+                model_used=rec.model,
+                used_fallback=False,
+                fallback_reason=None,
+                latency_ms=rec.latency_ms,
+                tokens_used=rec.total_tokens,
+            )
+        except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+            self.budget.invalid_output_count += 1
+            self.budget.fallback_count += 1
+            t0 = time.monotonic()
+            validated = schema_cls(**fallback_fn()).model_dump()
+            return StructuredCompletionOutcome(
+                payload=validated,
+                requested_provider="nvidia_nim",
+                provider_mode="local_deterministic",
+                model_used="local-deterministic-v1",
+                used_fallback=True,
+                fallback_reason=f"Invalid NVIDIA structured output rejected by schema guard: {sanitize_error_text(str(exc))}",
+                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                tokens_used=0,
+            )
+        except (ProviderBudgetExhaustedError, PermissionError, RuntimeError, httpx.HTTPError) as exc:
+            self.budget.fallback_count += 1
+            t0 = time.monotonic()
+            validated = schema_cls(**fallback_fn()).model_dump()
+            return StructuredCompletionOutcome(
+                payload=validated,
+                requested_provider="nvidia_nim",
+                provider_mode="local_deterministic",
+                model_used="local-deterministic-v1",
+                used_fallback=True,
+                fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
+                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                tokens_used=0,
+            )
+
+    def complete_json_or_fallback(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        fallback_fn: Callable[[], dict[str, Any]],
+    ) -> tuple[dict[str, Any], str]:
+        """Backward-compatible wrapper preserving V1 call signature while enforcing V1.2 safety gates."""
+        if not self.config.enabled or not self.has_api_key():
+            return fallback_fn(), "local_deterministic"
+        if not self.config.allow_external_transmission:
+            raise ExternalTransmissionBlockedError(
+                "Refusing to send research data to NVIDIA NIM without explicit allow_external_transmission=True authorization."
+            )
+        try:
+            content, rec = self._post_chat_completion(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                model=self.config.model,
+                max_tokens=1024,
+            )
+            return {
+                "raw_model_response": content,
+                "usage": {
+                    "prompt_tokens": rec.prompt_tokens,
+                    "completion_tokens": rec.completion_tokens,
+                    "total_tokens": rec.total_tokens,
+                },
+            }, "nvidia_nim"
+        except Exception:  # noqa: BLE001
+            self.budget.fallback_count += 1
+            return fallback_fn(), "local_deterministic"

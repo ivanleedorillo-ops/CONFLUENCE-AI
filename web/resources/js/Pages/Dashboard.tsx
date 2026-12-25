@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Head, router, usePage } from '@inertiajs/react';
 import { BacktestDetailPayload, BacktestVisualizerPanel } from '../Components/BacktestCharts';
+import { ExperimentationLab, LabAndWorkerState } from '../Components/ExperimentationLab';
 
 interface FlashMessage {
     type: 'success' | 'warning' | 'error';
@@ -100,6 +101,9 @@ interface ExperimentItem {
     started_at: string | null;
     finished_at: string | null;
     created_at: string | null;
+    lab_mode?: boolean;
+    ai_provider?: string;
+    ai_model?: string;
     latest_run: RunSummary | null;
 }
 
@@ -112,6 +116,11 @@ interface MemoryEntry {
     experiment_id?: string | null;
     summary?: string;
     confidence?: number | null;
+    score_is_calibrated?: boolean;
+    provider_mode?: string;
+    model_used?: string;
+    used_fallback?: boolean;
+    outcome_status?: string;
     evidence?: Record<string, unknown>;
 }
 
@@ -150,10 +159,12 @@ interface DashboardProps {
     researchMemory: MemoryEntry[];
     auditEvents: AuditEventItem[];
     systemHealth: SystemHealth;
+    labState: LabAndWorkerState;
 }
 
 type TabKey =
     | 'overview'
+    | 'lab'
     | 'datasets'
     | 'strategies'
     | 'experiments'
@@ -165,6 +176,7 @@ type TabKey =
 
 const TABS: { key: TabKey; label: string }[] = [
     { key: 'overview', label: 'Overview' },
+    { key: 'lab', label: 'AI Experimentation Lab' },
     { key: 'datasets', label: 'Market Datasets' },
     { key: 'strategies', label: 'Strategies' },
     { key: 'experiments', label: 'Experiments' },
@@ -224,6 +236,7 @@ export default function Dashboard({
     researchMemory,
     auditEvents,
     systemHealth,
+    labState,
 }: DashboardProps) {
     const page = usePage<{ flash?: FlashMessage | null }>();
     const flash = page.props.flash ?? null;
@@ -524,6 +537,17 @@ export default function Dashboard({
                                 )}
                             </section>
                         </div>
+                    )}
+
+                    {/* AI EXPERIMENTATION LAB TAB (V1.2) */}
+                    {activeTab === 'lab' && (
+                        <ExperimentationLab
+                            datasets={datasets}
+                            strategies={strategies}
+                            experiments={experiments}
+                            labState={labState}
+                            onInspectBacktest={handleInspectBacktest}
+                        />
                     )}
 
                     {/* MARKET DATASETS TAB */}
@@ -1050,9 +1074,12 @@ export default function Dashboard({
                                     {researchMemory.map((m, idx) => (
                                         <div key={m.entry_id ?? idx} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
                                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                                <div className="flex items-center gap-2">
+                                                <div className="flex flex-wrap items-center gap-2">
                                                     <span className="rounded border border-cyan-800 bg-cyan-950 px-2 py-0.5 text-[11px] text-cyan-300">
                                                         {m.epistemic_label ?? 'hypothesis'}
+                                                    </span>
+                                                    <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[10px] font-mono text-slate-300">
+                                                        {m.used_fallback ? 'FALLBACK → LOCAL' : (m.provider_mode ?? 'local_deterministic')}
                                                     </span>
                                                     <span className="text-xs font-semibold text-slate-200">{m.agent ?? 'system'}</span>
                                                     <span className="text-xs text-slate-500">· {m.category ?? 'note'}</span>
@@ -1062,7 +1089,7 @@ export default function Dashboard({
                                             <p className="mt-2 text-sm text-slate-200">{m.summary}</p>
                                             {m.confidence !== null && m.confidence !== undefined && (
                                                 <p className="mt-1 text-xs text-slate-400">
-                                                    Stated confidence: {(m.confidence * 100).toFixed(0)}% (not a guarantee of future performance)
+                                                    Heuristic score (uncalibrated): {(m.confidence * 100).toFixed(0)}% — not a calibrated probability or guarantee of future returns
                                                 </p>
                                             )}
                                         </div>

@@ -110,6 +110,9 @@ class DashboardController extends Controller
                     'started_at' => $e->started_at?->toIso8601String(),
                     'finished_at' => $e->finished_at?->toIso8601String(),
                     'created_at' => $e->created_at?->toIso8601String(),
+                    'lab_mode' => (bool) ($e->configuration['lab_mode'] ?? false),
+                    'ai_provider' => $e->configuration['ai_provider'] ?? 'local_deterministic',
+                    'ai_model' => $e->configuration['ai_model'] ?? 'local-deterministic-v1',
                     'latest_run' => $latestRun ? $this->serializeRun($latestRun) : null,
                 ];
             })
@@ -151,6 +154,7 @@ class DashboardController extends Controller
 
         $researchMemory = $this->readResearchMemoryEntries(40);
         $systemHealth = $this->collectSystemHealth();
+        $labState = $this->collectLabAndWorkerState();
 
         $overview = [
             'datasets_total' => MarketDataset::count(),
@@ -175,6 +179,7 @@ class DashboardController extends Controller
             'researchMemory' => $researchMemory,
             'auditEvents' => $auditEvents,
             'systemHealth' => $systemHealth,
+            'labState' => $labState,
         ]);
     }
 
@@ -241,6 +246,92 @@ class DashboardController extends Controller
         }
 
         return $entries;
+    }
+
+    /**
+     * Collect safe, non-secret V1.2 AI provider status, daily API telemetry, provider comparison, and worker status.
+     *
+     * @return array<string, mixed>
+     */
+    private function collectLabAndWorkerState(): array
+    {
+        $root = $this->pathValidator->dataRoot();
+
+        // 1. Daily API usage telemetry (never contains keys)
+        $today = now()->utc()->format('Y-m-d');
+        $todayUsage = ['requests' => 0, 'tokens' => 0, 'rate_limits' => 0, 'errors' => 0];
+        $telemetryFile = $root.DIRECTORY_SEPARATOR.'logs'.DIRECTORY_SEPARATOR.'nim_usage_telemetry.json';
+        if (is_file($telemetryFile) && is_readable($telemetryFile)) {
+            $decoded = json_decode((string) file_get_contents($telemetryFile), true);
+            if (is_array($decoded) && isset($decoded['days'][$today]) && is_array($decoded['days'][$today])) {
+                $todayUsage = array_merge($todayUsage, $decoded['days'][$today]);
+            }
+        }
+
+        // 2. Provider comparison from research memory index
+        $providerComparison = null;
+        $memoryIndex = $root.DIRECTORY_SEPARATOR.'research_memory'.DIRECTORY_SEPARATOR.'summary_index.json';
+        if (is_file($memoryIndex) && is_readable($memoryIndex)) {
+            $decoded = json_decode((string) file_get_contents($memoryIndex), true);
+            if (is_array($decoded) && isset($decoded['provider_comparison'])) {
+                $providerComparison = $decoded['provider_comparison'];
+            }
+        }
+
+        // 3. Optional background worker state & bounded queue (disabled by default)
+        $workerState = [
+            'enabled' => false,
+            'status' => 'stopped',
+            'max_experiments_per_session' => 5,
+            'max_requests_per_experiment' => 6,
+            'daily_request_budget' => 50,
+            'token_budget' => 16000,
+            'max_queue_depth' => 20,
+            'schedule_interval_seconds' => 300,
+            'allow_external_provider' => false,
+            'session_completed_count' => 0,
+            'failed_job_count' => 0,
+            'recovered_job_count' => 0,
+            'current_job_id' => null,
+            'last_successful_cycle_utc' => null,
+            'next_scheduled_cycle_utc' => null,
+        ];
+        $workerStateFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'worker_state.json';
+        if (is_file($workerStateFile) && is_readable($workerStateFile)) {
+            $decoded = json_decode((string) file_get_contents($workerStateFile), true);
+            if (is_array($decoded)) {
+                $workerState = array_merge($workerState, $decoded);
+            }
+        }
+
+        $workerQueue = [];
+        $workerQueueFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'worker_queue.json';
+        if (is_file($workerQueueFile) && is_readable($workerQueueFile)) {
+            $decoded = json_decode((string) file_get_contents($workerQueueFile), true);
+            if (is_array($decoded)) {
+                $workerQueue = array_slice(array_reverse($decoded), 0, 15);
+            }
+        }
+
+        return [
+            'default_provider' => (string) config('confluence.ai_provider', 'local'),
+            'nvidia_nim' => [
+                'enabled' => (bool) config('confluence.nvidia_nim.enabled', false),
+                'api_key_configured' => ! empty(config('confluence.nvidia_nim.api_key')),
+                'base_url' => (string) config('confluence.nvidia_nim.base_url'),
+                'default_model' => (string) config('confluence.nvidia_nim.model'),
+                'supported_models' => (array) config('confluence.nvidia_nim.supported_models', []),
+                'daily_request_budget' => (int) config('confluence.nvidia_nim.daily_request_budget', 200),
+                'daily_token_budget' => (int) config('confluence.nvidia_nim.daily_token_budget', 250000),
+            ],
+            'today_api_usage' => $todayUsage,
+            'provider_comparison' => $providerComparison,
+            'worker' => [
+                'state' => $workerState,
+                'queue_depth' => count(array_filter($workerQueue, fn ($j) => ($j['status'] ?? '') === 'queued')),
+                'recent_jobs' => $workerQueue,
+            ],
+        ];
     }
 
     /**

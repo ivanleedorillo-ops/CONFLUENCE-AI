@@ -1,18 +1,14 @@
 # CONFLUENCE AI Roadmap
 
-## Completed Foundations & V1 MVP
+## Completed
 
-- **Phase 0**: Full workspace, Git, database, runtime, and security audit
-- **Milestone 4B**: Complete 6 Eloquent research models with UUID public keys, decimal precision, mass-assignment lockout, JSON secret guard, and isolated model tests
-- **Milestone 4C**: Research service layer (registries, strategy versioning, experiment state machine, backtest accounting validation, audit trail, safe path validator)
-- **Milestone 5A**: Project-local Python `.venv`, strictly read-only MT5 adapter, UTC OHLCV normalization/validation, atomic Parquet storage on `E:\CONFLUENCE-DATA`, real 90-day `XAUUSD`/`EURUSD` (`M15`/`H1`/`H4`) ingestion
-- **Milestone 5B**: Deterministic `next_bar_open` simulator, instrument-specific contract accounting, 4 baseline strategies, chronological OOS/walk-forward/cost-sensitivity/anti-leakage validation
-- **Phase 5**: Laravel-to-Python bridge, Artisan commands, UUID APIs, and 9-module real-data React/Inertia dashboard
-- **Phase 6**: 5-agent modular research workflow, optional NVIDIA NIM adapter with local deterministic fallback, persistent JSONL research memory, and complete documentation
+- **V1 Foundation & MVP**: Models, services, read-only MT5 ingestion, deterministic backtesting, baseline strategies, React dark research terminal
+- **V1.1 Research Reliability & Visual Intelligence**: Independent backtesting math audit, confirmed defect fixes, XAUUSD drawdown & gap verification, interactive SVG equity/drawdown/trade-marker/cost/OOS visualizations, failed-run diagnostics, agent falsifiability & uncalibrated heuristic score labeling
+- **V1.2 NVIDIA NIM Intelligent Research System**: Secure opt-in NVIDIA NIM adapter, connection test action, upgraded 5-agent collaboration workflow, AI Experimentation Lab, controlled provider comparison, temporal anti-leakage research memory, async Laravel queue job, optional disabled-by-default background worker
 
-## Planned Post-MVP Milestones
+## Planned Next (Post-V1.2)
 
-- **Milestone 6B — Visual Analytics**: Interactive equity curve, underwater drawdown plot, trade distribution histogram, and side-by-side experiment comparison UI
-- **Milestone 7 — Extended Multi-Year Research**: Multi-year historical archiving, session-segmented diagnostics (London/NY/Asian), volatility-regime conditional analysis, and Monte Carlo bootstrap confidence intervals
-- **Milestone 8 — Async Research Orchestration**: Laravel queued experiment batches, progress streaming, and reproducible multi-symbol benchmark suites
-- **Hard Boundary (Permanent for V1)**: No broker trade execution or live account management
+- **Live NVIDIA NIM Controlled Benchmark Study** (once user configures API key and explicitly approves external requests): Run paired Local Deterministic vs NVIDIA NIM experiments across identical XAUUSD & EURUSD windows and record empirical comparison metrics
+- **Multi-Year Dataset Archival**: Extend read-only MT5 historical window from 90 days to 1–3 years to support multi-regime validation and separate train / validation / untouched final holdout partitions
+- **Windows Task Scheduler Template (Approval-Gated)**: Optional documented XML template if user later requests automated local scheduling
+- **Permanent Invariant**: CONFLUENCE AI remains strictly historical research and simulation only — zero live or demo broker execution
