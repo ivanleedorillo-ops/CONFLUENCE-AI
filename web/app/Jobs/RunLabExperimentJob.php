@@ -13,7 +13,10 @@ class RunLabExperimentJob implements ShouldQueue
 
     public int $tries = 1;
 
-    public int $timeout = 300;
+    /**
+     * Strictly exceeds bounded Python experiment deadline (660s) + Laravel subprocess timeout (720s).
+     */
+    public int $timeout = 780;
 
     /**
      * @param  array<string, mixed>  $options

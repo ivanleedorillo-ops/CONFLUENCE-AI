@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from agents.schemas import ProviderMode, ResearchMemoryEntry
+from agents.schemas import AgentExecutionOutcome, CycleHealthStatus, ProviderMode, ResearchMemoryEntry
 from engine.storage import ResearchStorage
 
 _FORBIDDEN_KEY_RE = re.compile(
@@ -74,7 +74,12 @@ class ResearchMemoryStore:
         provider_mode: ProviderMode = "local_deterministic",
         requested_provider: ProviderMode = "local_deterministic",
         model_used: str = "local-deterministic-v1",
+        execution_outcome: AgentExecutionOutcome | None = None,
         used_fallback: bool = False,
+        fallback_category: str | None = None,
+        fallback_reason: str | None = None,
+        cycle_status: CycleHealthStatus = "completed",
+        degraded: bool = False,
         latency_ms: float = 0.0,
         tokens_used: int = 0,
         is_holdout_result: bool = False,
@@ -82,6 +87,11 @@ class ResearchMemoryStore:
         experiment_config: dict[str, Any] | None = None,
         evidence: dict[str, Any] | None = None,
     ) -> ResearchMemoryEntry:
+        resolved_outcome: AgentExecutionOutcome = execution_outcome or (
+            "deterministic_fallback"
+            if used_fallback
+            else ("real_nvidia" if provider_mode == "nvidia_nim" else "local_deterministic")
+        )
         entry = ResearchMemoryEntry(
             entry_id=uuid.uuid4().hex,
             category=category,
@@ -98,7 +108,12 @@ class ResearchMemoryStore:
             provider_mode=provider_mode,
             requested_provider=requested_provider,
             model_used=model_used,
+            execution_outcome=resolved_outcome,
             used_fallback=used_fallback,
+            fallback_category=fallback_category,
+            fallback_reason=fallback_reason,
+            cycle_status=cycle_status,
+            degraded=degraded,
             latency_ms=latency_ms,
             tokens_used=tokens_used,
             is_holdout_result=is_holdout_result,
@@ -182,9 +197,12 @@ class ResearchMemoryStore:
             "local_deterministic": {
                 "entries": 0,
                 "experiments": set(),
+                "degraded_experiments": set(),
                 "reviewer_rejections": 0,
                 "reviewer_total": 0,
                 "fallbacks": 0,
+                "real_nvidia_entries": 0,
+                "no_usable_output_entries": 0,
                 "total_tokens": 0,
                 "latencies": [],
                 "oos_profits": [],
@@ -192,9 +210,12 @@ class ResearchMemoryStore:
             "nvidia_nim": {
                 "entries": 0,
                 "experiments": set(),
+                "degraded_experiments": set(),
                 "reviewer_rejections": 0,
                 "reviewer_total": 0,
                 "fallbacks": 0,
+                "real_nvidia_entries": 0,
+                "no_usable_output_entries": 0,
                 "total_tokens": 0,
                 "latencies": [],
                 "oos_profits": [],
@@ -207,8 +228,14 @@ class ResearchMemoryStore:
             b["entries"] += 1
             if e.experiment_id:
                 b["experiments"].add(e.experiment_id)
-            if e.used_fallback:
+                if e.degraded or e.used_fallback or e.execution_outcome in ("deterministic_fallback", "no_usable_output"):
+                    b["degraded_experiments"].add(e.experiment_id)
+            if e.used_fallback or e.execution_outcome == "deterministic_fallback":
                 b["fallbacks"] += 1
+            if e.execution_outcome == "real_nvidia" or (e.provider_mode == "nvidia_nim" and not e.used_fallback):
+                b["real_nvidia_entries"] += 1
+            if e.execution_outcome == "no_usable_output":
+                b["no_usable_output_entries"] += 1
             b["total_tokens"] += int(e.tokens_used)
             if e.latency_ms > 0:
                 b["latencies"].append(float(e.latency_ms))
@@ -224,13 +251,18 @@ class ResearchMemoryStore:
         out: dict[str, Any] = {}
         for k, b in buckets.items():
             exp_count = len(b["experiments"])
+            degraded_exp_count = len(b["degraded_experiments"])
             rev_total = b["reviewer_total"]
             lats = b["latencies"]
             oos = b["oos_profits"]
             out[k] = {
                 "entries_count": b["entries"],
                 "experiments_count": exp_count,
+                "degraded_experiments_count": degraded_exp_count,
+                "clean_experiments_count": max(0, exp_count - degraded_exp_count),
+                "real_nvidia_entries": b["real_nvidia_entries"],
                 "fallback_count": b["fallbacks"],
+                "no_usable_output_count": b["no_usable_output_entries"],
                 "fallback_rate_pct": round((b["fallbacks"] / b["entries"]) * 100.0, 2) if b["entries"] > 0 else None,
                 "reviewer_rejection_rate_pct": round((b["reviewer_rejections"] / rev_total) * 100.0, 2) if rev_total > 0 else None,
                 "total_tokens": b["total_tokens"],
@@ -244,16 +276,19 @@ class ResearchMemoryStore:
         counts_by_category: dict[str, int] = {}
         counts_by_outcome: dict[str, int] = {}
         counts_by_provider: dict[str, int] = {}
+        counts_by_execution_outcome: dict[str, int] = {}
         for e in entries:
             counts_by_category[e.category] = counts_by_category.get(e.category, 0) + 1
             counts_by_outcome[e.outcome_status] = counts_by_outcome.get(e.outcome_status, 0) + 1
             counts_by_provider[e.provider_mode] = counts_by_provider.get(e.provider_mode, 0) + 1
+            counts_by_execution_outcome[e.execution_outcome] = counts_by_execution_outcome.get(e.execution_outcome, 0) + 1
 
         summary = {
             "total_entries": len(entries),
             "counts_by_category": counts_by_category,
             "counts_by_outcome": counts_by_outcome,
             "counts_by_provider": counts_by_provider,
+            "counts_by_execution_outcome": counts_by_execution_outcome,
             "provider_comparison": self.summarize_provider_comparison(),
             "note": "Evidence ledger for retrieval-guided hypothesis selection (does not retrain LLM model weights).",
         }

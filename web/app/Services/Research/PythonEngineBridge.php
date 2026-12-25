@@ -257,6 +257,50 @@ class PythonEngineBridge
     }
 
     /**
+     * Resolve per-request Python timeout, bounded overall experiment deadline, and Laravel subprocess timeout.
+     * Guarantees: subprocess_timeout > experiment_deadline >= request_timeout.
+     *
+     * @param  array<string, mixed>  $options
+     * @return array{request_timeout_seconds: int, experiment_deadline_seconds: int, subprocess_timeout_seconds: int}
+     */
+    public function resolveLabTimeouts(
+        string $requestedProvider,
+        ?string $model,
+        int $maxRounds,
+        int $maxApiRequests,
+        array $options = []
+    ): array {
+        if ($requestedProvider !== 'nvidia_nim') {
+            return [
+                'request_timeout_seconds' => 30,
+                'experiment_deadline_seconds' => 180,
+                'subprocess_timeout_seconds' => 240,
+            ];
+        }
+
+        $configuredReq = (int) ($options['timeout_seconds'] ?? config('confluence.nvidia_nim.research_timeout_seconds', 120));
+        $isQwen = is_string($model) && str_starts_with(strtolower(trim($model)), 'qwen/');
+        $requestTimeout = max($isQwen ? 120 : 30, min($configuredReq, 180));
+
+        $configuredDeadline = (int) ($options['experiment_deadline_seconds'] ?? config('confluence.nvidia_nim.experiment_deadline_seconds', 660));
+        $boundedMaxCalls = max(1, min($maxApiRequests, 5 * max(1, $maxRounds)));
+        $estimatedDeadline = ($boundedMaxCalls * $requestTimeout) + 60;
+        $experimentDeadline = max(
+            $requestTimeout + 60,
+            min($estimatedDeadline, max($requestTimeout + 60, min($configuredDeadline, 900)))
+        );
+
+        // Laravel subprocess timeout always strictly exceeds both Python per-request timeout and experiment deadline.
+        $subprocessTimeout = $experimentDeadline + 60;
+
+        return [
+            'request_timeout_seconds' => $requestTimeout,
+            'experiment_deadline_seconds' => $experimentDeadline,
+            'subprocess_timeout_seconds' => $subprocessTimeout,
+        ];
+    }
+
+    /**
      * Execute a V1.2 multi-agent collaborative Experimentation Lab cycle (local deterministic or approved NVIDIA NIM).
      *
      * @param  array<string, mixed>  $options
@@ -284,6 +328,7 @@ class PythonEngineBridge
         $seed = (int) ($experiment->random_seed ?? 42);
         $useStrategyOverride = (bool) ($options['pin_strategy'] ?? $cfg['pin_strategy'] ?? true);
         $noRetries = (bool) ($options['no_retries'] ?? $cfg['no_retries'] ?? false);
+        $timeouts = $this->resolveLabTimeouts($requestedProvider, $model, $maxRounds, $maxApiRequests, $options);
 
         $runningExp = $this->experimentService->start($experiment, $correlationId);
         $run = $this->backtestService->startRun(
@@ -312,6 +357,8 @@ class PythonEngineBridge
                 '--max-rounds', (string) $maxRounds,
                 '--max-api-requests', (string) $maxApiRequests,
                 '--token-budget', (string) $tokenBudget,
+                '--timeout-seconds', (string) $timeouts['request_timeout_seconds'],
+                '--experiment-deadline-seconds', (string) $timeouts['experiment_deadline_seconds'],
                 '--save-artifacts',
             ];
 
@@ -332,7 +379,7 @@ class PythonEngineBridge
 
             $payload = $this->invokeCli(
                 $args,
-                timeoutSeconds: 360,
+                timeoutSeconds: $timeouts['subprocess_timeout_seconds'],
                 forwardNimEnv: ($requestedProvider === 'nvidia_nim' && $approveExternal)
             );
 
@@ -353,6 +400,10 @@ class PythonEngineBridge
             $summary = $payload['backtest_summary'] ?? [];
             $metrics = $summary['metrics'] ?? [];
             $artifacts = $payload['artifacts'] ?? [];
+            $degraded = (bool) ($payload['degraded'] ?? false);
+            $cycleStatus = (string) ($payload['cycle_status'] ?? ($degraded ? 'completed_degraded' : 'completed'));
+            $degradedReason = $payload['degraded_reason'] ?? null;
+            $agentExecSummary = $payload['agent_execution_summary'] ?? null;
 
             $completedRun = $this->backtestService->recordCompletion($run, [
                 'initial_equity' => $metrics['initial_equity'] ?? $initialEquity,
@@ -374,10 +425,15 @@ class PythonEngineBridge
                     ],
                     'ai_lab' => [
                         'requested_provider' => $payload['requested_provider'] ?? $requestedProvider,
+                        'cycle_status' => $cycleStatus,
+                        'degraded' => $degraded,
+                        'degraded_reason' => $degradedReason,
+                        'agent_execution_summary' => $agentExecSummary,
                         'rounds_completed' => $payload['rounds_completed'] ?? 1,
                         'api_usage' => $payload['api_usage'] ?? null,
                         'agent_count' => count($payload['messages'] ?? []),
                         'lab_report_path' => $labReportPath,
+                        'timeouts' => $timeouts,
                     ],
                     'disclaimer' => $summary['disclaimer'] ?? null,
                 ],
@@ -396,10 +452,15 @@ class PythonEngineBridge
                 context: [
                     'experiment_uuid' => $runningExp->uuid,
                     'requested_provider' => $requestedProvider,
+                    'cycle_status' => $cycleStatus,
+                    'degraded' => $degraded,
+                    'degraded_reason' => $degradedReason,
                     'rounds_completed' => $payload['rounds_completed'] ?? 1,
                     'requests_used' => $payload['api_usage']['requests_used'] ?? 0,
                     'tokens_used' => $payload['api_usage']['tokens_used'] ?? 0,
+                    'fallback_count' => $payload['api_usage']['fallback_count'] ?? 0,
                 ],
+                severity: $degraded ? AuditEvent::SEVERITY_WARNING : AuditEvent::SEVERITY_INFO,
                 subjectType: Experiment::class,
                 subjectIdentifier: $runningExp->uuid,
                 correlationId: $correlationId,
@@ -635,6 +696,7 @@ class PythonEngineBridge
         $env['NVIDIA_NIM_MODEL'] = trim((string) config('confluence.nvidia_nim.model', 'qwen/qwen4-35b-a3b'));
         $env['NVIDIA_NIM_ENABLED'] = ($forwardNimEnv && config('confluence.nvidia_nim.enabled')) ? 'true' : 'false';
         $env['NVIDIA_NIM_TIMEOUT_SECONDS'] = (string) config('confluence.nvidia_nim.timeout_seconds', 30);
+        $env['NVIDIA_NIM_RESEARCH_TIMEOUT_SECONDS'] = (string) config('confluence.nvidia_nim.research_timeout_seconds', 120);
         $env['NVIDIA_NIM_MAX_RETRIES'] = (string) config('confluence.nvidia_nim.max_retries', 3);
         $env['NVIDIA_NIM_DAILY_REQUEST_BUDGET'] = (string) config('confluence.nvidia_nim.daily_request_budget', 200);
         $env['NVIDIA_NIM_DAILY_TOKEN_BUDGET'] = (string) config('confluence.nvidia_nim.daily_token_budget', 250000);

@@ -279,5 +279,127 @@ class ResearchLabAndWorkerTest extends TestCase
         $this->assertSame('C:\\WINDOWS', $approvedEnv['SystemRoot']);
         $this->assertSame('nvapi-secret-test-key-12345', $approvedEnv['NVIDIA_NIM_API_KEY']);
         $this->assertSame('true', $approvedEnv['NVIDIA_NIM_ENABLED']);
+        $this->assertSame('120', $approvedEnv['NVIDIA_NIM_RESEARCH_TIMEOUT_SECONDS']);
+    }
+
+    public function test_qwen_research_timeouts_and_degraded_nvidia_cycle_provenance_are_enforced(): void
+    {
+        [$dataset, $strategy] = $this->makeDatasetAndStrategy();
+        config([
+            'confluence.nvidia_nim.enabled' => true,
+            'confluence.nvidia_nim.api_key' => 'nvapi-offline-laravel-test-key-999',
+            'confluence.nvidia_nim.research_timeout_seconds' => 120,
+            'confluence.nvidia_nim.experiment_deadline_seconds' => 660,
+        ]);
+
+        /** @var PythonEngineBridge $bridge */
+        $bridge = app(PythonEngineBridge::class);
+        $timeouts = $bridge->resolveLabTimeouts('nvidia_nim', 'qwen/qwen4-35b-a3b', 1, 5);
+        $this->assertSame(120, $timeouts['request_timeout_seconds']);
+        $this->assertSame(660, $timeouts['experiment_deadline_seconds']);
+        $this->assertSame(720, $timeouts['subprocess_timeout_seconds']);
+        $this->assertGreaterThan($timeouts['request_timeout_seconds'], $timeouts['subprocess_timeout_seconds']);
+        $this->assertGreaterThan($timeouts['experiment_deadline_seconds'], $timeouts['subprocess_timeout_seconds']);
+        $this->assertGreaterThan($timeouts['subprocess_timeout_seconds'], (new RunLabExperimentJob('dummy'))->timeout);
+
+        $tradesPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'deg_trades.json';
+        $reportPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'deg_report.json';
+        file_put_contents($tradesPath, json_encode([['trade_id' => 1, 'net_pnl_usd' => -55.0]]));
+        file_put_contents($reportPath, json_encode(['ok' => true]));
+
+        Process::fake([
+            '*' => Process::result(output: json_encode([
+                'ok' => true,
+                'engine_version' => '0.1.0',
+                'research_only' => true,
+                'requested_provider' => 'nvidia_nim',
+                'cycle_status' => 'completed_degraded',
+                'degraded' => true,
+                'degraded_reason' => '2/5 requested nvidia_nim agent call(s) degraded to local deterministic fallback (1 timeout, 1 schema_validation_failed).',
+                'agent_execution_summary' => [
+                    'total_agents' => 5,
+                    'real_nvidia_count' => 3,
+                    'local_deterministic_count' => 0,
+                    'deterministic_fallback_count' => 2,
+                    'no_usable_output_count' => 0,
+                    'timeout_count' => 1,
+                    'schema_failure_count' => 1,
+                    'fallback_roles' => ['market_analyst', 'backtest_reviewer'],
+                ],
+                'rounds_completed' => 1,
+                'messages' => [
+                    [
+                        'agent' => 'market-analyst-agent',
+                        'role' => 'market_analyst',
+                        'provider_mode' => 'local_deterministic',
+                        'execution_outcome' => 'deterministic_fallback',
+                        'used_fallback' => true,
+                        'fallback_category' => 'timeout',
+                        'latency_ms' => 120015.0,
+                        'hypothesis_or_result' => 'Fallback hypothesis',
+                    ],
+                ],
+                'backtest_summary' => [
+                    'execution_model' => 'next_bar_open',
+                    'risk_halted' => false,
+                    'cost_assumptions' => ['spread_mode' => 'bar_spread'],
+                    'disclaimer' => 'Simulation only.',
+                    'metrics' => [
+                        'initial_equity' => 10000.0,
+                        'final_equity' => 9945.0,
+                        'net_profit' => -55.0,
+                        'trade_count' => 1,
+                        'max_drawdown_pct' => 0.55,
+                        'win_rate_pct' => 0.0,
+                        'profit_factor' => 0.0,
+                    ],
+                ],
+                'out_of_sample_evaluation' => ['anti_leakage_check' => ['passed' => true]],
+                'cost_sensitivity' => [],
+                'walk_forward' => null,
+                'artifacts' => ['trades_path' => $tradesPath, 'report_path' => $reportPath],
+                'api_usage' => ['requests_used' => 5, 'tokens_used' => 3100, 'fallback_count' => 2],
+            ], JSON_THROW_ON_ERROR)),
+        ]);
+
+        $this->post('/research/lab/experiments', [
+            'name' => 'Degraded NVIDIA Lab Test',
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_uuid' => $strategy->uuid,
+            'provider' => 'nvidia_nim',
+            'model' => 'qwen/qwen4-35b-a3b',
+            'max_rounds' => 1,
+            'max_api_requests' => 5,
+            'approve_external' => true,
+            'execution_mode' => 'sync',
+        ])->assertRedirect()->assertSessionHas('flash.type', 'warning');
+
+        // Verify --timeout-seconds 120 and --experiment-deadline-seconds 660 were forwarded to Python CLI
+        Process::assertRan(function ($process) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, '--timeout-seconds 120')
+                && str_contains($cmd, '--experiment-deadline-seconds 660');
+        });
+
+        $exp = Experiment::query()->where('name', 'Degraded NVIDIA Lab Test')->firstOrFail();
+        $run = BacktestRun::query()->where('experiment_id', $exp->id)->firstOrFail();
+        $this->assertSame('completed_degraded', $run->metrics['ai_lab']['cycle_status']);
+        $this->assertTrue($run->metrics['ai_lab']['degraded']);
+        $this->assertSame(120, $run->metrics['ai_lab']['timeouts']['request_timeout_seconds']);
+        $this->assertSame(720, $run->metrics['ai_lab']['timeouts']['subprocess_timeout_seconds']);
+
+        $this->assertDatabaseHas('audit_events', [
+            'event_type' => 'ai.review_completed',
+            'severity' => 'warning',
+            'subject_identifier' => $exp->uuid,
+        ]);
+
+        $this->getJson("/api/research/lab/experiments/{$exp->uuid}")
+            ->assertOk()
+            ->assertJson([
+                'cycle_status' => 'completed_degraded',
+                'degraded' => true,
+            ]);
     }
 }

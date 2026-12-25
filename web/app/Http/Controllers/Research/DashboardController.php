@@ -110,9 +110,17 @@ class DashboardController extends Controller
                     'started_at' => $e->started_at?->toIso8601String(),
                     'finished_at' => $e->finished_at?->toIso8601String(),
                     'created_at' => $e->created_at?->toIso8601String(),
-                    'lab_mode' => (bool) ($e->configuration['lab_mode'] ?? false),
+                    'lab_mode' => (bool) ($e->configuration['lab_mode'] ?? false) || isset($latestRun?->metrics['ai_lab']),
                     'ai_provider' => $e->configuration['ai_provider'] ?? 'local_deterministic',
                     'ai_model' => $e->configuration['ai_model'] ?? 'local-deterministic-v1',
+                    'cycle_status' => $latestRun?->metrics['ai_lab']['cycle_status']
+                        ?? ((((int) ($latestRun?->metrics['ai_lab']['api_usage']['fallback_count'] ?? 0)) > 0) ? 'completed_degraded' : null),
+                    'degraded' => (bool) (
+                        $latestRun?->metrics['ai_lab']['degraded']
+                        ?? (((int) ($latestRun?->metrics['ai_lab']['api_usage']['fallback_count'] ?? 0)) > 0)
+                    ),
+                    'degraded_reason' => $latestRun?->metrics['ai_lab']['degraded_reason'] ?? null,
+                    'agent_execution_summary' => $latestRun?->metrics['ai_lab']['agent_execution_summary'] ?? null,
                     'latest_run' => $latestRun ? $this->serializeRun($latestRun) : null,
                 ];
             })

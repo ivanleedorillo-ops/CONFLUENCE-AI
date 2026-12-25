@@ -13,9 +13,11 @@ from typing import Any
 
 from agents.memory import ResearchMemoryStore
 from agents.providers.nvidia_nim import (
+    DEFAULT_EXPERIMENT_DEADLINE_SECONDS,
     SUPPORTED_NVIDIA_MODELS,
     NvidiaNimConfig,
     NvidiaNimProvider,
+    default_research_timeout_seconds,
 )
 from agents.roles import ResearchCoordinatorAgent
 from agents.worker import BackgroundResearchWorker
@@ -97,7 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--max-api-requests", type=int, default=8)
     rc.add_argument("--token-budget", type=int, default=16000)
     rc.add_argument("--no-retries", action="store_true")
-    rc.add_argument("--timeout-seconds", type=float, default=60.0)
+    rc.add_argument("--timeout-seconds", type=float, default=None)
+    rc.add_argument("--experiment-deadline-seconds", type=float, default=DEFAULT_EXPERIMENT_DEADLINE_SECONDS)
     rc.add_argument("--approve-external", action="store_true")
     rc.add_argument("--save-artifacts", action="store_true")
 
@@ -273,7 +276,17 @@ def main(argv: list[str] | None = None) -> int:
             max_requests_per_cycle=args.max_api_requests,
             token_budget_per_cycle=args.token_budget,
         )
-        nim_cfg.timeout_seconds = float(args.timeout_seconds)
+        effective_req_timeout = (
+            float(args.timeout_seconds)
+            if args.timeout_seconds is not None
+            else default_research_timeout_seconds(args.model or nim_cfg.model)
+        )
+        bounded_deadline = max(
+            effective_req_timeout + 30.0,
+            min(float(args.experiment_deadline_seconds), 900.0),
+        )
+        nim_cfg.timeout_seconds = effective_req_timeout
+        nim_cfg.experiment_deadline_seconds = bounded_deadline
         if args.no_retries:
             nim_cfg.max_retries = 1
         if args.provider == "nvidia_nim" and args.approve_external:
@@ -293,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
             initial_equity=args.initial_equity,
             fixed_lots=args.fixed_lots,
             max_rounds=args.max_rounds,
+            experiment_deadline_seconds=bounded_deadline,
             storage=storage,
             save_artifacts=bool(args.save_artifacts),
         )

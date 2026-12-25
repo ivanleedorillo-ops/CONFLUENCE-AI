@@ -27,6 +27,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from engine.storage import ResearchStorage
+from agents.schemas import AgentExecutionOutcome
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -43,6 +44,26 @@ SUPPORTED_NVIDIA_MODELS: tuple[str, ...] = (
 )
 
 DEFAULT_NVIDIA_MODEL = "qwen/qwen4-35b-a3b"
+QWEN_RESEARCH_TIMEOUT_SECONDS = 120.0
+DEFAULT_RESEARCH_TIMEOUT_SECONDS = 120.0
+DEFAULT_EXPERIMENT_DEADLINE_SECONDS = 660.0
+
+
+def default_research_timeout_seconds(model: str | None = None) -> float:
+    """Return the per-request HTTP timeout for multi-agent research calls (120s for Qwen 4 reasoning models)."""
+    target = (model or os.environ.get("NVIDIA_NIM_MODEL") or DEFAULT_NVIDIA_MODEL).strip().lower()
+    env_raw = os.environ.get("NVIDIA_NIM_RESEARCH_TIMEOUT_SECONDS", "").strip()
+    if env_raw:
+        try:
+            configured = float(env_raw)
+            if target.startswith("qwen/"):
+                return max(QWEN_RESEARCH_TIMEOUT_SECONDS, configured)
+            return max(10.0, configured)
+        except ValueError:
+            pass
+    if target.startswith("qwen/"):
+        return QWEN_RESEARCH_TIMEOUT_SECONDS
+    return DEFAULT_RESEARCH_TIMEOUT_SECONDS
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$")
 _SECRET_VALUE_RE = re.compile(
@@ -63,6 +84,10 @@ class ExternalTransmissionBlockedError(PermissionError):
 
 class ProviderBudgetExhaustedError(RuntimeError):
     """Raised when configured request or token budgets are exhausted."""
+
+
+class ExperimentDeadlineExceededError(RuntimeError):
+    """Raised when the bounded overall experiment wall-clock deadline is reached."""
 
 
 def normalize_nim_base_url(raw_url: str) -> str:
@@ -227,6 +252,33 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+def _compact_json_schema(schema_cls: type[BaseModel]) -> tuple[dict[str, Any], list[str]]:
+    """Strip redundant Pydantic title/description boilerplate while preserving all types, enums, and bounds."""
+    raw = schema_cls.model_json_schema()
+    length_hints: list[str] = []
+
+    def _strip(node: Any, field_name: str | None = None) -> Any:
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if k in ("title", "description"):
+                    continue
+                if k == "maxLength" and field_name is not None and isinstance(v, int):
+                    comfortable = max(40, int(v * 0.75))
+                    length_hints.append(f"{field_name}<={v} (aim <={comfortable} chars)")
+                if k == "properties" and isinstance(v, dict):
+                    out[k] = {pk: _strip(pv, pk) for pk, pv in v.items()}
+                else:
+                    out[k] = _strip(v, None)
+            return out
+        if isinstance(node, list):
+            return [_strip(item, None) for item in node]
+        return node
+
+    compact = _strip(raw)
+    return compact, sorted(length_hints)
+
+
 @dataclass
 class NimUsageRecord:
     model: str
@@ -253,8 +305,10 @@ class ApiBudgetState:
     rate_limit_hits: int = 0
     retry_attempts: int = 0
     provider_errors: int = 0
+    timeout_count: int = 0
     invalid_output_count: int = 0
     fallback_count: int = 0
+    no_usable_output_count: int = 0
 
     def remaining_cycle_requests(self) -> int:
         return max(0, self.max_requests_per_cycle - self.requests_used)
@@ -277,6 +331,7 @@ class NvidiaNimConfig:
     base_url: str = "https://integrate.api.nvidia.com/v1"
     model: str = DEFAULT_NVIDIA_MODEL
     timeout_seconds: float = 30.0
+    experiment_deadline_seconds: float | None = None
     max_retries: int = 3
     backoff_base_seconds: float = 0.5
     min_request_interval_seconds: float = 0.5
@@ -324,8 +379,10 @@ class StructuredCompletionOutcome:
     provider_mode: str
     requested_model: str
     model_used: str
+    execution_outcome: AgentExecutionOutcome
     schema_validation_passed: bool
     used_fallback: bool
+    fallback_category: str | None
     fallback_reason: str | None
     latency_ms: float
     prompt_tokens: int
@@ -351,6 +408,11 @@ class NvidiaNimProvider:
         self._storage = storage
         self._rng = random.Random(rng_seed)
         self._last_request_monotonic: float = 0.0
+        self._cycle_deadline_monotonic: float | None = (
+            time.monotonic() + float(self.config.experiment_deadline_seconds)
+            if self.config.experiment_deadline_seconds is not None and self.config.experiment_deadline_seconds > 0
+            else None
+        )
         self.usage_log: list[NimUsageRecord] = []
         self.budget = ApiBudgetState(
             max_requests_per_cycle=self.config.max_requests_per_cycle,
@@ -358,6 +420,18 @@ class NvidiaNimProvider:
             daily_request_budget=self.config.daily_request_budget,
             daily_token_budget=self.config.daily_token_budget,
         )
+
+    def set_experiment_deadline(self, deadline_seconds: float | None) -> None:
+        """Start or clear a bounded wall-clock deadline covering an entire multi-agent experiment cycle."""
+        if deadline_seconds is None or deadline_seconds <= 0:
+            self._cycle_deadline_monotonic = None
+        else:
+            self._cycle_deadline_monotonic = time.monotonic() + float(deadline_seconds)
+
+    def remaining_deadline_seconds(self) -> float | None:
+        if self._cycle_deadline_monotonic is None:
+            return None
+        return max(0.0, self._cycle_deadline_monotonic - time.monotonic())
 
     def _api_key(self) -> str | None:
         key = os.environ.get("NVIDIA_NIM_API_KEY", "").strip()
@@ -524,6 +598,18 @@ class NvidiaNimProvider:
 
         self._enforce_budgets()
 
+        remaining_deadline = self.remaining_deadline_seconds()
+        if remaining_deadline is not None and remaining_deadline <= 1.0:
+            raise ExperimentDeadlineExceededError(
+                "Bounded experiment wall-clock deadline reached before starting NVIDIA NIM request."
+            )
+
+        effective_timeout = (
+            min(float(self.config.timeout_seconds), max(5.0, remaining_deadline))
+            if remaining_deadline is not None
+            else float(self.config.timeout_seconds)
+        )
+
         encoded_size = len(((system_prompt or "") + user_prompt).encode("utf-8"))
         if encoded_size > _MAX_OUTBOUND_BYTES:
             raise ValueError(
@@ -556,7 +642,7 @@ class NvidiaNimProvider:
         }
 
         own_client = self._client is None
-        client = self._client or httpx.Client(timeout=self.config.timeout_seconds, verify=True)
+        client = self._client or httpx.Client(timeout=effective_timeout, verify=True)
         last_error_msg = "Unknown provider error"
         last_stage = "http_request"
         last_category = "connection_error"
@@ -570,7 +656,7 @@ class NvidiaNimProvider:
                 try:
                     self._last_request_monotonic = t0
                     self.budget.requests_used += 1
-                    resp = client.post(url, headers=headers, json=payload)
+                    resp = client.post(url, headers=headers, json=payload, timeout=effective_timeout)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
                     last_http_status = resp.status_code
                     last_latency_ms = latency_ms
@@ -818,6 +904,8 @@ class NvidiaNimProvider:
                     last_latency_ms = latency_ms
                     self.budget.provider_errors += 1
                     last_stage, last_category = _classify_transport_error(exc)
+                    if last_category == "timeout":
+                        self.budget.timeout_count += 1
                     self._record_daily_telemetry(
                         requests_delta=1,
                         tokens_delta=0,
@@ -1111,6 +1199,65 @@ class NvidiaNimProvider:
                 "errors": [sanitize_error_text(str(exc))],
             }
 
+    def _run_fallback_or_no_output(
+        self,
+        *,
+        schema_cls: type[TModel],
+        fallback_fn: Callable[[], dict[str, Any]],
+        allow_fallback: bool,
+        target_model: str,
+        model_used_on_failure: str,
+        fallback_category: str,
+        fallback_reason: str,
+        actual_latency_ms: float,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        tokens_used: int = 0,
+    ) -> StructuredCompletionOutcome:
+        """Execute deterministic fallback when permitted, or honestly report no_usable_output."""
+        if allow_fallback:
+            try:
+                validated = schema_cls(**fallback_fn()).model_dump()
+                self.budget.fallback_count += 1
+                return StructuredCompletionOutcome(
+                    payload=validated,
+                    requested_provider="nvidia_nim",
+                    provider_mode="local_deterministic",
+                    requested_model=target_model,
+                    model_used=model_used_on_failure,
+                    execution_outcome="deterministic_fallback",
+                    schema_validation_passed=False,
+                    used_fallback=True,
+                    fallback_category=fallback_category,
+                    fallback_reason=fallback_reason,
+                    latency_ms=actual_latency_ms,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    tokens_used=tokens_used,
+                )
+            except Exception as fb_exc:  # noqa: BLE001
+                fallback_reason = (
+                    f"{fallback_reason} | Deterministic fallback also failed: {sanitize_error_text(str(fb_exc))}"
+                )
+
+        self.budget.no_usable_output_count += 1
+        return StructuredCompletionOutcome(
+            payload={},
+            requested_provider="nvidia_nim",
+            provider_mode="local_deterministic",
+            requested_model=target_model,
+            model_used=model_used_on_failure,
+            execution_outcome="no_usable_output",
+            schema_validation_passed=False,
+            used_fallback=False,
+            fallback_category=fallback_category,
+            fallback_reason=fallback_reason,
+            latency_ms=actual_latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            tokens_used=tokens_used,
+        )
+
     def complete_structured(
         self,
         *,
@@ -1120,6 +1267,7 @@ class NvidiaNimProvider:
         schema_cls: type[TModel],
         fallback_fn: Callable[[], dict[str, Any]],
         model_override: str | None = None,
+        allow_fallback: bool = True,
     ) -> StructuredCompletionOutcome:
         """Execute either local deterministic logic OR validated NVIDIA NIM inference with honest fallback."""
         req = "nvidia_nim" if requested_provider == "nvidia_nim" else "local_deterministic"
@@ -1135,8 +1283,10 @@ class NvidiaNimProvider:
                 provider_mode="local_deterministic",
                 requested_model="local-deterministic-v1",
                 model_used="local-deterministic-v1",
+                execution_outcome="local_deterministic",
                 schema_validation_passed=True,
                 used_fallback=False,
+                fallback_category=None,
                 fallback_reason=None,
                 latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 prompt_tokens=0,
@@ -1151,56 +1301,51 @@ class NvidiaNimProvider:
             )
 
         if not self.config.enabled or not self.has_api_key():
-            self.budget.fallback_count += 1
-            reason = "NVIDIA NIM is disabled or NVIDIA_NIM_API_KEY is missing; executed local deterministic fallback."
             t0 = time.monotonic()
-            validated = schema_cls(**fallback_fn()).model_dump()
-            return StructuredCompletionOutcome(
-                payload=validated,
-                requested_provider="nvidia_nim",
-                provider_mode="local_deterministic",
-                requested_model=target_model,
-                model_used="local-deterministic-v1",
-                schema_validation_passed=False,
-                used_fallback=True,
-                fallback_reason=reason,
-                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
-                prompt_tokens=0,
-                completion_tokens=0,
-                tokens_used=0,
+            return self._run_fallback_or_no_output(
+                schema_cls=schema_cls,
+                fallback_fn=fallback_fn,
+                allow_fallback=allow_fallback,
+                target_model=target_model,
+                model_used_on_failure="local-deterministic-v1",
+                fallback_category="not_configured",
+                fallback_reason="NVIDIA NIM is disabled or NVIDIA_NIM_API_KEY is missing; executed local deterministic fallback.",
+                actual_latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
             )
 
         model_ok, model_err = self.validate_model_name(target_model)
         if not model_ok:
-            self.budget.fallback_count += 1
             t0 = time.monotonic()
-            validated = schema_cls(**fallback_fn()).model_dump()
-            return StructuredCompletionOutcome(
-                payload=validated,
-                requested_provider="nvidia_nim",
-                provider_mode="local_deterministic",
-                requested_model=target_model,
-                model_used="local-deterministic-v1",
-                schema_validation_passed=False,
-                used_fallback=True,
-                fallback_reason=model_err,
-                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
-                prompt_tokens=0,
-                completion_tokens=0,
-                tokens_used=0,
+            return self._run_fallback_or_no_output(
+                schema_cls=schema_cls,
+                fallback_fn=fallback_fn,
+                allow_fallback=allow_fallback,
+                target_model=target_model,
+                model_used_on_failure="local-deterministic-v1",
+                fallback_category="invalid_model",
+                fallback_reason=model_err or "Invalid NVIDIA model identifier.",
+                actual_latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
             )
 
         minimized = redact_outbound_payload(context_payload)
-        schema_json = json.dumps(schema_cls.model_json_schema(), sort_keys=True)
+        compact_schema, length_hints = _compact_json_schema(schema_cls)
+        schema_json = json.dumps(compact_schema, sort_keys=True, separators=(",", ":"))
+        bounds_line = (
+            f"Hard character limits (stay comfortably below each cap): {'; '.join(length_hints)}.\n"
+            if length_hints
+            else ""
+        )
         user_prompt = (
-            "Return ONLY a single flat JSON data object (NOT the JSON Schema itself, no markdown commentary) "
-            "satisfying every required field, type, length bound, and exact enum value in this JSON Schema. "
-            "Keep any internal reasoning brief so the JSON object completes cleanly without truncation.\n"
-            f"SCHEMA:\n{schema_json}\n\n"
-            f"RESEARCH_CONTEXT:\n{json.dumps(minimized, sort_keys=True, default=str)}"
+            "Return ONLY a single flat JSON object (NOT the schema itself, no markdown commentary) "
+            "matching every required key, type, enum value, and length bound in SCHEMA. "
+            "Keep reasoning brief and prose concise so every string stays comfortably under its maxLength.\n"
+            f"{bounds_line}"
+            f"SCHEMA:{schema_json}\n"
+            f"CONTEXT:{json.dumps(minimized, sort_keys=True, separators=(',', ':'), default=str)}"
         )
 
         rec: NimUsageRecord | None = None
+        attempt_t0 = time.monotonic()
         try:
             raw_content, rec = self._post_chat_completion(
                 system_prompt=system_prompt,
@@ -1209,6 +1354,7 @@ class NvidiaNimProvider:
                 max_tokens=2048,
             )
             parsed = _extract_json_object(raw_content)
+            # Strict validation — NEVER silently truncate fields or fabricate missing keys!
             validated = schema_cls(**parsed).model_dump()
             return StructuredCompletionOutcome(
                 payload=validated,
@@ -1216,8 +1362,10 @@ class NvidiaNimProvider:
                 provider_mode="nvidia_nim",
                 requested_model=target_model,
                 model_used=rec.model,
+                execution_outcome="real_nvidia",
                 schema_validation_passed=True,
                 used_fallback=False,
+                fallback_category=None,
                 fallback_reason=None,
                 latency_ms=rec.latency_ms,
                 prompt_tokens=rec.prompt_tokens,
@@ -1226,40 +1374,77 @@ class NvidiaNimProvider:
             )
         except (json.JSONDecodeError, ValidationError, ValueError) as exc:
             self.budget.invalid_output_count += 1
-            self.budget.fallback_count += 1
-            t0 = time.monotonic()
-            validated = schema_cls(**fallback_fn()).model_dump()
-            return StructuredCompletionOutcome(
-                payload=validated,
-                requested_provider="nvidia_nim",
-                provider_mode="local_deterministic",
-                requested_model=target_model,
-                model_used=rec.model if rec is not None else "local-deterministic-v1",
-                schema_validation_passed=False,
-                used_fallback=True,
+            actual_latency = (
+                rec.latency_ms
+                if rec is not None
+                else round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            )
+            return self._run_fallback_or_no_output(
+                schema_cls=schema_cls,
+                fallback_fn=fallback_fn,
+                allow_fallback=allow_fallback,
+                target_model=target_model,
+                model_used_on_failure=rec.model if rec is not None else "local-deterministic-v1",
+                fallback_category="schema_validation_failed",
                 fallback_reason=f"Invalid NVIDIA structured output rejected by schema guard: {sanitize_error_text(str(exc))}",
-                latency_ms=rec.latency_ms if rec is not None else round((time.monotonic() - t0) * 1000.0, 2),
+                actual_latency_ms=actual_latency,
                 prompt_tokens=rec.prompt_tokens if rec is not None else 0,
                 completion_tokens=rec.completion_tokens if rec is not None else 0,
                 tokens_used=rec.total_tokens if rec is not None else 0,
             )
-        except (ProviderBudgetExhaustedError, PermissionError, RuntimeError, httpx.HTTPError) as exc:
-            self.budget.fallback_count += 1
-            t0 = time.monotonic()
-            validated = schema_cls(**fallback_fn()).model_dump()
-            return StructuredCompletionOutcome(
-                payload=validated,
-                requested_provider="nvidia_nim",
-                provider_mode="local_deterministic",
-                requested_model=target_model,
-                model_used="local-deterministic-v1",
-                schema_validation_passed=False,
-                used_fallback=True,
+        except ExperimentDeadlineExceededError as exc:
+            actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            return self._run_fallback_or_no_output(
+                schema_cls=schema_cls,
+                fallback_fn=fallback_fn,
+                allow_fallback=allow_fallback,
+                target_model=target_model,
+                model_used_on_failure="local-deterministic-v1",
+                fallback_category="deadline_exceeded",
+                fallback_reason=f"Bounded experiment deadline reached: {sanitize_error_text(str(exc))}",
+                actual_latency_ms=actual_latency,
+            )
+        except ProviderBudgetExhaustedError as exc:
+            actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            return self._run_fallback_or_no_output(
+                schema_cls=schema_cls,
+                fallback_fn=fallback_fn,
+                allow_fallback=allow_fallback,
+                target_model=target_model,
+                model_used_on_failure="local-deterministic-v1",
+                fallback_category="budget_exhausted",
                 fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
-                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
-                prompt_tokens=0,
-                completion_tokens=0,
-                tokens_used=0,
+                actual_latency_ms=actual_latency,
+            )
+        except NimRequestDiagnosticsError as exc:
+            # Propagate actual measured HTTP / transport timeout latency (never mask with 0ms fallback time!)
+            actual_latency = (
+                float(exc.latency_ms)
+                if exc.latency_ms is not None
+                else round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            )
+            return self._run_fallback_or_no_output(
+                schema_cls=schema_cls,
+                fallback_fn=fallback_fn,
+                allow_fallback=allow_fallback,
+                target_model=target_model,
+                model_used_on_failure="local-deterministic-v1",
+                fallback_category=exc.error_category or "provider_error",
+                fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
+                actual_latency_ms=actual_latency,
+            )
+        except (PermissionError, RuntimeError, httpx.HTTPError) as exc:
+            actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            _, err_cat = _classify_transport_error(exc)
+            return self._run_fallback_or_no_output(
+                schema_cls=schema_cls,
+                fallback_fn=fallback_fn,
+                allow_fallback=allow_fallback,
+                target_model=target_model,
+                model_used_on_failure="local-deterministic-v1",
+                fallback_category=err_cat,
+                fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
+                actual_latency_ms=actual_latency,
             )
 
     def complete_json_or_fallback(

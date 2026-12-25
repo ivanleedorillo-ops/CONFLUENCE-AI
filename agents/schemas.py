@@ -25,6 +25,13 @@ EpistemicLabel = Literal[
 
 ApprovedStrategyName = Literal["buy_and_hold", "ma_crossover", "rsi_signal", "breakout"]
 ProviderMode = Literal["local_deterministic", "nvidia_nim"]
+AgentExecutionOutcome = Literal[
+    "real_nvidia",
+    "local_deterministic",
+    "deterministic_fallback",
+    "no_usable_output",
+]
+CycleHealthStatus = Literal["completed", "completed_degraded", "failed"]
 
 
 class MarketAnalystOutputSchema(BaseModel):
@@ -48,7 +55,7 @@ class StrategyResearcherOutputSchema(BaseModel):
     entry_rule: str = Field(..., min_length=10, max_length=500)
     exit_rule: str = Field(..., min_length=10, max_length=500)
     invalidation_criteria: str = Field(..., min_length=10, max_length=500)
-    rationale: str = Field(..., min_length=10, max_length=600)
+    rationale: str = Field(..., min_length=10, max_length=1200)
 
 
 class RiskAnalystOutputSchema(BaseModel):
@@ -87,7 +94,7 @@ class ResearchCoordinatorOutputSchema(BaseModel):
     ]
     disagreements: list[str] = Field(default_factory=list)
     next_bounded_experiment: str = Field(..., min_length=10, max_length=500)
-    summary: str = Field(..., min_length=10, max_length=900)
+    summary: str = Field(..., min_length=10, max_length=1500)
 
 
 class AgentMessage(BaseModel):
@@ -112,8 +119,10 @@ class AgentMessage(BaseModel):
     provider_mode: ProviderMode = "local_deterministic"
     requested_model: str = "local-deterministic-v1"
     model_used: str = "local-deterministic-v1"
+    execution_outcome: AgentExecutionOutcome = "local_deterministic"
     schema_validation_passed: bool = True
     used_fallback: bool = False
+    fallback_category: str | None = None
     fallback_reason: str | None = None
     latency_ms: float = 0.0
     prompt_tokens: int = 0
@@ -158,7 +167,12 @@ class ResearchMemoryEntry(BaseModel):
     provider_mode: ProviderMode = "local_deterministic"
     requested_provider: ProviderMode = "local_deterministic"
     model_used: str = "local-deterministic-v1"
+    execution_outcome: AgentExecutionOutcome = "local_deterministic"
     used_fallback: bool = False
+    fallback_category: str | None = None
+    fallback_reason: str | None = None
+    cycle_status: CycleHealthStatus = "completed"
+    degraded: bool = False
     latency_ms: float = 0.0
     tokens_used: int = 0
     is_holdout_result: bool = False

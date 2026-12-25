@@ -349,6 +349,10 @@ class BackgroundResearchWorker:
             target.status = "completed"
             target.finished_at_utc = datetime.now(timezone.utc).isoformat()
             target.result_summary = {
+                "cycle_status": output.get("cycle_status", "completed"),
+                "degraded": bool(output.get("degraded", False)),
+                "degraded_reason": output.get("degraded_reason"),
+                "agent_execution_summary": output.get("agent_execution_summary"),
                 "net_profit": output["backtest_summary"]["metrics"]["net_profit"],
                 "max_drawdown_pct": output["backtest_summary"]["metrics"]["max_drawdown_pct"],
                 "trade_count": output["backtest_summary"]["metrics"]["trade_count"],

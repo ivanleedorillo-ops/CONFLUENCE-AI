@@ -49,6 +49,8 @@ return [
         'model' => env('NVIDIA_NIM_MODEL', 'qwen/qwen4-35b-a3b'),
         'api_key' => env('NVIDIA_NIM_API_KEY'),
         'timeout_seconds' => (int) env('NVIDIA_NIM_TIMEOUT_SECONDS', 30),
+        'research_timeout_seconds' => (int) env('NVIDIA_NIM_RESEARCH_TIMEOUT_SECONDS', 120),
+        'experiment_deadline_seconds' => (int) env('CONFLUENCE_EXPERIMENT_DEADLINE_SECONDS', 660),
         'max_retries' => (int) env('NVIDIA_NIM_MAX_RETRIES', 3),
         'daily_request_budget' => (int) env('NVIDIA_NIM_DAILY_REQUEST_BUDGET', 200),
         'daily_token_budget' => (int) env('NVIDIA_NIM_DAILY_TOKEN_BUDGET', 250000),

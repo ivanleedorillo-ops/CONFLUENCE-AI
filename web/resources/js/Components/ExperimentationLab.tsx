@@ -24,6 +24,18 @@ export interface LabExperimentSummary {
     lab_mode?: boolean;
     ai_provider?: string;
     ai_model?: string;
+    cycle_status?: string | null;
+    degraded?: boolean;
+    degraded_reason?: string | null;
+    agent_execution_summary?: {
+        total_agents?: number;
+        real_nvidia_count?: number;
+        local_deterministic_count?: number;
+        deterministic_fallback_count?: number;
+        no_usable_output_count?: number;
+        timeout_count?: number;
+        schema_failure_count?: number;
+    } | null;
     strategy: { uuid: string; name: string; version: number } | null;
     dataset: { uuid: string; symbol: string; timeframe: string; bar_count: number } | null;
     started_at: string | null;
@@ -41,7 +53,11 @@ export interface LabExperimentSummary {
 export interface ProviderComparisonBucket {
     entries_count: number;
     experiments_count: number;
+    degraded_experiments_count?: number;
+    clean_experiments_count?: number;
+    real_nvidia_entries?: number;
     fallback_count: number;
+    no_usable_output_count?: number;
     fallback_rate_pct: number | null;
     reviewer_rejection_rate_pct: number | null;
     total_tokens: number;
@@ -112,10 +128,16 @@ interface AgentMessageRecord {
     score_is_calibrated: boolean;
     requested_provider: string;
     provider_mode: string;
+    requested_model?: string;
     model_used: string;
+    execution_outcome?: 'real_nvidia' | 'local_deterministic' | 'deterministic_fallback' | 'no_usable_output';
+    schema_validation_passed?: boolean;
     used_fallback: boolean;
+    fallback_category?: string | null;
     fallback_reason: string | null;
     latency_ms: number;
+    prompt_tokens?: number;
+    completion_tokens?: number;
     tokens_used: number;
     round_number: number;
     structured_payload: Record<string, unknown>;
@@ -126,9 +148,24 @@ interface LabReportDetail {
     uuid: string;
     name: string;
     status: string;
+    cycle_status?: string | null;
+    degraded?: boolean;
+    degraded_reason?: string | null;
     latest_run_uuid: string | null;
     lab_report: {
         requested_provider?: string;
+        cycle_status?: string;
+        degraded?: boolean;
+        degraded_reason?: string | null;
+        agent_execution_summary?: {
+            total_agents?: number;
+            real_nvidia_count?: number;
+            local_deterministic_count?: number;
+            deterministic_fallback_count?: number;
+            no_usable_output_count?: number;
+            timeout_count?: number;
+            schema_failure_count?: number;
+        };
         rounds_completed?: number;
         messages?: AgentMessageRecord[];
         api_usage?: Record<string, unknown>;
@@ -164,10 +201,22 @@ function getCsrfToken(): string {
     return cookieMatch ? decodeURIComponent(cookieMatch[1]) : '';
 }
 
-function providerBadge(mode: string, usedFallback: boolean): string {
-    if (usedFallback) return 'border-amber-700 bg-amber-950 text-amber-200';
-    if (mode === 'nvidia_nim') return 'border-emerald-700 bg-emerald-950 text-emerald-200';
+function providerBadge(mode: string, usedFallback: boolean, executionOutcome?: string): string {
+    if (executionOutcome === 'no_usable_output') return 'border-rose-700 bg-rose-950 text-rose-200';
+    if (usedFallback || executionOutcome === 'deterministic_fallback') return 'border-amber-700 bg-amber-950 text-amber-200';
+    if (executionOutcome === 'real_nvidia' || mode === 'nvidia_nim') return 'border-emerald-700 bg-emerald-950 text-emerald-200';
     return 'border-cyan-800 bg-cyan-950 text-cyan-200';
+}
+
+function outcomeBadgeLabel(m: AgentMessageRecord): string {
+    if (m.execution_outcome === 'no_usable_output') return `NO USABLE OUTPUT (${m.model_used})`;
+    if (m.used_fallback || m.execution_outcome === 'deterministic_fallback') {
+        return `FALLBACK → LOCAL DETERMINISTIC (${m.model_used})`;
+    }
+    if (m.execution_outcome === 'real_nvidia' || m.provider_mode === 'nvidia_nim') {
+        return `REAL NVIDIA (${m.model_used})`;
+    }
+    return `LOCAL DETERMINISTIC (${m.model_used})`;
 }
 
 export function ExperimentationLab({
@@ -654,6 +703,14 @@ export function ExperimentationLab({
                                         </div>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-1.5">
+                                        {exp.degraded && (
+                                            <span
+                                                title={exp.degraded_reason ?? 'One or more agent calls fell back to local deterministic.'}
+                                                className="rounded-full border border-amber-700 bg-amber-950 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-200"
+                                            >
+                                                DEGRADED (FALLBACK)
+                                            </span>
+                                        )}
                                         <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] uppercase text-slate-300">
                                             {exp.status}
                                         </span>
@@ -693,10 +750,21 @@ export function ExperimentationLab({
 
                     {inspectedLab && (
                         <div className="rounded-xl border border-cyan-800/80 bg-slate-950 p-4 space-y-3">
-                            <div className="flex items-center justify-between">
-                                <h3 className="text-sm font-semibold text-cyan-300">
-                                    Agent Timeline: {inspectedLab.name}
-                                </h3>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <h3 className="text-sm font-semibold text-cyan-300">
+                                        Agent Timeline: {inspectedLab.name}
+                                    </h3>
+                                    {inspectedLab.degraded ? (
+                                        <span className="rounded-full border border-amber-700 bg-amber-950 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-200">
+                                            {inspectedLab.cycle_status === 'failed' ? 'FAILED (NO USABLE OUTPUT)' : 'DEGRADED CYCLE (FALLBACK)'}
+                                        </span>
+                                    ) : inspectedLab.lab_report?.messages?.length ? (
+                                        <span className="rounded-full border border-emerald-700 bg-emerald-950 px-2 py-0.5 text-[10px] font-semibold uppercase text-emerald-200">
+                                            CLEAN CYCLE
+                                        </span>
+                                    ) : null}
+                                </div>
                                 <button
                                     type="button"
                                     onClick={() => setInspectedLab(null)}
@@ -705,6 +773,11 @@ export function ExperimentationLab({
                                     Close
                                 </button>
                             </div>
+                            {inspectedLab.degraded && inspectedLab.degraded_reason && (
+                                <div className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                                    Degraded cycle notice: {inspectedLab.degraded_reason}
+                                </div>
+                            )}
                             {!inspectedLab.lab_report?.messages?.length ? (
                                 <p className="text-xs text-slate-400">
                                     This experiment ran in standalone backtest mode (no 5-agent lab timeline attached). Launch via AI Experimentation Lab above to record all 5 agents.
@@ -718,17 +791,35 @@ export function ExperimentationLab({
                                                     <span className="font-semibold uppercase text-cyan-300">
                                                         R{m.round_number} · {m.role.replace(/_/g, ' ')}
                                                     </span>
-                                                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${providerBadge(m.provider_mode, m.used_fallback)}`}>
-                                                        {m.used_fallback ? 'FALLBACK → LOCAL DETERMINISTIC' : m.provider_mode.toUpperCase()} ({m.model_used})
+                                                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${providerBadge(m.provider_mode, m.used_fallback, m.execution_outcome)}`}>
+                                                        {outcomeBadgeLabel(m)}
                                                     </span>
+                                                    {m.schema_validation_passed !== undefined && (
+                                                        <span
+                                                            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                                                                m.schema_validation_passed
+                                                                    ? 'border-emerald-800 bg-emerald-950/60 text-emerald-300'
+                                                                    : 'border-rose-800 bg-rose-950/60 text-rose-300'
+                                                            }`}
+                                                        >
+                                                            {m.schema_validation_passed ? 'SCHEMA PASS' : 'SCHEMA FAIL'}
+                                                        </span>
+                                                    )}
                                                 </div>
                                                 <span className="font-mono text-[11px] text-slate-500">
-                                                    {m.latency_ms}ms · {m.tokens_used} tok · Heuristic {(m.confidence * 100).toFixed(0)}% (Uncalibrated)
+                                                    {m.latency_ms}ms ·{' '}
+                                                    {m.prompt_tokens || m.completion_tokens
+                                                        ? `${m.tokens_used} tok (${m.prompt_tokens ?? 0} in / ${m.completion_tokens ?? 0} out)`
+                                                        : `${m.tokens_used} tok`}{' '}
+                                                    · Heuristic {(m.confidence * 100).toFixed(0)}% (Uncalibrated)
                                                 </span>
                                             </div>
                                             <p className="text-slate-200">{m.hypothesis_or_result}</p>
                                             {m.fallback_reason && (
-                                                <p className="text-[11px] text-amber-300">Fallback note: {m.fallback_reason}</p>
+                                                <p className="text-[11px] text-amber-300">
+                                                    {m.fallback_category ? `[${m.fallback_category}] ` : ''}
+                                                    Fallback note: {m.fallback_reason}
+                                                </p>
                                             )}
                                         </div>
                                     ))}
@@ -759,6 +850,7 @@ export function ExperimentationLab({
                         <tbody className="divide-y divide-slate-800/70">
                             {[
                                 ['Experiments', labState.provider_comparison?.local_deterministic?.experiments_count ?? 0, labState.provider_comparison?.nvidia_nim?.experiments_count ?? 0],
+                                ['Degraded Experiments', labState.provider_comparison?.local_deterministic?.degraded_experiments_count ?? 0, labState.provider_comparison?.nvidia_nim?.degraded_experiments_count ?? 0],
                                 ['Memory Entries', labState.provider_comparison?.local_deterministic?.entries_count ?? 0, labState.provider_comparison?.nvidia_nim?.entries_count ?? 0],
                                 ['Fallback Rate', labState.provider_comparison?.local_deterministic?.fallback_rate_pct !== null && labState.provider_comparison?.local_deterministic?.fallback_rate_pct !== undefined ? `${labState.provider_comparison.local_deterministic.fallback_rate_pct}%` : 'N/A', labState.provider_comparison?.nvidia_nim?.fallback_rate_pct !== null && labState.provider_comparison?.nvidia_nim?.fallback_rate_pct !== undefined ? `${labState.provider_comparison.nvidia_nim.fallback_rate_pct}%` : 'N/A'],
                                 ['Reviewer Rejection %', labState.provider_comparison?.local_deterministic?.reviewer_rejection_rate_pct !== null && labState.provider_comparison?.local_deterministic?.reviewer_rejection_rate_pct !== undefined ? `${labState.provider_comparison.local_deterministic.reviewer_rejection_rate_pct}%` : 'N/A', labState.provider_comparison?.nvidia_nim?.reviewer_rejection_rate_pct !== null && labState.provider_comparison?.nvidia_nim?.reviewer_rejection_rate_pct !== undefined ? `${labState.provider_comparison.nvidia_nim.reviewer_rejection_rate_pct}%` : 'N/A'],

@@ -104,6 +104,9 @@ interface ExperimentItem {
     lab_mode?: boolean;
     ai_provider?: string;
     ai_model?: string;
+    cycle_status?: string | null;
+    degraded?: boolean;
+    degraded_reason?: string | null;
     latest_run: RunSummary | null;
 }
 
@@ -118,8 +121,16 @@ interface MemoryEntry {
     confidence?: number | null;
     score_is_calibrated?: boolean;
     provider_mode?: string;
+    requested_provider?: string;
     model_used?: string;
+    execution_outcome?: string;
     used_fallback?: boolean;
+    fallback_category?: string | null;
+    fallback_reason?: string | null;
+    cycle_status?: string;
+    degraded?: boolean;
+    latency_ms?: number;
+    tokens_used?: number;
     outcome_status?: string;
     evidence?: Record<string, unknown>;
 }
@@ -839,6 +850,14 @@ export default function Dashboard({
                                                         </div>
                                                     </div>
                                                     <div className="flex items-center gap-2">
+                                                        {exp.degraded && (
+                                                            <span
+                                                                title={exp.degraded_reason ?? 'Degraded via fallback'}
+                                                                className="rounded-full border border-amber-700 bg-amber-950 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-200"
+                                                            >
+                                                                degraded
+                                                            </span>
+                                                        )}
                                                         <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(exp.status)}`}>
                                                             {exp.status}
                                                         </span>
@@ -1078,15 +1097,46 @@ export default function Dashboard({
                                                     <span className="rounded border border-cyan-800 bg-cyan-950 px-2 py-0.5 text-[11px] text-cyan-300">
                                                         {m.epistemic_label ?? 'hypothesis'}
                                                     </span>
-                                                    <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[10px] font-mono text-slate-300">
-                                                        {m.used_fallback ? 'FALLBACK → LOCAL' : (m.provider_mode ?? 'local_deterministic')}
+                                                    <span
+                                                        className={`rounded border px-2 py-0.5 text-[10px] font-mono ${
+                                                            m.execution_outcome === 'no_usable_output'
+                                                                ? 'border-rose-700 bg-rose-950 text-rose-200'
+                                                                : m.used_fallback || m.execution_outcome === 'deterministic_fallback'
+                                                                ? 'border-amber-700 bg-amber-950 text-amber-200'
+                                                                : m.execution_outcome === 'real_nvidia' || m.provider_mode === 'nvidia_nim'
+                                                                ? 'border-emerald-700 bg-emerald-950 text-emerald-200'
+                                                                : 'border-slate-700 bg-slate-950 text-slate-300'
+                                                        }`}
+                                                    >
+                                                        {m.execution_outcome === 'no_usable_output'
+                                                            ? 'NO USABLE OUTPUT'
+                                                            : m.used_fallback || m.execution_outcome === 'deterministic_fallback'
+                                                            ? 'FALLBACK → LOCAL'
+                                                            : m.execution_outcome === 'real_nvidia' || m.provider_mode === 'nvidia_nim'
+                                                            ? `REAL NVIDIA (${m.model_used ?? 'nim'})`
+                                                            : (m.provider_mode ?? 'local_deterministic')}
                                                     </span>
+                                                    {m.degraded && (
+                                                        <span className="rounded border border-amber-800 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-mono text-amber-300">
+                                                            DEGRADED CYCLE
+                                                        </span>
+                                                    )}
                                                     <span className="text-xs font-semibold text-slate-200">{m.agent ?? 'system'}</span>
                                                     <span className="text-xs text-slate-500">· {m.category ?? 'note'}</span>
                                                 </div>
-                                                <span className="text-xs text-slate-500">{formatDate(m.timestamp_utc)}</span>
+                                                <span className="text-xs text-slate-500">
+                                                    {m.latency_ms ? `${m.latency_ms}ms · ` : ''}
+                                                    {m.tokens_used ? `${m.tokens_used} tok · ` : ''}
+                                                    {formatDate(m.timestamp_utc)}
+                                                </span>
                                             </div>
                                             <p className="mt-2 text-sm text-slate-200">{m.summary}</p>
+                                            {m.fallback_reason && (
+                                                <p className="mt-1 text-xs text-amber-300">
+                                                    {m.fallback_category ? `[${m.fallback_category}] ` : ''}
+                                                    {m.fallback_reason}
+                                                </p>
+                                            )}
                                             {m.confidence !== null && m.confidence !== undefined && (
                                                 <p className="mt-1 text-xs text-slate-400">
                                                     Heuristic score (uncalibrated): {(m.confidence * 100).toFixed(0)}% — not a calibrated probability or guarantee of future returns

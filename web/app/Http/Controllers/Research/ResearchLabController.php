@@ -150,6 +150,16 @@ class ResearchLabController extends Controller
 
             $result = $this->engineBridge->executeLabExperiment($experiment, $options);
             $run = $result['run'];
+            $payload = $result['payload'] ?? [];
+            $degraded = (bool) ($payload['degraded'] ?? false);
+            $degradedReason = $payload['degraded_reason'] ?? null;
+
+            if ($degraded) {
+                return back()->with('flash', [
+                    'type' => 'warning',
+                    'message' => "5-Agent Lab experiment completed in DEGRADED fallback mode ({$run->trade_count} trades, net {$run->net_profit} USD): ".($degradedReason ?? 'one or more agent calls fell back to local deterministic.'),
+                ]);
+            }
 
             return back()->with('flash', [
                 'type' => 'success',
@@ -185,10 +195,32 @@ class ResearchLabController extends Controller
             }
         }
 
+        $messages = is_array($labReport['messages'] ?? null) ? $labReport['messages'] : [];
+        $fallbackMsgs = count(array_filter(
+            $messages,
+            fn ($m) => is_array($m) && (($m['used_fallback'] ?? false) === true || ($m['execution_outcome'] ?? '') === 'deterministic_fallback')
+        ));
+        $noUsableMsgs = count(array_filter(
+            $messages,
+            fn ($m) => is_array($m) && ($m['execution_outcome'] ?? '') === 'no_usable_output'
+        ));
+        $degraded = is_array($labReport) && array_key_exists('degraded', $labReport)
+            ? (bool) $labReport['degraded']
+            : ($fallbackMsgs > 0 || $noUsableMsgs > 0);
+        $cycleStatus = is_array($labReport) && isset($labReport['cycle_status'])
+            ? (string) $labReport['cycle_status']
+            : ($noUsableMsgs > 0 ? 'failed' : ($degraded ? 'completed_degraded' : 'completed'));
+        $degradedReason = is_array($labReport) && isset($labReport['degraded_reason'])
+            ? $labReport['degraded_reason']
+            : ($degraded ? "{$fallbackMsgs}/".count($messages).' agent step(s) fell back to local deterministic.' : null);
+
         return response()->json([
             'uuid' => $experiment->uuid,
             'name' => $experiment->name,
             'status' => $experiment->status,
+            'cycle_status' => $labReport ? $cycleStatus : null,
+            'degraded' => $labReport ? $degraded : false,
+            'degraded_reason' => $labReport ? $degradedReason : null,
             'random_seed' => $experiment->random_seed,
             'configuration' => $experiment->configuration,
             'started_at' => $experiment->started_at?->toIso8601String(),
