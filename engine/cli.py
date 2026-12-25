@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
+from backtesting import ENGINE_VERSION
+from backtesting.models import BacktestConfig, CostModel, RiskConfig
+from backtesting.simulator import DeterministicBacktester
+from backtesting.validation import (
+    run_cost_sensitivity,
+    run_out_of_sample_evaluation,
+    run_walk_forward_validation,
+)
 from engine import __version__
 from engine.adapters.mt5_readonly import MT5ReadOnlyAdapter
-from engine.config import PRIMARY_RESEARCH_TIMEFRAMES, ResearchConfig
+from engine.config import PRIMARY_RESEARCH_TIMEFRAMES, ResearchConfig, get_instrument_spec
 from engine.data.validation import validate_ohlcv
 from engine.pipeline import sync_mt5_dataset
 from engine.storage import ResearchStorage
@@ -26,7 +36,11 @@ def main(argv: list[str] | None = None) -> int:
         prog="confluence-engine",
         description="CONFLUENCE AI local-first historical market research CLI (simulation only).",
     )
-    parser.add_argument("--data-root", default=None, help="Override research data root (defaults to CONFLUENCE_DATA_ROOT or E:\\CONFLUENCE-DATA)")
+    parser.add_argument(
+        "--data-root",
+        default=None,
+        help="Override research data root (defaults to CONFLUENCE_DATA_ROOT or E:\\CONFLUENCE-DATA)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     diag = sub.add_parser("diagnostics", help="Read-only diagnostics for Python runtime, E: storage, and MT5.")
@@ -41,6 +55,23 @@ def main(argv: list[str] | None = None) -> int:
     val.add_argument("--path", required=True)
     val.add_argument("--symbol", required=True)
     val.add_argument("--timeframe", required=True)
+
+    bt = sub.add_parser("run-backtest", help="Execute a deterministic historical simulation.")
+    bt.add_argument("--dataset-path", required=True)
+    bt.add_argument("--symbol", required=True)
+    bt.add_argument("--timeframe", required=True)
+    bt.add_argument("--strategy", required=True, choices=["buy_and_hold", "ma_crossover", "rsi_signal", "breakout"])
+    bt.add_argument("--params-json", default="{}")
+    bt.add_argument("--params-b64", default=None)
+    bt.add_argument("--initial-equity", type=float, default=10000.0)
+    bt.add_argument("--fixed-lots", type=float, default=0.10)
+    bt.add_argument("--slippage-points", type=float, default=None)
+    bt.add_argument("--commission", type=float, default=None)
+    bt.add_argument("--seed", type=int, default=42)
+    bt.add_argument("--train-ratio", type=float, default=0.70)
+    bt.add_argument("--run-id", default=None)
+    bt.add_argument("--with-validation", action="store_true")
+    bt.add_argument("--save-artifacts", action="store_true")
 
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
@@ -95,6 +126,70 @@ def main(argv: list[str] | None = None) -> int:
         df = storage.read_parquet(Path(args.path))
         _, report = validate_ohlcv(df, symbol=args.symbol, timeframe=args.timeframe, drop_incomplete_latest=False)
         return _emit({"ok": report.is_valid, "report": report.to_dict()}, exit_code=0 if report.is_valid else 1)
+
+    if args.command == "run-backtest":
+        df = storage.read_parquet(Path(args.dataset_path))
+        spec = get_instrument_spec(args.symbol)
+        raw_params = (
+            base64.b64decode(args.params_b64).decode("utf-8")
+            if args.params_b64
+            else args.params_json
+        )
+        params = json.loads(raw_params)
+        if not isinstance(params, dict):
+            return _emit({"ok": False, "error": "params-json must decode to a JSON object."}, exit_code=1)
+
+        cost_model = CostModel(
+            spread_mode="bar_spread",
+            slippage_points=args.slippage_points if args.slippage_points is not None else spec.default_slippage_points,
+            commission_per_lot_round_turn=(
+                args.commission if args.commission is not None else spec.commission_per_lot_round_turn
+            ),
+        )
+        risk_cfg = RiskConfig(
+            initial_equity=args.initial_equity,
+            fixed_lots=args.fixed_lots,
+        )
+        bt_cfg = BacktestConfig(
+            symbol=spec.symbol,
+            timeframe=args.timeframe.upper(),
+            strategy_name=args.strategy,
+            strategy_params=params,
+            cost_model=cost_model,
+            risk_config=risk_cfg,
+            random_seed=args.seed,
+            split_label="full",
+        )
+
+        simulator = DeterministicBacktester(instrument_spec=spec)
+        result = simulator.run(df, bt_cfg)
+
+        artifacts: dict[str, str] | None = None
+        if args.save_artifacts:
+            run_id = args.run_id or f"{spec.symbol}_{args.timeframe.upper()}_{args.strategy}_{uuid.uuid4().hex[:8]}"
+            artifacts = simulator.save_artifacts(result, storage, run_id)
+
+        validation_bundle: dict[str, Any] | None = None
+        if args.with_validation and len(df) >= 60:
+            oos = run_out_of_sample_evaluation(df, bt_cfg, train_ratio=args.train_ratio)
+            cost_sens = run_cost_sensitivity(df, bt_cfg)
+            wf = run_walk_forward_validation(df, bt_cfg, n_folds=3) if len(df) >= 100 else None
+            validation_bundle = {
+                "out_of_sample_evaluation": oos,
+                "cost_sensitivity": cost_sens,
+                "walk_forward": wf,
+            }
+
+        return _emit(
+            {
+                "ok": True,
+                "engine_version": ENGINE_VERSION,
+                "research_only": True,
+                "summary": result.to_summary_dict(),
+                "artifacts": artifacts,
+                "validation": validation_bundle,
+            }
+        )
 
     return 1
 
