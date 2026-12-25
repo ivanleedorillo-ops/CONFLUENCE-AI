@@ -14,11 +14,14 @@ import json
 import os
 import random
 import re
+import socket
+import ssl
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -55,6 +58,67 @@ class ExternalTransmissionBlockedError(PermissionError):
 
 class ProviderBudgetExhaustedError(RuntimeError):
     """Raised when configured request or token budgets are exhausted."""
+
+
+def normalize_nim_base_url(raw_url: str) -> str:
+    """Normalize NVIDIA NIM base URL cleanly (strip whitespace, trailing slashes, and accidental /chat/completions or /v1/v1)."""
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if cleaned.endswith("/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")].rstrip("/")
+    while cleaned.endswith("/v1/v1"):
+        cleaned = cleaned[:-3]
+    return cleaned
+
+
+def _windows_systemroot_present() -> bool:
+    if os.name != "nt":
+        return True
+    return any(k.upper() == "SYSTEMROOT" and bool(v.strip()) for k, v in os.environ.items())
+
+
+def _proxy_env_detected() -> bool:
+    proxy_keys = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    return any(k.upper() in proxy_keys and bool(v.strip()) for k, v in os.environ.items())
+
+
+def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
+    """Classify low-level network/TLS/DNS exceptions into (request_stage, error_category) without leaking secrets."""
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and len(chain) < 8:
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+
+    for item in chain:
+        if isinstance(item, socket.gaierror):
+            if os.name == "nt" and not _windows_systemroot_present():
+                return "dns_resolution", "missing_windows_systemroot"
+            return "dns_resolution", "dns_resolution_failed"
+        if isinstance(item, ssl.SSLError):
+            return "tcp_tls_connect", "tls_error"
+        if isinstance(item, httpx.TimeoutException):
+            return "http_request", "timeout"
+
+    msg = str(exc).lower()
+    if "getaddrinfo" in msg or "name or service not known" in msg or "11003" in msg or "11001" in msg:
+        if os.name == "nt" and not _windows_systemroot_present():
+            return "dns_resolution", "missing_windows_systemroot"
+        return "dns_resolution", "dns_resolution_failed"
+    if "ssl" in msg or "certificate" in msg or "tls" in msg:
+        return "tcp_tls_connect", "tls_error"
+    if "timed out" in msg or "timeout" in msg:
+        return "http_request", "timeout"
+    return "tcp_tls_connect", "connection_error"
+
+
+class NimRequestDiagnosticsError(RuntimeError):
+    """Structured non-sensitive failure carrying failing hostname, request stage, and error category."""
+
+    def __init__(self, message: str, *, hostname: str | None, request_stage: str, error_category: str) -> None:
+        super().__init__(message)
+        self.hostname = hostname
+        self.request_stage = request_stage
+        self.error_category = error_category
 
 
 def sanitize_error_text(text: str) -> str:
@@ -186,7 +250,9 @@ class NvidiaNimConfig:
         raw_model = (model_override or os.environ.get("NVIDIA_NIM_MODEL") or "meta/llama-3.1-70b-instruct").strip()
         return cls(
             enabled=effective_enabled,
-            base_url=os.environ.get("NVIDIA_NIM_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/"),
+            base_url=normalize_nim_base_url(
+                os.environ.get("NVIDIA_NIM_BASE_URL", "https://integrate.api.nvidia.com/v1")
+            ),
             model=raw_model,
             timeout_seconds=float(os.environ.get("NVIDIA_NIM_TIMEOUT_SECONDS", "30")),
             max_retries=int(os.environ.get("NVIDIA_NIM_MAX_RETRIES", "3")),
@@ -241,7 +307,9 @@ class NvidiaNimProvider:
         return key or None
 
     def has_api_key(self) -> bool:
-        return self._api_key() is not None
+        if self._api_key() is not None:
+            return True
+        return os.environ.get("NVIDIA_NIM_API_KEY_CONFIGURED", "false").strip().lower() == "true"
 
     def validate_model_name(self, model: str | None = None) -> tuple[bool, str | None]:
         candidate = (model or self.config.model).strip()
@@ -251,10 +319,31 @@ class NvidiaNimProvider:
             return False, f"Model [{candidate}] is not in approved catalog: {', '.join(SUPPORTED_NVIDIA_MODELS)}"
         return True, None
 
+    def _normalized_base_url(self) -> str:
+        return normalize_nim_base_url(self.config.base_url)
+
+    def _safe_diagnostics(self, *, request_stage: str, error_category: str) -> dict[str, Any]:
+        base = self._normalized_base_url()
+        parsed = urlparse(base)
+        return {
+            "hostname": parsed.hostname,
+            "scheme": parsed.scheme,
+            "endpoint_path": f"{parsed.path.rstrip('/')}/chat/completions" if parsed.path else "/chat/completions",
+            "request_stage": request_stage,
+            "error_category": error_category,
+            "windows_systemroot_present": _windows_systemroot_present(),
+            "proxy_env_detected": _proxy_env_detected(),
+            "tls_verify_enabled": True,
+        }
+
     def validate_local_config(self, model: str | None = None) -> dict[str, Any]:
         errors: list[str] = []
-        if not self.config.base_url.startswith("https://") and not self.config.base_url.startswith("http://127.0.0.1"):
+        base = self._normalized_base_url()
+        parsed = urlparse(base)
+        if parsed.scheme not in ("https",) and not (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"):
             errors.append("NVIDIA_NIM_BASE_URL must use HTTPS.")
+        if not parsed.hostname:
+            errors.append("NVIDIA_NIM_BASE_URL is missing a valid hostname.")
         model_ok, model_err = self.validate_model_name(model)
         if not model_ok and model_err:
             errors.append(model_err)
@@ -264,7 +353,8 @@ class NvidiaNimProvider:
         return {
             "valid": len(errors) == 0,
             "api_key_configured": key_present,
-            "base_url": self.config.base_url,
+            "base_url": base,
+            "hostname": parsed.hostname,
             "model": (model or self.config.model).strip(),
             "enabled": self.config.enabled,
             "errors": errors,
@@ -361,7 +451,9 @@ class NvidiaNimProvider:
         if self._last_request_monotonic > 0 and elapsed < self.config.min_request_interval_seconds:
             time.sleep(self.config.min_request_interval_seconds - elapsed)
 
-        url = f"{self.config.base_url}/chat/completions"
+        base = self._normalized_base_url()
+        parsed = urlparse(base)
+        url = f"{base}/chat/completions"
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -378,8 +470,10 @@ class NvidiaNimProvider:
         }
 
         own_client = self._client is None
-        client = self._client or httpx.Client(timeout=self.config.timeout_seconds)
+        client = self._client or httpx.Client(timeout=self.config.timeout_seconds, verify=True)
         last_error_msg = "Unknown provider error"
+        last_stage = "http_request"
+        last_category = "connection_error"
 
         try:
             for attempt in range(max(1, self.config.max_retries)):
@@ -465,21 +559,40 @@ class NvidiaNimProvider:
                     self.usage_log.append(rec)
                     return content, rec
 
-                except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
                     self.budget.provider_errors += 1
                     self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
-                    last_error_msg = f"NVIDIA NIM connection/timeout failure: {sanitize_error_text(str(exc))}"
+                    last_stage, last_category = _classify_transport_error(exc)
+                    hint = (
+                        " (Windows SystemRoot missing from subprocess environment)"
+                        if last_category == "missing_windows_systemroot"
+                        else ""
+                    )
+                    last_error_msg = (
+                        f"NVIDIA NIM {last_category} at stage [{last_stage}] for host [{parsed.hostname}]: "
+                        f"{sanitize_error_text(str(exc))}{hint}"
+                    )
                     if attempt < self.config.max_retries - 1:
                         self.budget.retry_attempts += 1
                         wait_s = self.config.backoff_base_seconds * (2**attempt)
                         time.sleep(wait_s)
                         continue
-                    raise RuntimeError(last_error_msg) from exc
+                    raise NimRequestDiagnosticsError(
+                        last_error_msg,
+                        hostname=parsed.hostname,
+                        request_stage=last_stage,
+                        error_category=last_category,
+                    ) from exc
         finally:
             if own_client:
                 client.close()
 
-        raise RuntimeError(last_error_msg)
+        raise NimRequestDiagnosticsError(
+            last_error_msg,
+            hostname=parsed.hostname,
+            request_stage=last_stage,
+            error_category=last_category,
+        )
 
     def test_connection(
         self,
@@ -498,6 +611,7 @@ class NvidiaNimProvider:
                 "model": target_model,
                 "latency_ms": None,
                 "usage": None,
+                "diagnostics": self._safe_diagnostics(request_stage="config_validation", error_category="missing_api_key"),
                 "message": "NVIDIA_NIM_API_KEY is not configured in server environment (.env). Local deterministic mode remains fully operational.",
                 "errors": cfg_check["errors"],
             }
@@ -509,6 +623,7 @@ class NvidiaNimProvider:
                 "model": target_model,
                 "latency_ms": None,
                 "usage": None,
+                "diagnostics": self._safe_diagnostics(request_stage="config_validation", error_category="invalid_url"),
                 "message": "; ".join(cfg_check["errors"]),
                 "errors": cfg_check["errors"],
             }
@@ -520,6 +635,7 @@ class NvidiaNimProvider:
                 "model": target_model,
                 "latency_ms": None,
                 "usage": None,
+                "diagnostics": self._safe_diagnostics(request_stage="approval_gate", error_category="approval_required"),
                 "message": "External NVIDIA NIM transmission is disabled until explicitly authorized by the user.",
                 "errors": [],
             }
@@ -550,10 +666,11 @@ class NvidiaNimProvider:
                     "estimated": rec.tokens_estimated,
                 },
                 "rate_limit_hits": self.budget.rate_limit_hits,
+                "diagnostics": self._safe_diagnostics(request_stage="completed", error_category="none"),
                 "message": f"Connected to NVIDIA NIM model [{rec.model}] in {rec.latency_ms:.1f} ms.",
                 "errors": [],
             }
-        except Exception as exc:  # noqa: BLE001
+        except NimRequestDiagnosticsError as exc:
             return {
                 "ok": False,
                 "status": "connection_failed",
@@ -561,6 +678,49 @@ class NvidiaNimProvider:
                 "latency_ms": None,
                 "usage": None,
                 "rate_limit_hits": self.budget.rate_limit_hits,
+                "diagnostics": self._safe_diagnostics(
+                    request_stage=exc.request_stage,
+                    error_category=exc.error_category,
+                ),
+                "message": sanitize_error_text(str(exc)),
+                "errors": [sanitize_error_text(str(exc))],
+            }
+        except PermissionError as exc:
+            return {
+                "ok": False,
+                "status": "connection_failed",
+                "model": target_model,
+                "latency_ms": None,
+                "usage": None,
+                "rate_limit_hits": self.budget.rate_limit_hits,
+                "diagnostics": self._safe_diagnostics(request_stage="http_request", error_category="authentication_failed"),
+                "message": sanitize_error_text(str(exc)),
+                "errors": [sanitize_error_text(str(exc))],
+            }
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "status": "connection_failed",
+                "model": target_model,
+                "latency_ms": None,
+                "usage": None,
+                "rate_limit_hits": self.budget.rate_limit_hits,
+                "diagnostics": self._safe_diagnostics(request_stage="http_request", error_category="model_or_request_rejected"),
+                "message": sanitize_error_text(str(exc)),
+                "errors": [sanitize_error_text(str(exc))],
+            }
+        except Exception as exc:  # noqa: BLE001
+            stage, cat = _classify_transport_error(exc)
+            if "429" in str(exc):
+                stage, cat = "http_request", "rate_limited"
+            return {
+                "ok": False,
+                "status": "connection_failed",
+                "model": target_model,
+                "latency_ms": None,
+                "usage": None,
+                "rate_limit_hits": self.budget.rate_limit_hits,
+                "diagnostics": self._safe_diagnostics(request_stage=stage, error_category=cat),
                 "message": sanitize_error_text(str(exc)),
                 "errors": [sanitize_error_text(str(exc))],
             }

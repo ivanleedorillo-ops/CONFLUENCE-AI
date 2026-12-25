@@ -143,6 +143,14 @@ interface ConnectionTestResult {
     latency_ms?: number | null;
     usage?: { total_tokens?: number; estimated?: boolean } | null;
     rate_limit_hits?: number;
+    diagnostics?: {
+        hostname?: string | null;
+        request_stage?: string;
+        error_category?: string;
+        windows_systemroot_present?: boolean;
+        proxy_env_detected?: boolean;
+        tls_verify_enabled?: boolean;
+    };
     message: string;
 }
 
@@ -394,6 +402,11 @@ export function ExperimentationLab({
                                 {connResult.usage?.total_tokens ? ` · ${connResult.usage.total_tokens} tokens` : ''}
                             </div>
                             <p className="mt-1">{connResult.message}</p>
+                            {connResult.diagnostics && (
+                                <p className="mt-1 font-mono text-[11px] opacity-85">
+                                    host={connResult.diagnostics.hostname ?? 'none'} · stage={connResult.diagnostics.request_stage} · category={connResult.diagnostics.error_category} · tls={connResult.diagnostics.tls_verify_enabled ? 'on' : 'off'}
+                                </p>
+                            )}
                         </div>
                     )}
                 </section>

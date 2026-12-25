@@ -8,6 +8,7 @@ use App\Models\Experiment;
 use App\Models\MarketDataset;
 use App\Models\Strategy;
 use App\Services\Research\MarketDatasetRegistry;
+use App\Services\Research\PythonEngineBridge;
 use App\Services\Research\StrategyRegistry;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Process;
@@ -244,5 +245,39 @@ class ResearchLabAndWorkerTest extends TestCase
 
         $this->assertDatabaseHas('audit_events', ['event_type' => 'worker.control']);
         $this->assertDatabaseHas('audit_events', ['event_type' => 'worker.enqueued']);
+    }
+
+    public function test_subprocess_environment_preserves_windows_systemroot_and_redacts_secrets(): void
+    {
+        config([
+            'confluence.nvidia_nim.enabled' => true,
+            'confluence.nvidia_nim.api_key' => 'nvapi-secret-test-key-12345',
+            'confluence.nvidia_nim.base_url' => '  https://integrate.api.nvidia.com/v1  ',
+        ]);
+
+        $bridge = app(PythonEngineBridge::class);
+        $mockHostEnv = [
+            'SystemRoot' => 'C:\\WINDOWS',
+            'WINDIR' => 'C:\\WINDOWS',
+            'PATH' => 'C:\\WINDOWS\\system32',
+            'TEMP' => 'C:\\Temp',
+            'DB_PASSWORD' => 'super-secret-db-pass',
+        ];
+
+        // When NOT approved for external NVIDIA calls: SystemRoot preserved, API key withheld, DB_PASSWORD excluded
+        $unapprovedEnv = $bridge->buildSubprocessEnvironment(false, $mockHostEnv);
+        $this->assertSame('C:\\WINDOWS', $unapprovedEnv['SystemRoot']);
+        $this->assertSame('C:\\WINDOWS', $unapprovedEnv['WINDIR']);
+        $this->assertSame('https://integrate.api.nvidia.com/v1', $unapprovedEnv['NVIDIA_NIM_BASE_URL']);
+        $this->assertSame('true', $unapprovedEnv['NVIDIA_NIM_API_KEY_CONFIGURED']);
+        $this->assertFalse($unapprovedEnv['NVIDIA_NIM_API_KEY']);
+        $this->assertFalse($unapprovedEnv['DB_PASSWORD']);
+        $this->assertFalse($unapprovedEnv['APP_KEY']);
+
+        // When approved: SystemRoot preserved AND API key forwarded strictly in child env
+        $approvedEnv = $bridge->buildSubprocessEnvironment(true, $mockHostEnv);
+        $this->assertSame('C:\\WINDOWS', $approvedEnv['SystemRoot']);
+        $this->assertSame('nvapi-secret-test-key-12345', $approvedEnv['NVIDIA_NIM_API_KEY']);
+        $this->assertSame('true', $approvedEnv['NVIDIA_NIM_ENABLED']);
     }
 }

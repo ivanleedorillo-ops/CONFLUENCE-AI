@@ -6,6 +6,7 @@ All NVIDIA NIM HTTP calls are strictly mocked via httpx.MockTransport — zero r
 from __future__ import annotations
 
 import json
+import socket
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from agents.providers.nvidia_nim import (
     ExternalTransmissionBlockedError,
     NvidiaNimConfig,
     NvidiaNimProvider,
+    normalize_nim_base_url,
     redact_outbound_payload,
     sanitize_error_text,
 )
@@ -465,3 +467,52 @@ def test_background_worker_lifecycle_duplicate_guard_and_crash_recovery(tmp_path
     worker.control("stop")
     assert worker.load_state().enabled is False
     assert worker.load_state().status == "stopped"
+
+
+def test_nim_url_normalization_and_errno_11003_safe_diagnostics_regression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for URL normalization and safe [Errno 11003] DNS/SystemRoot diagnostics."""
+    assert normalize_nim_base_url("  https://integrate.api.nvidia.com/v1/  ") == "https://integrate.api.nvidia.com/v1"
+    assert normalize_nim_base_url("https://integrate.api.nvidia.com/v1/v1") == "https://integrate.api.nvidia.com/v1"
+    assert (
+        normalize_nim_base_url("https://integrate.api.nvidia.com/v1/chat/completions")
+        == "https://integrate.api.nvidia.com/v1"
+    )
+
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "nvapi-regression-secret-99999")
+
+    def _raise_11003(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("[Errno 11003] getaddrinfo failed") from socket.gaierror(11003, "getaddrinfo failed")
+
+    # Simulate Windows subprocess with stripped SystemRoot (the exact cli-server bug!)
+    monkeypatch.delenv("SYSTEMROOT", raising=False)
+    monkeypatch.delenv("SystemRoot", raising=False)
+
+    provider = NvidiaNimProvider(
+        config=NvidiaNimConfig(
+            enabled=True,
+            allow_external_transmission=True,
+            base_url="  https://integrate.api.nvidia.com/v1/v1/  ",
+            max_retries=1,
+            min_request_interval_seconds=0.0,
+        ),
+        http_client=httpx.Client(transport=httpx.MockTransport(_raise_11003)),
+    )
+    res = provider.test_connection(allow_external_transmission=True)
+    assert res["ok"] is False
+    assert res["status"] == "connection_failed"
+    assert res["diagnostics"]["hostname"] == "integrate.api.nvidia.com"
+    assert res["diagnostics"]["endpoint_path"] == "/v1/chat/completions"
+    assert res["diagnostics"]["request_stage"] == "dns_resolution"
+    assert res["diagnostics"]["error_category"] == "missing_windows_systemroot"
+    assert res["diagnostics"]["windows_systemroot_present"] is False
+    assert res["diagnostics"]["tls_verify_enabled"] is True
+    assert "nvapi-" not in json.dumps(res)
+
+    # With SystemRoot restored, same gaierror is classified as dns_resolution_failed
+    monkeypatch.setenv("SystemRoot", r"C:\WINDOWS")
+    res2 = provider.test_connection(allow_external_transmission=True)
+    assert res2["diagnostics"]["error_category"] == "dns_resolution_failed"
+    assert res2["diagnostics"]["windows_systemroot_present"] is True
+

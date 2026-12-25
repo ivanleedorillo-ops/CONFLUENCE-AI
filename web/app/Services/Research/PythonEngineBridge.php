@@ -511,20 +511,7 @@ class PythonEngineBridge
             $subcommandArgs
         );
 
-        $env = [
-            'NVIDIA_NIM_BASE_URL' => (string) config('confluence.nvidia_nim.base_url', 'https://integrate.api.nvidia.com/v1'),
-            'NVIDIA_NIM_MODEL' => (string) config('confluence.nvidia_nim.model', 'meta/llama-3.1-70b-instruct'),
-            'NVIDIA_NIM_ENABLED' => ($forwardNimEnv && config('confluence.nvidia_nim.enabled')) ? 'true' : 'false',
-            'NVIDIA_NIM_DAILY_REQUEST_BUDGET' => (string) config('confluence.nvidia_nim.daily_request_budget', 200),
-            'NVIDIA_NIM_DAILY_TOKEN_BUDGET' => (string) config('confluence.nvidia_nim.daily_token_budget', 250000),
-            'CONFLUENCE_AI_PROVIDER' => (string) config('confluence.ai_provider', 'local'),
-        ];
-
-        $apiKey = (string) (config('confluence.nvidia_nim.api_key') ?? '');
-        if ($apiKey !== '') {
-            // Forward API key strictly via child process environment — NEVER via CLI arguments or logs!
-            $env['NVIDIA_NIM_API_KEY'] = $apiKey;
-        }
+        $env = $this->buildSubprocessEnvironment($forwardNimEnv);
 
         $result = Process::path($this->repoRoot())
             ->env($env)
@@ -554,5 +541,97 @@ class PythonEngineBridge
         }
 
         return $decoded;
+    }
+
+    /**
+     * Build a safe child-process environment that preserves required OS/Windows networking
+     * variables (notably SystemRoot / WINDIR / PATH / TEMP / TLS & proxy vars) even under
+     * non-CLI PHP SAPIs (such as `php artisan serve` cli-server with variables_order=GPCS,
+     * where Symfony Process::getDefaultEnv() intersects getenv() with $_SERVER and drops SystemRoot).
+     *
+     * @param  array<string, string>|null  $hostEnvOverride  Optional override for deterministic testing.
+     * @return array<string, string|false>
+     */
+    public function buildSubprocessEnvironment(bool $forwardNimEnv = false, ?array $hostEnvOverride = null): array
+    {
+        $rawHostEnv = $hostEnvOverride ?? (is_array(getenv()) ? getenv() : []);
+
+        // Index host env case-insensitively so Windows variables (e.g. SystemRoot vs SYSTEMROOT) never duplicate.
+        $hostByUpper = [];
+        foreach ($rawHostEnv as $k => $v) {
+            if (is_string($k) && is_string($v)) {
+                $hostByUpper[strtoupper($k)] = [$k, $v];
+            }
+        }
+
+        $preserveKeys = [
+            'SYSTEMROOT',
+            'WINDIR',
+            'COMSPEC',
+            'PATH',
+            'PATHEXT',
+            'TEMP',
+            'TMP',
+            'USERPROFILE',
+            'HOMEDRIVE',
+            'HOMEPATH',
+            'LOCALAPPDATA',
+            'APPDATA',
+            'PROGRAMDATA',
+            'OS',
+            'NUMBER_OF_PROCESSORS',
+            'PROCESSOR_ARCHITECTURE',
+            'SSL_CERT_FILE',
+            'SSL_CERT_DIR',
+            'REQUESTS_CA_BUNDLE',
+            'CURL_CA_BUNDLE',
+            'HTTP_PROXY',
+            'HTTPS_PROXY',
+            'ALL_PROXY',
+            'NO_PROXY',
+        ];
+
+        $env = [];
+        foreach ($preserveKeys as $upperKey) {
+            if (isset($hostByUpper[$upperKey])) {
+                [$origName, $val] = $hostByUpper[$upperKey];
+                $env[$origName] = $val;
+            }
+        }
+
+        // On Windows, Winsock getaddrinfo() requires SystemRoot to resolve DNS (prevents Errno 11003).
+        if (PHP_OS_FAMILY === 'Windows' && ! isset($hostByUpper['SYSTEMROOT'])) {
+            $fallbackRoot = is_dir('C:\\WINDOWS') ? 'C:\\WINDOWS' : (is_dir('C:\\Windows') ? 'C:\\Windows' : null);
+            if ($fallbackRoot !== null) {
+                $env['SystemRoot'] = $fallbackRoot;
+            }
+        }
+
+        // Explicit CONFLUENCE AI & NVIDIA NIM settings (never passed on CLI args).
+        $env['CONFLUENCE_DATA_ROOT'] = (string) config('confluence.data_root');
+        $env['CONFLUENCE_AI_PROVIDER'] = (string) config('confluence.ai_provider', 'local');
+        $env['NVIDIA_NIM_BASE_URL'] = trim((string) config('confluence.nvidia_nim.base_url', 'https://integrate.api.nvidia.com/v1'));
+        $env['NVIDIA_NIM_MODEL'] = trim((string) config('confluence.nvidia_nim.model', 'meta/llama-3.1-70b-instruct'));
+        $env['NVIDIA_NIM_ENABLED'] = ($forwardNimEnv && config('confluence.nvidia_nim.enabled')) ? 'true' : 'false';
+        $env['NVIDIA_NIM_TIMEOUT_SECONDS'] = (string) config('confluence.nvidia_nim.timeout_seconds', 30);
+        $env['NVIDIA_NIM_MAX_RETRIES'] = (string) config('confluence.nvidia_nim.max_retries', 3);
+        $env['NVIDIA_NIM_DAILY_REQUEST_BUDGET'] = (string) config('confluence.nvidia_nim.daily_request_budget', 200);
+        $env['NVIDIA_NIM_DAILY_TOKEN_BUDGET'] = (string) config('confluence.nvidia_nim.daily_token_budget', 250000);
+
+        $apiKey = trim((string) (config('confluence.nvidia_nim.api_key') ?? ''));
+        $env['NVIDIA_NIM_API_KEY_CONFIGURED'] = $apiKey !== '' ? 'true' : 'false';
+        if ($forwardNimEnv && $apiKey !== '') {
+            $env['NVIDIA_NIM_API_KEY'] = $apiKey;
+        } else {
+            // Do not expose API key to subprocesses that are not explicitly approved for NVIDIA NIM.
+            $env['NVIDIA_NIM_API_KEY'] = false;
+        }
+
+        // Prevent leaking unrelated Laravel secrets into Python subprocesses.
+        foreach (['APP_KEY', 'DB_PASSWORD', 'AWS_SECRET_ACCESS_KEY', 'MAIL_PASSWORD', 'REDIS_PASSWORD'] as $secretKey) {
+            $env[$secretKey] = false;
+        }
+
+        return $env;
     }
 }
