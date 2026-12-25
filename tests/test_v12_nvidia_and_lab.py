@@ -632,3 +632,72 @@ def test_list_models_discovery_respects_approval_gate_and_parses_catalog(
     assert "nvapi-" not in json.dumps(res)
 
 
+def test_minimal_ping_payload_structure_and_allowlisted_provider_error_parsing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify OpenAI-compatible minimal ping payload, response_text capture, and allowlisted error body parsing."""
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "nvapi-secret-ping-test-88888")
+    storage = ResearchStorage(tmp_path)
+    captured: dict = {}
+
+    def _ok_handler(req: httpx.Request) -> httpx.Response:
+        captured["url"] = str(req.url)
+        captured["auth_starts_bearer"] = req.headers.get("Authorization", "").startswith("Bearer nvapi-")
+        captured["body"] = json.loads(req.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen/qwen4-35b-a3b",
+                "choices": [{"message": {"role": "assistant", "content": "CONFLUENCE ONLINE"}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
+            },
+        )
+
+    p_ok = NvidiaNimProvider(
+        config=NvidiaNimConfig(enabled=True, allow_external_transmission=True, min_request_interval_seconds=0.0),
+        http_client=httpx.Client(transport=httpx.MockTransport(_ok_handler)),
+        storage=storage,
+    )
+    res_ok = p_ok.test_connection(model="qwen/qwen4-35b-a3b", allow_external_transmission=True)
+    assert res_ok["ok"] is True
+    assert res_ok["http_status"] == 200
+    assert res_ok["requested_model"] == "qwen/qwen4-35b-a3b"
+    assert res_ok["model"] == "qwen/qwen4-35b-a3b"
+    assert res_ok["response_text"] == "CONFLUENCE ONLINE"
+    assert res_ok["usage"]["prompt_tokens"] == 11
+    assert res_ok["usage"]["completion_tokens"] == 4
+    assert captured["url"] == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert captured["auth_starts_bearer"] is True
+    assert captured["body"]["stream"] is False
+    assert "tools" not in captured["body"]
+    assert captured["body"]["messages"] == [{"role": "user", "content": "Reply with exactly: CONFLUENCE ONLINE"}]
+    assert "nvapi-" not in json.dumps(res_ok)
+
+    # Allowlisted error parsing drops non-allowlisted keys and redacts embedded secrets
+    def _err_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={
+                "status": 404,
+                "title": "Not Found",
+                "detail": "Function 'qwen/qwen4-35b-a3b' not found with nvapi-leak-1234567890",
+                "secret_debug_headers": {"Authorization": "Bearer nvapi-leak-1234567890"},
+            },
+        )
+
+    p_err = NvidiaNimProvider(
+        config=NvidiaNimConfig(enabled=True, allow_external_transmission=True, min_request_interval_seconds=0.0),
+        http_client=httpx.Client(transport=httpx.MockTransport(_err_handler)),
+        storage=storage,
+    )
+    res_err = p_err.test_connection(model="qwen/qwen4-35b-a3b", allow_external_transmission=True)
+    assert res_err["ok"] is False
+    assert res_err["http_status"] == 404
+    assert res_err["provider_error"]["title"] == "Not Found"
+    assert "[REDACTED_SECRET]" in res_err["provider_error"]["detail"]
+    assert "secret_debug_headers" not in res_err["provider_error"]
+    assert "nvapi-" not in json.dumps(res_err)
+
+
+

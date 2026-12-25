@@ -31,19 +31,18 @@ from engine.storage import ResearchStorage
 TModel = TypeVar("TModel", bound=BaseModel)
 
 # Curated chat-completion candidates verified present in GET /v1/models on 2026-12-25.
-# Note: Catalog listing alone does not guarantee inference entitlement; verify via Test NVIDIA Connection.
+# Live inference verified HTTP 200: qwen/qwen4-35b-a3b.
+# Note: Catalog listing alone does not guarantee inference entitlement for other models until tested.
 SUPPORTED_NVIDIA_MODELS: tuple[str, ...] = (
-    "google/gemma-3-12b-it",
+    "qwen/qwen4-35b-a3b",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
     "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "qwen/qwen4-35b-a3b",
     "moonshotai/kimi-k3.1-pro",
     "minimaxai/minimax-m3.1-flash",
     "z-ai/glm-5.3-flash",
-    "google/gemma-3-4b-it",
 )
 
-DEFAULT_NVIDIA_MODEL = "google/gemma-3-12b-it"
+DEFAULT_NVIDIA_MODEL = "qwen/qwen4-35b-a3b"
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$")
 _SECRET_VALUE_RE = re.compile(
@@ -118,7 +117,7 @@ def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
 
 
 class NimRequestDiagnosticsError(RuntimeError):
-    """Structured non-sensitive failure carrying failing hostname, request stage, error category, status, and latency."""
+    """Structured non-sensitive failure carrying failing hostname, request stage, error category, status, latency, and allowlisted provider error."""
 
     def __init__(
         self,
@@ -129,6 +128,7 @@ class NimRequestDiagnosticsError(RuntimeError):
         error_category: str,
         http_status: int | None = None,
         latency_ms: float | None = None,
+        provider_error: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.hostname = hostname
@@ -136,6 +136,7 @@ class NimRequestDiagnosticsError(RuntimeError):
         self.error_category = error_category
         self.http_status = http_status
         self.latency_ms = latency_ms
+        self.provider_error = provider_error
 
 
 def sanitize_error_text(text: str) -> str:
@@ -143,6 +144,41 @@ def sanitize_error_text(text: str) -> str:
     cleaned = _SECRET_VALUE_RE.sub("[REDACTED_SECRET]", str(text))
     cleaned = _WINDOWS_PATH_RE.sub("[REDACTED_PATH]", cleaned)
     return cleaned[:400]
+
+
+def extract_safe_provider_error(resp: httpx.Response) -> dict[str, Any] | None:
+    """Safely extract ONLY allowlisted diagnostic fields from a provider error response body."""
+    try:
+        body = resp.json()
+    except Exception:  # noqa: BLE001
+        return None
+
+    if not isinstance(body, dict):
+        return None
+
+    safe: dict[str, Any] = {}
+    for key in ("detail", "title", "type", "code", "status", "message"):
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            safe[key] = sanitize_error_text(val.strip())[:240]
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            safe[key] = val
+
+    err_obj = body.get("error")
+    if isinstance(err_obj, dict):
+        nested: dict[str, Any] = {}
+        for key in ("message", "type", "code", "param"):
+            val = err_obj.get(key)
+            if isinstance(val, str) and val.strip():
+                nested[key] = sanitize_error_text(val.strip())[:240]
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                nested[key] = val
+        if nested:
+            safe["error"] = nested
+    elif isinstance(err_obj, str) and err_obj.strip():
+        safe["error"] = sanitize_error_text(err_obj.strip())[:240]
+
+    return safe or None
 
 
 def redact_outbound_payload(data: Any) -> Any:
@@ -472,7 +508,7 @@ class NvidiaNimProvider:
     def _post_chat_completion(
         self,
         *,
-        system_prompt: str,
+        system_prompt: str | None,
         user_prompt: str,
         model: str,
         max_tokens: int = 800,
@@ -484,7 +520,7 @@ class NvidiaNimProvider:
 
         self._enforce_budgets()
 
-        encoded_size = len((system_prompt + user_prompt).encode("utf-8"))
+        encoded_size = len(((system_prompt or "") + user_prompt).encode("utf-8"))
         if encoded_size > _MAX_OUTBOUND_BYTES:
             raise ValueError(
                 f"Outbound prompt size ({encoded_size} bytes) exceeds safe minimized context limit ({_MAX_OUTBOUND_BYTES} bytes)."
@@ -502,14 +538,17 @@ class NvidiaNimProvider:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        messages: list[dict[str, str]] = []
+        if system_prompt is not None and system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_prompt})
+
         payload = {
             "model": model,
             "temperature": 0.1,
             "max_tokens": max_tokens,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "stream": False,
+            "messages": messages,
         }
 
         own_client = self._client is None
@@ -533,6 +572,7 @@ class NvidiaNimProvider:
                     last_latency_ms = latency_ms
 
                     if resp.status_code == 429:
+                        provider_err = extract_safe_provider_error(resp)
                         self.budget.rate_limit_hits += 1
                         self._record_daily_telemetry(
                             requests_delta=1,
@@ -561,10 +601,12 @@ class NvidiaNimProvider:
                             error_category="rate_limited",
                             http_status=429,
                             latency_ms=latency_ms,
+                            provider_error=provider_err,
                         )
 
                     # Permanent HTTP 4xx errors — NEVER retry!
                     if resp.status_code in (401, 403):
+                        provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
                         self._record_daily_telemetry(
                             requests_delta=1,
@@ -582,9 +624,11 @@ class NvidiaNimProvider:
                             error_category="authentication_failed",
                             http_status=resp.status_code,
                             latency_ms=latency_ms,
+                            provider_error=provider_err,
                         )
 
                     if resp.status_code == 410:
+                        provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
                         self._record_daily_telemetry(
                             requests_delta=1,
@@ -602,9 +646,11 @@ class NvidiaNimProvider:
                             error_category="model_deprecated_or_gone",
                             http_status=410,
                             latency_ms=latency_ms,
+                            provider_error=provider_err,
                         )
 
                     if resp.status_code == 404:
+                        provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
                         self._record_daily_telemetry(
                             requests_delta=1,
@@ -622,9 +668,11 @@ class NvidiaNimProvider:
                             error_category="model_not_found",
                             http_status=404,
                             latency_ms=latency_ms,
+                            provider_error=provider_err,
                         )
 
                     if 400 <= resp.status_code < 500:
+                        provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
                         category = "bad_request" if resp.status_code == 400 else "http_client_error"
                         self._record_daily_telemetry(
@@ -643,9 +691,11 @@ class NvidiaNimProvider:
                             error_category=category,
                             http_status=resp.status_code,
                             latency_ms=latency_ms,
+                            provider_error=provider_err,
                         )
 
                     if resp.status_code >= 500:
+                        provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
                         self._record_daily_telemetry(
                             requests_delta=1,
@@ -670,6 +720,7 @@ class NvidiaNimProvider:
                             error_category="server_error",
                             http_status=resp.status_code,
                             latency_ms=latency_ms,
+                            provider_error=provider_err,
                         )
 
                     body = resp.json()
@@ -693,26 +744,31 @@ class NvidiaNimProvider:
                             http_status=resp.status_code,
                             latency_ms=latency_ms,
                         )
-                    content = choices[0].get("message", {}).get("content")
+                    message_obj = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
+                    content = message_obj.get("content")
+                    reasoning_content = message_obj.get("reasoning_content")
                     if not isinstance(content, str) or not content.strip():
-                        self.budget.provider_errors += 1
-                        self._record_daily_telemetry(
-                            requests_delta=1,
-                            tokens_delta=0,
-                            rate_limited=False,
-                            error=True,
-                            http_status=resp.status_code,
-                            error_category="malformed_response",
-                            latency_ms=latency_ms,
-                        )
-                        raise NimRequestDiagnosticsError(
-                            "NVIDIA NIM response missing assistant message content.",
-                            hostname=parsed.hostname,
-                            request_stage="response_parsing",
-                            error_category="malformed_response",
-                            http_status=resp.status_code,
-                            latency_ms=latency_ms,
-                        )
+                        if isinstance(reasoning_content, str) and reasoning_content.strip():
+                            content = reasoning_content
+                        else:
+                            self.budget.provider_errors += 1
+                            self._record_daily_telemetry(
+                                requests_delta=1,
+                                tokens_delta=0,
+                                rate_limited=False,
+                                error=True,
+                                http_status=resp.status_code,
+                                error_category="malformed_response",
+                                latency_ms=latency_ms,
+                            )
+                            raise NimRequestDiagnosticsError(
+                                "NVIDIA NIM response missing assistant message content.",
+                                hostname=parsed.hostname,
+                                request_stage="response_parsing",
+                                error_category="malformed_response",
+                                http_status=resp.status_code,
+                                latency_ms=latency_ms,
+                            )
 
                     actual_model = str(body.get("model") or model)
                     usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
@@ -722,7 +778,7 @@ class NvidiaNimProvider:
                     estimated = False
                     if t_tok <= 0:
                         # Conservative fallback token estimate (~4 chars/token) marked explicitly as estimated
-                        p_tok = max(1, len(system_prompt + user_prompt) // 4)
+                        p_tok = max(1, len(((system_prompt or "") + user_prompt)) // 4)
                         c_tok = max(1, len(content) // 4)
                         t_tok = p_tok + c_tok
                         estimated = True
@@ -983,26 +1039,22 @@ class NvidiaNimProvider:
 
         try:
             raw_content, rec = self._post_chat_completion(
-                system_prompt="You are a connectivity check endpoint. Reply strictly with compact JSON.",
-                user_prompt='Return exactly: {"status":"ok","service":"confluence_ai_ping"}',
+                system_prompt=None,
+                user_prompt="Reply with exactly: CONFLUENCE ONLINE",
                 model=target_model,
                 max_tokens=64,
                 max_attempts_override=None if allow_retries else 1,
             )
-            parsed_ok = True
-            try:
-                _extract_json_object(raw_content)
-            except Exception:  # noqa: BLE001
-                parsed_ok = False
+            cleaned_response = sanitize_error_text(raw_content.strip())[:400]
 
             return {
                 "ok": True,
                 "status": "connected",
                 "requested_model": target_model,
                 "model": rec.model,
+                "response_text": cleaned_response,
                 "http_status": rec.status_code,
                 "latency_ms": rec.latency_ms,
-                "json_response_verified": parsed_ok,
                 "usage": {
                     "prompt_tokens": rec.prompt_tokens,
                     "completion_tokens": rec.completion_tokens,
@@ -1010,6 +1062,7 @@ class NvidiaNimProvider:
                     "estimated": rec.tokens_estimated,
                 },
                 "rate_limit_hits": self.budget.rate_limit_hits,
+                "provider_error": None,
                 "diagnostics": self._safe_diagnostics(
                     request_stage="completed",
                     error_category="none",
@@ -1024,10 +1077,12 @@ class NvidiaNimProvider:
                 "status": "connection_failed",
                 "requested_model": target_model,
                 "model": target_model,
+                "response_text": None,
                 "http_status": exc.http_status,
                 "latency_ms": exc.latency_ms,
                 "usage": None,
                 "rate_limit_hits": self.budget.rate_limit_hits,
+                "provider_error": exc.provider_error,
                 "diagnostics": self._safe_diagnostics(
                     request_stage=exc.request_stage,
                     error_category=exc.error_category,

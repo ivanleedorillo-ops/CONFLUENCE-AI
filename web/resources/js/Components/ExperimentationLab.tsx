@@ -141,10 +141,12 @@ interface ConnectionTestResult {
     status: string;
     requested_model?: string;
     model?: string;
+    response_text?: string | null;
     http_status?: number | null;
     latency_ms?: number | null;
     usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; estimated?: boolean } | null;
     rate_limit_hits?: number;
+    provider_error?: Record<string, unknown> | null;
     diagnostics?: {
         hostname?: string | null;
         http_status?: number | null;
@@ -185,7 +187,7 @@ export function ExperimentationLab({
     const activeStrategies = strategies.filter((s) => s.status === 'active' || s.status === 'draft');
 
     // NVIDIA Connection Test state
-    const [testModel, setTestModel] = useState(labState.nvidia_nim.default_model || 'google/gemma-3-12b-it');
+    const [testModel, setTestModel] = useState(labState.nvidia_nim.default_model || 'qwen/qwen4-35b-a3b');
     const [approvePing, setApprovePing] = useState(false);
     const [testingConn, setTestingConn] = useState(false);
     const [connResult, setConnResult] = useState<ConnectionTestResult | null>(null);
@@ -195,7 +197,7 @@ export function ExperimentationLab({
     const [datasetUuid, setDatasetUuid] = useState(validDatasets[0]?.uuid ?? '');
     const [strategyUuid, setStrategyUuid] = useState(activeStrategies[0]?.uuid ?? '');
     const [provider, setProvider] = useState<'local_deterministic' | 'nvidia_nim'>('local_deterministic');
-    const [model, setModel] = useState(labState.nvidia_nim.default_model || 'google/gemma-3-12b-it');
+    const [model, setModel] = useState(labState.nvidia_nim.default_model || 'qwen/qwen4-35b-a3b');
     const [initialEquity, setInitialEquity] = useState('10000');
     const [fixedLots, setFixedLots] = useState('0.10');
     const [randomSeed, setRandomSeed] = useState('42');
@@ -408,6 +410,16 @@ export function ExperimentationLab({
                                     : ''}
                             </div>
                             <p className="mt-1">{connResult.message}</p>
+                            {connResult.response_text && (
+                                <p className="mt-1 font-mono text-[11px] text-emerald-100">
+                                    Response: {connResult.response_text}
+                                </p>
+                            )}
+                            {connResult.provider_error && (
+                                <p className="mt-1 font-mono text-[11px] text-amber-100">
+                                    Provider detail: {JSON.stringify(connResult.provider_error)}
+                                </p>
+                            )}
                             {connResult.diagnostics && (
                                 <p className="mt-1 font-mono text-[11px] opacity-85">
                                     host={connResult.diagnostics.hostname ?? 'none'} · stage={connResult.diagnostics.request_stage} · category={connResult.diagnostics.error_category} · tls={connResult.diagnostics.tls_verify_enabled ? 'on' : 'off'}

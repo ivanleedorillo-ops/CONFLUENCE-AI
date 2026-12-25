@@ -628,7 +628,7 @@ class PythonEngineBridge
         $env['CONFLUENCE_DATA_ROOT'] = (string) config('confluence.data_root');
         $env['CONFLUENCE_AI_PROVIDER'] = (string) config('confluence.ai_provider', 'local');
         $env['NVIDIA_NIM_BASE_URL'] = trim((string) config('confluence.nvidia_nim.base_url', 'https://integrate.api.nvidia.com/v1'));
-        $env['NVIDIA_NIM_MODEL'] = trim((string) config('confluence.nvidia_nim.model', 'google/gemma-3-12b-it'));
+        $env['NVIDIA_NIM_MODEL'] = trim((string) config('confluence.nvidia_nim.model', 'qwen/qwen4-35b-a3b'));
         $env['NVIDIA_NIM_ENABLED'] = ($forwardNimEnv && config('confluence.nvidia_nim.enabled')) ? 'true' : 'false';
         $env['NVIDIA_NIM_TIMEOUT_SECONDS'] = (string) config('confluence.nvidia_nim.timeout_seconds', 30);
         $env['NVIDIA_NIM_MAX_RETRIES'] = (string) config('confluence.nvidia_nim.max_retries', 3);
