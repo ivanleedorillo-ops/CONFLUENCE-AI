@@ -156,6 +156,39 @@ export function BacktestVisualizerPanel({
     const oosEval = detail.metrics?.validation?.out_of_sample_evaluation;
     const costSens = detail.metrics?.validation?.cost_sensitivity ?? [];
     const walkForward = detail.metrics?.validation?.walk_forward;
+    const riskHaltPct = 30.0;
+
+    // Locate risk-halt index and longest underwater drawdown duration
+    const riskHaltIdx = useMemo(() => {
+        if (!detail.metrics?.risk_halted || eq.length === 0) return null;
+        const haltTrade = trades.find((t) => t.exit_reason === 'risk_halt');
+        if (haltTrade) {
+            const target = Date.parse(haltTrade.exit_time_utc);
+            const idx = eq.findIndex((p) => Date.parse(p.timestamp_utc) >= target);
+            if (idx >= 0) return idx;
+        }
+        const ddIdx = eq.findIndex((p) => p.drawdown_pct >= riskHaltPct);
+        return ddIdx >= 0 ? ddIdx : null;
+    }, [detail.metrics?.risk_halted, eq, trades]);
+
+    const maxDrawdownDurationBars = useMemo(() => {
+        let best = 0;
+        let cur = 0;
+        for (const pt of eq) {
+            if (pt.drawdown_pct > 0) {
+                cur += 1;
+                if (cur > best) best = cur;
+            } else {
+                cur = 0;
+            }
+        }
+        return best;
+    }, [eq]);
+
+    const maxAbsCostNet = useMemo(
+        () => Math.max(...costSens.map((r) => Math.abs(r.net_profit)), 1),
+        [costSens]
+    );
 
     // SVG dimensions
     const W = 760;
@@ -374,6 +407,41 @@ export function BacktestVisualizerPanel({
                             );
                         })}
 
+                        {/* Risk-Halt Annotation Line */}
+                        {riskHaltIdx !== null && eq[riskHaltIdx] && (
+                            <g>
+                                <line
+                                    x1={eqGeom.xAt(riskHaltIdx)}
+                                    x2={eqGeom.xAt(riskHaltIdx)}
+                                    y1={PAD.top}
+                                    y2={H_EQ - PAD.bottom}
+                                    stroke="#f59e0b"
+                                    strokeDasharray="4 3"
+                                    strokeWidth="1.5"
+                                />
+                                <rect
+                                    x={Math.min(W - PAD.right - 74, Math.max(PAD.left, eqGeom.xAt(riskHaltIdx) - 34))}
+                                    y={PAD.top + 2}
+                                    width="68"
+                                    height="16"
+                                    rx="3"
+                                    fill="#451a03"
+                                    stroke="#f59e0b"
+                                    strokeWidth="0.8"
+                                />
+                                <text
+                                    x={Math.min(W - PAD.right - 40, Math.max(PAD.left + 34, eqGeom.xAt(riskHaltIdx)))}
+                                    y={PAD.top + 13}
+                                    textAnchor="middle"
+                                    fill="#fcd34d"
+                                    fontSize="9"
+                                    fontWeight="600"
+                                >
+                                    RISK HALT
+                                </text>
+                            </g>
+                        )}
+
                         {/* Hover Crosshair */}
                         {hoveredIdx !== null && eq[hoveredIdx] && (
                             <g>
@@ -414,9 +482,27 @@ export function BacktestVisualizerPanel({
                 )}
             </section>
 
+            {/* Failed Run Diagnostic Banner */}
+            {detail.status === 'failed' && (
+                <section className="rounded-xl border border-rose-800 bg-rose-950/40 p-4 space-y-2">
+                    <h3 className="text-sm font-semibold text-rose-200">Failed Experiment Diagnostics</h3>
+                    <p className="font-mono text-xs text-rose-300">
+                        {detail.error_message ?? 'No error message recorded.'}
+                    </p>
+                    <p className="text-[11px] text-rose-200/80">
+                        Failed runs are preserved permanently in MariaDB for audit lineage. No synthetic equity curve or metrics are fabricated.
+                    </p>
+                </section>
+            )}
+
             {/* Underwater Drawdown Chart */}
             <section className="rounded-xl border border-slate-800 bg-slate-950 p-4">
-                <h3 className="text-sm font-semibold text-slate-100 mb-2">Underwater Drawdown Curve (%)</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <h3 className="text-sm font-semibold text-slate-100">Underwater Drawdown Curve (%)</h3>
+                    <span className="text-[11px] font-mono text-slate-400">
+                        Longest underwater span: {maxDrawdownDurationBars} bar(s) · Halt threshold ref: -{riskHaltPct.toFixed(0)}%
+                    </span>
+                </div>
                 {!ddGeom ? (
                     <p className="py-6 text-center text-xs text-slate-500">Drawdown data unavailable.</p>
                 ) : (
@@ -433,8 +519,30 @@ export function BacktestVisualizerPanel({
                                 </g>
                             );
                         })}
+                        {riskHaltPct <= ddGeom.yMax && (
+                            <line
+                                x1={PAD.left}
+                                x2={W - PAD.right}
+                                y1={ddGeom.yAt(riskHaltPct)}
+                                y2={ddGeom.yAt(riskHaltPct)}
+                                stroke="#f59e0b"
+                                strokeDasharray="4 4"
+                                strokeWidth="1"
+                            />
+                        )}
                         <path d={ddGeom.areaPath} fill="#f43f5e" fillOpacity="0.22" />
                         <path d={ddGeom.linePath} fill="none" stroke="#fb7185" strokeWidth="1.8" />
+                        {riskHaltIdx !== null && eq[riskHaltIdx] && (
+                            <line
+                                x1={ddGeom.xAt(riskHaltIdx)}
+                                x2={ddGeom.xAt(riskHaltIdx)}
+                                y1={PAD.top}
+                                y2={H_DD - PAD.bottom}
+                                stroke="#f59e0b"
+                                strokeDasharray="4 3"
+                                strokeWidth="1.5"
+                            />
+                        )}
                         {hoveredIdx !== null && eq[hoveredIdx] && (
                             <line
                                 x1={ddGeom.xAt(hoveredIdx)}
@@ -492,28 +600,49 @@ export function BacktestVisualizerPanel({
                         Transaction Cost Sensitivity &amp; Walk-Forward Folds
                     </h3>
                     {costSens.length > 0 && (
-                        <table className="w-full text-left text-[11px] font-mono">
-                            <thead className="border-b border-slate-800 text-slate-400">
-                                <tr>
-                                    <th className="py-1">Cost Mult</th>
-                                    <th className="py-1">Total Costs</th>
-                                    <th className="py-1">Net Profit</th>
-                                    <th className="py-1">Max DD</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-800/70">
-                                {costSens.map((row) => (
-                                    <tr key={row.cost_multiplier}>
-                                        <td className="py-1 text-cyan-300">{row.cost_multiplier}x</td>
-                                        <td className="py-1 text-slate-300">${row.total_costs_usd.toFixed(2)}</td>
-                                        <td className={`py-1 ${row.net_profit >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
-                                            {fmtUsd(row.net_profit)}
-                                        </td>
-                                        <td className="py-1 text-slate-300">{row.max_drawdown_pct.toFixed(2)}%</td>
+                        <>
+                            <div className="space-y-2">
+                                {costSens.map((row) => {
+                                    const pct = Math.max(4, Math.round((Math.abs(row.net_profit) / maxAbsCostNet) * 100));
+                                    return (
+                                        <div key={`bar-${row.cost_multiplier}`} className="flex items-center gap-2 text-[11px] font-mono">
+                                            <span className="w-8 text-cyan-300">{row.cost_multiplier}x</span>
+                                            <div className="flex-1 h-2 rounded bg-slate-800 overflow-hidden">
+                                                <div
+                                                    className={`h-full rounded ${row.net_profit >= 0 ? 'bg-emerald-500' : 'bg-rose-500'}`}
+                                                    style={{ width: `${pct}%` }}
+                                                />
+                                            </div>
+                                            <span className={`w-24 text-right ${row.net_profit >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                {fmtUsd(row.net_profit)}
+                                            </span>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            <table className="w-full text-left text-[11px] font-mono pt-1">
+                                <thead className="border-b border-slate-800 text-slate-400">
+                                    <tr>
+                                        <th className="py-1">Cost Mult</th>
+                                        <th className="py-1">Total Costs</th>
+                                        <th className="py-1">Net Profit</th>
+                                        <th className="py-1">Max DD</th>
                                     </tr>
-                                ))}
-                            </tbody>
-                        </table>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800/70">
+                                    {costSens.map((row) => (
+                                        <tr key={row.cost_multiplier}>
+                                            <td className="py-1 text-cyan-300">{row.cost_multiplier}x</td>
+                                            <td className="py-1 text-slate-300">${row.total_costs_usd.toFixed(2)}</td>
+                                            <td className={`py-1 ${row.net_profit >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                {fmtUsd(row.net_profit)}
+                                            </td>
+                                            <td className="py-1 text-slate-300">{row.max_drawdown_pct.toFixed(2)}%</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </>
                     )}
                     {walkForward?.folds && walkForward.folds.length > 0 && (
                         <div className="pt-2 border-t border-slate-800">

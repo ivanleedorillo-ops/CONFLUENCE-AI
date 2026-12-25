@@ -45,6 +45,9 @@ class ValidationReport:
     estimated_missing_bars_non_weekend: int
     zero_spread_bar_count: int = 0
     max_spread_points: int = 0
+    sample_span_days: float = 0.0
+    max_open_gap_pct: float = 0.0
+    open_gaps_over_1pct_count: int = 0
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     unexpected_gaps_sample: list[dict[str, Any]] = field(default_factory=list)
@@ -268,6 +271,22 @@ def validate_ohlcv(
     zero_spread_bars = int((work["spread"] == 0).sum()) if len(work) > 0 else 0
     max_spread_pts = int(work["spread"].max()) if len(work) > 0 else 0
 
+    sample_span_days = 0.0
+    max_open_gap_pct = 0.0
+    open_gaps_over_1pct = 0
+    if timezone_is_utc and is_chronological and len(work) > 1:
+        span_sec = (
+            pd.Timestamp(work["timestamp_utc"].iloc[-1]).tz_convert("UTC")
+            - pd.Timestamp(work["timestamp_utc"].iloc[0]).tz_convert("UTC")
+        ).total_seconds()
+        sample_span_days = round(span_sec / 86400.0, 2)
+        prev_close = work["close"].shift(1)
+        valid_gap = prev_close > 0
+        gap_pct = ((work["open"] - prev_close).abs() / prev_close * 100.0).where(valid_gap).dropna()
+        if len(gap_pct) > 0:
+            max_open_gap_pct = round(float(gap_pct.max()), 4)
+            open_gaps_over_1pct = int((gap_pct > 1.0).sum())
+
     if daily_rollover_gap_count > 0:
         warnings.append(
             f"Observed {daily_rollover_gap_count} scheduled daily market-rollover maintenance break(s) (21:00–01:00 UTC). Missing bars were NOT fabricated."
@@ -279,6 +298,10 @@ def validate_ohlcv(
     if zero_spread_bars > 0:
         warnings.append(
             f"Observed {zero_spread_bars} bar(s) reporting zero historical spread; simulator falls back to configured instrument default spread on zero-spread bars."
+        )
+    if 0 < sample_span_days < 180.0:
+        warnings.append(
+            f"Limited historical sample ({sample_span_days:.1f} days < 180 days): covers few macro regimes and cannot support claims of long-term strategy robustness."
         )
 
     report = ValidationReport(
@@ -302,6 +325,9 @@ def validate_ohlcv(
         estimated_missing_bars_non_weekend=est_missing_non_weekend,
         zero_spread_bar_count=zero_spread_bars,
         max_spread_points=max_spread_pts,
+        sample_span_days=sample_span_days,
+        max_open_gap_pct=max_open_gap_pct,
+        open_gaps_over_1pct_count=open_gaps_over_1pct,
         errors=errors,
         warnings=warnings,
         unexpected_gaps_sample=[asdict(g) for g in unexpected_gaps[:20]],

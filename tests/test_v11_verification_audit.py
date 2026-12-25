@@ -211,3 +211,60 @@ def test_walk_forward_fold_one_has_meaningful_proportional_train_window() -> Non
     folds = walk_forward_splits(df, n_folds=3)
     assert len(folds) == 3
     assert len(folds[0][0]) >= int(n * 0.35)
+
+
+def test_intrabar_sl_and_tp_ambiguity_always_resolves_conservatively_to_stop_loss() -> None:
+    """When a single candle's [low, high] touches BOTH stop-loss and take-profit, SL must win conservatively."""
+    n = 24
+    ts = pd.date_range("2026-10-05 00:00:00", periods=n, freq="1h", tz="UTC")
+    opens = np.full(n, 3900.0)
+    highs = np.full(n, 3905.0)
+    lows = np.full(n, 3895.0)
+    closes = np.full(n, 3900.0)
+
+    # Wide volatile bar 19 hits BOTH far below SL AND far above TP
+    highs[19] = 4020.0
+    lows[19] = 3780.0
+
+    class _DirectionStrat(StrategyBase):
+        name = "dir_test"
+        version = "1.0.0"
+
+        def generate_signals(self, df: pd.DataFrame) -> pd.Series:
+            s = pd.Series(0, index=df.index, dtype="int8")
+            s.iloc[17:] = int(self.params["dir"])
+            return s
+
+    df = pd.DataFrame(
+        {
+            "timestamp_utc": ts,
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "tick_volume": np.full(n, 200, dtype=np.int64),
+            "real_volume": np.zeros(n, dtype=np.int64),
+            "spread": np.full(n, 15, dtype=np.int64),
+            "symbol": ["XAUUSD"] * n,
+            "timeframe": ["H1"] * n,
+        }
+    )
+
+    for direction in (1, -1):
+        cfg = BacktestConfig(
+            symbol="XAUUSD",
+            timeframe="H1",
+            strategy_name="dir_test",
+            cost_model=CostModel(spread_mode="fixed_points", fixed_spread_points=15.0, slippage_points=2.0),
+            risk_config=RiskConfig(
+                initial_equity=10000.0,
+                fixed_lots=0.10,
+                stop_loss_atr_mult=1.0,
+                take_profit_atr_mult=1.0,
+            ),
+        )
+        res = DeterministicBacktester().run(df, cfg, strategy=_DirectionStrat({"dir": direction}))
+        assert len(res.trades) == 1
+        assert res.trades[0].exit_reason == "stop_loss"
+        assert res.trades[0].net_pnl_usd < 0
+

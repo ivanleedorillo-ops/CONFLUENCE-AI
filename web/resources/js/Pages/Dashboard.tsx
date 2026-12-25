@@ -887,6 +887,11 @@ export default function Dashboard({
                                     Full historical simulation outcomes including unsuccessful runs (no cherry-picking). Click any completed run to inspect its equity curve, drawdown, trade markers, and OOS comparison.
                                 </p>
                             </div>
+                            {inspectLoadingUuid && (
+                                <div className="rounded-lg border border-cyan-800 bg-cyan-950/40 px-4 py-2.5 text-xs text-cyan-200">
+                                    Loading persisted backtest artifacts from E:\CONFLUENCE-DATA...
+                                </div>
+                            )}
                             {inspectError && (
                                 <div className="rounded-lg border border-rose-700 bg-rose-950/60 px-4 py-2.5 text-xs text-rose-200">
                                     Unable to load backtest visualization artifacts: {inspectError}
@@ -959,14 +964,22 @@ export default function Dashboard({
                                                         {formatMoney(r.benchmark_oos_net_profit)}
                                                     </td>
                                                     <td className="p-3">
-                                                        {r.status === 'completed' ? (
+                                                        {r.status === 'completed' || r.status === 'failed' ? (
                                                             <button
                                                                 type="button"
                                                                 disabled={inspectLoadingUuid === r.uuid}
                                                                 onClick={() => handleInspectBacktest(r.uuid)}
-                                                                className="rounded border border-cyan-700 bg-cyan-950 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                                                                className={`rounded border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 ${
+                                                                    r.status === 'failed'
+                                                                        ? 'border-rose-700 bg-rose-950 text-rose-200 hover:bg-rose-900'
+                                                                        : 'border-cyan-700 bg-cyan-950 text-cyan-200 hover:bg-cyan-900'
+                                                                }`}
                                                             >
-                                                                {inspectLoadingUuid === r.uuid ? 'Loading...' : 'Charts'}
+                                                                {inspectLoadingUuid === r.uuid
+                                                                    ? 'Loading...'
+                                                                    : r.status === 'failed'
+                                                                    ? 'Diagnostics'
+                                                                    : 'Charts'}
                                                             </button>
                                                         ) : (
                                                             <span className="text-slate-500">—</span>
