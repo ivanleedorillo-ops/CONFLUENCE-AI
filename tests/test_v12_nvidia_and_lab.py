@@ -158,8 +158,10 @@ def test_connection_test_handles_success_401_404_429_and_timeout(monkeypatch: py
         ),
         http_client=httpx.Client(transport=httpx.MockTransport(_always_429)),
     )
-    res_429 = p_429.test_connection(allow_external_transmission=True)
+    res_429 = p_429.test_connection(allow_external_transmission=True, allow_retries=True)
     assert res_429["ok"] is False
+    assert res_429["http_status"] == 429
+    assert res_429["diagnostics"]["error_category"] == "rate_limited"
     assert calls["n"] == 2
     assert p_429.budget.rate_limit_hits == 2
 
@@ -177,8 +179,9 @@ def test_connection_test_handles_success_401_404_429_and_timeout(monkeypatch: py
         ),
         http_client=httpx.Client(transport=httpx.MockTransport(_timeout)),
     )
-    res_to = p_to.test_connection(allow_external_transmission=True)
+    res_to = p_to.test_connection(allow_external_transmission=True, allow_retries=True)
     assert res_to["ok"] is False
+    assert res_to["diagnostics"]["error_category"] == "timeout"
     assert "timeout" in res_to["message"].lower()
 
 
@@ -515,4 +518,117 @@ def test_nim_url_normalization_and_errno_11003_safe_diagnostics_regression(
     res2 = provider.test_connection(allow_external_transmission=True)
     assert res2["diagnostics"]["error_category"] == "dns_resolution_failed"
     assert res2["diagnostics"]["windows_systemroot_present"] is True
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_category"),
+    [
+        (410, "model_deprecated_or_gone"),
+        (404, "model_not_found"),
+        (401, "authentication_failed"),
+        (403, "authentication_failed"),
+        (400, "bad_request"),
+        (422, "http_client_error"),
+        (429, "rate_limited"),
+        (502, "server_error"),
+    ],
+)
+def test_http_410_404_auth_rate_limit_and_unexpected_http_errors_update_telemetry_without_retrying_4xx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    expected_category: str,
+) -> None:
+    """Phase 1 regression: HTTP 410/404/401/403/400/422 never retry and always update daily telemetry + latency."""
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "nvapi-secret-regression-token-777")
+    storage = ResearchStorage(tmp_path)
+    calls = {"count": 0}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(status_code, json={"error": f"status_{status_code}"})
+
+    provider = NvidiaNimProvider(
+        config=NvidiaNimConfig(
+            enabled=True,
+            allow_external_transmission=True,
+            max_retries=3,
+            backoff_base_seconds=0.01,
+            min_request_interval_seconds=0.0,
+        ),
+        http_client=httpx.Client(transport=httpx.MockTransport(_handler)),
+        storage=storage,
+    )
+
+    # Single-shot test_connection default (allow_retries=False) NEVER retries any status
+    res = provider.test_connection(model="meta/llama-3.1-70b-instruct", allow_external_transmission=True)
+    assert res["ok"] is False
+    assert res["http_status"] == status_code
+    assert res["latency_ms"] is not None
+    assert res["diagnostics"]["request_stage"] == "http_request"
+    assert res["diagnostics"]["error_category"] == expected_category
+    assert res["diagnostics"]["http_status"] == status_code
+    assert calls["count"] == 1
+    assert "nvapi-" not in json.dumps(res)
+
+    # Verify daily telemetry persisted accurately
+    tel_path = storage.resolve_safe_path(provider.TELEMETRY_REL_PATH)
+    tel_doc = json.loads(tel_path.read_text(encoding="utf-8"))
+    day_entry = next(iter(tel_doc["days"].values()))
+    assert day_entry["requests"] == 1
+    assert day_entry["last_http_status"] == status_code
+    assert day_entry["last_error_category"] == expected_category
+    if status_code == 429:
+        assert day_entry["rate_limits"] == 1
+    else:
+        assert day_entry["errors"] == 1
+
+    # Even with allow_retries=True, permanent 4xx (410/404/401/403/400/422) MUST NOT retry!
+    if status_code in (410, 404, 401, 403, 400, 422):
+        calls["count"] = 0
+        provider.test_connection(model="meta/llama-3.1-70b-instruct", allow_external_transmission=True, allow_retries=True)
+        assert calls["count"] == 1
+
+
+def test_list_models_discovery_respects_approval_gate_and_parses_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "nvapi-secret-catalog-key-999")
+    storage = ResearchStorage(tmp_path)
+
+    # Blocked without explicit approval
+    p_blocked = NvidiaNimProvider(
+        config=NvidiaNimConfig(enabled=True, allow_external_transmission=False),
+        storage=storage,
+    )
+    unapproved = p_blocked.list_models(allow_external_transmission=False)
+    assert unapproved["ok"] is False
+    assert unapproved["status"] == "approval_required"
+
+    # Mocked catalog success
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "meta/llama-3.3-70b-instruct"},
+                        {"id": "nvidia/llama-3.1-nemotron-70b-instruct"},
+                    ]
+                },
+            )
+        )
+    )
+    p_ok = NvidiaNimProvider(
+        config=NvidiaNimConfig(enabled=True, allow_external_transmission=True),
+        http_client=client,
+        storage=storage,
+    )
+    res = p_ok.list_models(allow_external_transmission=True)
+    assert res["ok"] is True
+    assert res["http_status"] == 200
+    assert res["models"] == ["meta/llama-3.3-70b-instruct", "nvidia/llama-3.1-nemotron-70b-instruct"]
+    assert "nvapi-" not in json.dumps(res)
+
 

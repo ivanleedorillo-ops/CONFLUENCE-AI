@@ -72,13 +72,30 @@ class PythonEngineBridge
                 'ok' => (bool) ($payload['ok'] ?? false),
                 'status' => $payload['status'] ?? 'unknown',
                 'model' => $payload['model'] ?? $model,
+                'http_status' => $payload['http_status'] ?? null,
                 'latency_ms' => $payload['latency_ms'] ?? null,
+                'error_category' => $payload['diagnostics']['error_category'] ?? null,
                 'approved_external' => $approveExternal,
             ],
             severity: ($payload['ok'] ?? false) ? AuditEvent::SEVERITY_INFO : AuditEvent::SEVERITY_WARNING,
         );
 
         return $payload;
+    }
+
+    /**
+     * Execute one read-only GET /v1/models discovery request using secure server-side env.
+     *
+     * @return array<string, mixed>
+     */
+    public function listNvidiaModels(bool $approveExternal = false): array
+    {
+        $args = ['list-nvidia-models'];
+        if ($approveExternal) {
+            $args[] = '--approve-external';
+        }
+
+        return $this->invokeCli($args, timeoutSeconds: 45, forwardNimEnv: $approveExternal);
     }
 
     /**
@@ -611,7 +628,7 @@ class PythonEngineBridge
         $env['CONFLUENCE_DATA_ROOT'] = (string) config('confluence.data_root');
         $env['CONFLUENCE_AI_PROVIDER'] = (string) config('confluence.ai_provider', 'local');
         $env['NVIDIA_NIM_BASE_URL'] = trim((string) config('confluence.nvidia_nim.base_url', 'https://integrate.api.nvidia.com/v1'));
-        $env['NVIDIA_NIM_MODEL'] = trim((string) config('confluence.nvidia_nim.model', 'meta/llama-3.1-70b-instruct'));
+        $env['NVIDIA_NIM_MODEL'] = trim((string) config('confluence.nvidia_nim.model', 'google/gemma-3-12b-it'));
         $env['NVIDIA_NIM_ENABLED'] = ($forwardNimEnv && config('confluence.nvidia_nim.enabled')) ? 'true' : 'false';
         $env['NVIDIA_NIM_TIMEOUT_SECONDS'] = (string) config('confluence.nvidia_nim.timeout_seconds', 30);
         $env['NVIDIA_NIM_MAX_RETRIES'] = (string) config('confluence.nvidia_nim.max_retries', 3);

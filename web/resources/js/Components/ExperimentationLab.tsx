@@ -139,12 +139,15 @@ interface LabReportDetail {
 interface ConnectionTestResult {
     ok: boolean;
     status: string;
+    requested_model?: string;
     model?: string;
+    http_status?: number | null;
     latency_ms?: number | null;
-    usage?: { total_tokens?: number; estimated?: boolean } | null;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; estimated?: boolean } | null;
     rate_limit_hits?: number;
     diagnostics?: {
         hostname?: string | null;
+        http_status?: number | null;
         request_stage?: string;
         error_category?: string;
         windows_systemroot_present?: boolean;
@@ -182,7 +185,7 @@ export function ExperimentationLab({
     const activeStrategies = strategies.filter((s) => s.status === 'active' || s.status === 'draft');
 
     // NVIDIA Connection Test state
-    const [testModel, setTestModel] = useState(labState.nvidia_nim.default_model || 'meta/llama-3.1-70b-instruct');
+    const [testModel, setTestModel] = useState(labState.nvidia_nim.default_model || 'google/gemma-3-12b-it');
     const [approvePing, setApprovePing] = useState(false);
     const [testingConn, setTestingConn] = useState(false);
     const [connResult, setConnResult] = useState<ConnectionTestResult | null>(null);
@@ -192,7 +195,7 @@ export function ExperimentationLab({
     const [datasetUuid, setDatasetUuid] = useState(validDatasets[0]?.uuid ?? '');
     const [strategyUuid, setStrategyUuid] = useState(activeStrategies[0]?.uuid ?? '');
     const [provider, setProvider] = useState<'local_deterministic' | 'nvidia_nim'>('local_deterministic');
-    const [model, setModel] = useState(labState.nvidia_nim.default_model || 'meta/llama-3.1-70b-instruct');
+    const [model, setModel] = useState(labState.nvidia_nim.default_model || 'google/gemma-3-12b-it');
     const [initialEquity, setInitialEquity] = useState('10000');
     const [fixedLots, setFixedLots] = useState('0.10');
     const [randomSeed, setRandomSeed] = useState('42');
@@ -398,8 +401,11 @@ export function ExperimentationLab({
                         >
                             <div className="font-semibold uppercase tracking-wide">
                                 Status: {connResult.status}
+                                {connResult.http_status ? ` · HTTP ${connResult.http_status}` : ''}
                                 {connResult.latency_ms ? ` · ${connResult.latency_ms} ms` : ''}
-                                {connResult.usage?.total_tokens ? ` · ${connResult.usage.total_tokens} tokens` : ''}
+                                {connResult.usage?.total_tokens
+                                    ? ` · ${connResult.usage.total_tokens} tok (${connResult.usage.prompt_tokens ?? 0} in / ${connResult.usage.completion_tokens ?? 0} out)`
+                                    : ''}
                             </div>
                             <p className="mt-1">{connResult.message}</p>
                             {connResult.diagnostics && (

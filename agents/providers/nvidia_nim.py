@@ -30,14 +30,20 @@ from engine.storage import ResearchStorage
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
+# Curated chat-completion candidates verified present in GET /v1/models on 2026-12-25.
+# Note: Catalog listing alone does not guarantee inference entitlement; verify via Test NVIDIA Connection.
 SUPPORTED_NVIDIA_MODELS: tuple[str, ...] = (
-    "meta/llama-3.1-70b-instruct",
-    "meta/llama-3.3-70b-instruct",
-    "meta/llama-3.1-8b-instruct",
-    "mistralai/mixtral-8x22b-instruct-v0.1",
-    "nvidia/llama-3.1-nemotron-70b-instruct",
-    "qwen/qwen2.5-72b-instruct",
+    "google/gemma-3-12b-it",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "qwen/qwen4-35b-a3b",
+    "moonshotai/kimi-k3.1-pro",
+    "minimaxai/minimax-m3.1-flash",
+    "z-ai/glm-5.3-flash",
+    "google/gemma-3-4b-it",
 )
+
+DEFAULT_NVIDIA_MODEL = "google/gemma-3-12b-it"
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$")
 _SECRET_VALUE_RE = re.compile(
@@ -112,13 +118,24 @@ def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
 
 
 class NimRequestDiagnosticsError(RuntimeError):
-    """Structured non-sensitive failure carrying failing hostname, request stage, and error category."""
+    """Structured non-sensitive failure carrying failing hostname, request stage, error category, status, and latency."""
 
-    def __init__(self, message: str, *, hostname: str | None, request_stage: str, error_category: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        hostname: str | None,
+        request_stage: str,
+        error_category: str,
+        http_status: int | None = None,
+        latency_ms: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.hostname = hostname
         self.request_stage = request_stage
         self.error_category = error_category
+        self.http_status = http_status
+        self.latency_ms = latency_ms
 
 
 def sanitize_error_text(text: str) -> str:
@@ -222,7 +239,7 @@ class ApiBudgetState:
 class NvidiaNimConfig:
     enabled: bool = False
     base_url: str = "https://integrate.api.nvidia.com/v1"
-    model: str = "meta/llama-3.1-70b-instruct"
+    model: str = DEFAULT_NVIDIA_MODEL
     timeout_seconds: float = 30.0
     max_retries: int = 3
     backoff_base_seconds: float = 0.5
@@ -247,7 +264,7 @@ class NvidiaNimConfig:
         provider_env = os.environ.get("CONFLUENCE_AI_PROVIDER", "local").strip().lower()
         effective_enabled = enabled_env or provider_env == "nvidia_nim"
 
-        raw_model = (model_override or os.environ.get("NVIDIA_NIM_MODEL") or "meta/llama-3.1-70b-instruct").strip()
+        raw_model = (model_override or os.environ.get("NVIDIA_NIM_MODEL") or DEFAULT_NVIDIA_MODEL).strip()
         return cls(
             enabled=effective_enabled,
             base_url=normalize_nim_base_url(
@@ -322,13 +339,22 @@ class NvidiaNimProvider:
     def _normalized_base_url(self) -> str:
         return normalize_nim_base_url(self.config.base_url)
 
-    def _safe_diagnostics(self, *, request_stage: str, error_category: str) -> dict[str, Any]:
+    def _safe_diagnostics(
+        self,
+        *,
+        request_stage: str,
+        error_category: str,
+        http_status: int | None = None,
+        endpoint_path: str | None = None,
+    ) -> dict[str, Any]:
         base = self._normalized_base_url()
         parsed = urlparse(base)
+        default_ep = f"{parsed.path.rstrip('/')}/chat/completions" if parsed.path else "/chat/completions"
         return {
             "hostname": parsed.hostname,
             "scheme": parsed.scheme,
-            "endpoint_path": f"{parsed.path.rstrip('/')}/chat/completions" if parsed.path else "/chat/completions",
+            "endpoint_path": endpoint_path or default_ep,
+            "http_status": http_status,
             "request_stage": request_stage,
             "error_category": error_category,
             "windows_systemroot_present": _windows_systemroot_present(),
@@ -382,7 +408,17 @@ class NvidiaNimProvider:
         except Exception:  # noqa: BLE001
             return 0, 0
 
-    def _record_daily_telemetry(self, *, requests_delta: int, tokens_delta: int, rate_limited: bool, error: bool) -> None:
+    def _record_daily_telemetry(
+        self,
+        *,
+        requests_delta: int,
+        tokens_delta: int,
+        rate_limited: bool,
+        error: bool,
+        http_status: int | None = None,
+        error_category: str | None = None,
+        latency_ms: float | None = None,
+    ) -> None:
         if self._storage is None:
             return
         self._storage.ensure_structure()
@@ -404,6 +440,12 @@ class NvidiaNimProvider:
             day["rate_limits"] = int(day.get("rate_limits", 0)) + 1
         if error:
             day["errors"] = int(day.get("errors", 0)) + 1
+        if http_status is not None:
+            day["last_http_status"] = int(http_status)
+        if error_category is not None:
+            day["last_error_category"] = str(error_category)
+        if latency_ms is not None:
+            day["last_latency_ms"] = round(float(latency_ms), 2)
         day["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
         doc["days"][today] = day
         self._storage.atomic_write_json(self.TELEMETRY_REL_PATH, doc, overwrite=True)
@@ -434,6 +476,7 @@ class NvidiaNimProvider:
         user_prompt: str,
         model: str,
         max_tokens: int = 800,
+        max_attempts_override: int | None = None,
     ) -> tuple[str, NimUsageRecord]:
         api_key = self._api_key()
         if api_key is None:
@@ -474,21 +517,35 @@ class NvidiaNimProvider:
         last_error_msg = "Unknown provider error"
         last_stage = "http_request"
         last_category = "connection_error"
+        last_http_status: int | None = None
+        last_latency_ms: float | None = None
+        attempts = max(1, max_attempts_override if max_attempts_override is not None else self.config.max_retries)
 
         try:
-            for attempt in range(max(1, self.config.max_retries)):
+            for attempt in range(attempts):
                 t0 = time.monotonic()
                 try:
                     self._last_request_monotonic = t0
                     self.budget.requests_used += 1
                     resp = client.post(url, headers=headers, json=payload)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    last_http_status = resp.status_code
+                    last_latency_ms = latency_ms
 
                     if resp.status_code == 429:
                         self.budget.rate_limit_hits += 1
-                        self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=True, error=False)
+                        self._record_daily_telemetry(
+                            requests_delta=1,
+                            tokens_delta=0,
+                            rate_limited=True,
+                            error=False,
+                            http_status=429,
+                            error_category="rate_limited",
+                            latency_ms=latency_ms,
+                        )
+                        last_stage, last_category = "http_request", "rate_limited"
                         last_error_msg = "NVIDIA NIM rate limit exceeded (HTTP 429)."
-                        if attempt < self.config.max_retries - 1:
+                        if attempt < attempts - 1:
                             self.budget.retry_attempts += 1
                             retry_after = resp.headers.get("Retry-After")
                             if retry_after and retry_after.replace(".", "", 1).isdigit():
@@ -497,38 +554,167 @@ class NvidiaNimProvider:
                                 wait_s = self.config.backoff_base_seconds * (2**attempt) + self._rng.uniform(0.0, 0.2)
                             time.sleep(wait_s)
                             continue
-                        raise httpx.HTTPStatusError(last_error_msg, request=resp.request, response=resp)
+                        raise NimRequestDiagnosticsError(
+                            last_error_msg,
+                            hostname=parsed.hostname,
+                            request_stage="http_request",
+                            error_category="rate_limited",
+                            http_status=429,
+                            latency_ms=latency_ms,
+                        )
 
+                    # Permanent HTTP 4xx errors — NEVER retry!
                     if resp.status_code in (401, 403):
                         self.budget.provider_errors += 1
-                        self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
-                        raise PermissionError(f"NVIDIA NIM authentication failed (HTTP {resp.status_code}). Check NVIDIA_NIM_API_KEY.")
+                        self._record_daily_telemetry(
+                            requests_delta=1,
+                            tokens_delta=0,
+                            rate_limited=False,
+                            error=True,
+                            http_status=resp.status_code,
+                            error_category="authentication_failed",
+                            latency_ms=latency_ms,
+                        )
+                        raise NimRequestDiagnosticsError(
+                            f"NVIDIA NIM authentication failed (HTTP {resp.status_code}). Check NVIDIA_NIM_API_KEY.",
+                            hostname=parsed.hostname,
+                            request_stage="http_request",
+                            error_category="authentication_failed",
+                            http_status=resp.status_code,
+                            latency_ms=latency_ms,
+                        )
 
-                    if resp.status_code in (400, 404):
+                    if resp.status_code == 410:
                         self.budget.provider_errors += 1
-                        self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
-                        raise ValueError(f"NVIDIA NIM rejected request or model [{model}] (HTTP {resp.status_code}).")
+                        self._record_daily_telemetry(
+                            requests_delta=1,
+                            tokens_delta=0,
+                            rate_limited=False,
+                            error=True,
+                            http_status=410,
+                            error_category="model_deprecated_or_gone",
+                            latency_ms=latency_ms,
+                        )
+                        raise NimRequestDiagnosticsError(
+                            f"NVIDIA NIM model [{model}] is deprecated or retired (HTTP 410 Gone). Select an active catalog model.",
+                            hostname=parsed.hostname,
+                            request_stage="http_request",
+                            error_category="model_deprecated_or_gone",
+                            http_status=410,
+                            latency_ms=latency_ms,
+                        )
 
-                    if resp.status_code in (500, 502, 503, 504):
+                    if resp.status_code == 404:
                         self.budget.provider_errors += 1
-                        self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
+                        self._record_daily_telemetry(
+                            requests_delta=1,
+                            tokens_delta=0,
+                            rate_limited=False,
+                            error=True,
+                            http_status=404,
+                            error_category="model_not_found",
+                            latency_ms=latency_ms,
+                        )
+                        raise NimRequestDiagnosticsError(
+                            f"NVIDIA NIM model or endpoint not found for [{model}] (HTTP 404).",
+                            hostname=parsed.hostname,
+                            request_stage="http_request",
+                            error_category="model_not_found",
+                            http_status=404,
+                            latency_ms=latency_ms,
+                        )
+
+                    if 400 <= resp.status_code < 500:
+                        self.budget.provider_errors += 1
+                        category = "bad_request" if resp.status_code == 400 else "http_client_error"
+                        self._record_daily_telemetry(
+                            requests_delta=1,
+                            tokens_delta=0,
+                            rate_limited=False,
+                            error=True,
+                            http_status=resp.status_code,
+                            error_category=category,
+                            latency_ms=latency_ms,
+                        )
+                        raise NimRequestDiagnosticsError(
+                            f"NVIDIA NIM rejected request for model [{model}] (HTTP {resp.status_code}).",
+                            hostname=parsed.hostname,
+                            request_stage="http_request",
+                            error_category=category,
+                            http_status=resp.status_code,
+                            latency_ms=latency_ms,
+                        )
+
+                    if resp.status_code >= 500:
+                        self.budget.provider_errors += 1
+                        self._record_daily_telemetry(
+                            requests_delta=1,
+                            tokens_delta=0,
+                            rate_limited=False,
+                            error=True,
+                            http_status=resp.status_code,
+                            error_category="server_error",
+                            latency_ms=latency_ms,
+                        )
+                        last_stage, last_category = "http_request", "server_error"
                         last_error_msg = f"NVIDIA NIM transient server error (HTTP {resp.status_code})."
-                        if attempt < self.config.max_retries - 1:
+                        if attempt < attempts - 1:
                             self.budget.retry_attempts += 1
                             wait_s = self.config.backoff_base_seconds * (2**attempt) + self._rng.uniform(0.0, 0.2)
                             time.sleep(wait_s)
                             continue
-                        raise httpx.HTTPStatusError(last_error_msg, request=resp.request, response=resp)
+                        raise NimRequestDiagnosticsError(
+                            last_error_msg,
+                            hostname=parsed.hostname,
+                            request_stage="http_request",
+                            error_category="server_error",
+                            http_status=resp.status_code,
+                            latency_ms=latency_ms,
+                        )
 
-                    resp.raise_for_status()
                     body = resp.json()
                     choices = body.get("choices")
                     if not isinstance(choices, list) or not choices:
-                        raise ValueError("NVIDIA NIM response missing 'choices' array.")
+                        self.budget.provider_errors += 1
+                        self._record_daily_telemetry(
+                            requests_delta=1,
+                            tokens_delta=0,
+                            rate_limited=False,
+                            error=True,
+                            http_status=resp.status_code,
+                            error_category="malformed_response",
+                            latency_ms=latency_ms,
+                        )
+                        raise NimRequestDiagnosticsError(
+                            "NVIDIA NIM response missing 'choices' array.",
+                            hostname=parsed.hostname,
+                            request_stage="response_parsing",
+                            error_category="malformed_response",
+                            http_status=resp.status_code,
+                            latency_ms=latency_ms,
+                        )
                     content = choices[0].get("message", {}).get("content")
                     if not isinstance(content, str) or not content.strip():
-                        raise ValueError("NVIDIA NIM response missing assistant message content.")
+                        self.budget.provider_errors += 1
+                        self._record_daily_telemetry(
+                            requests_delta=1,
+                            tokens_delta=0,
+                            rate_limited=False,
+                            error=True,
+                            http_status=resp.status_code,
+                            error_category="malformed_response",
+                            latency_ms=latency_ms,
+                        )
+                        raise NimRequestDiagnosticsError(
+                            "NVIDIA NIM response missing assistant message content.",
+                            hostname=parsed.hostname,
+                            request_stage="response_parsing",
+                            error_category="malformed_response",
+                            http_status=resp.status_code,
+                            latency_ms=latency_ms,
+                        )
 
+                    actual_model = str(body.get("model") or model)
                     usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
                     p_tok = int(usage.get("prompt_tokens") or 0)
                     c_tok = int(usage.get("completion_tokens") or 0)
@@ -545,10 +731,18 @@ class NvidiaNimProvider:
                     self.budget.prompt_tokens_used += p_tok
                     self.budget.completion_tokens_used += c_tok
                     self.budget.tokens_used += t_tok
-                    self._record_daily_telemetry(requests_delta=1, tokens_delta=t_tok, rate_limited=False, error=False)
+                    self._record_daily_telemetry(
+                        requests_delta=1,
+                        tokens_delta=t_tok,
+                        rate_limited=False,
+                        error=False,
+                        http_status=resp.status_code,
+                        error_category="none",
+                        latency_ms=latency_ms,
+                    )
 
                     rec = NimUsageRecord(
-                        model=model,
+                        model=actual_model,
                         prompt_tokens=p_tok,
                         completion_tokens=c_tok,
                         total_tokens=t_tok,
@@ -560,9 +754,19 @@ class NvidiaNimProvider:
                     return content, rec
 
                 except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+                    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    last_latency_ms = latency_ms
                     self.budget.provider_errors += 1
-                    self._record_daily_telemetry(requests_delta=1, tokens_delta=0, rate_limited=False, error=True)
                     last_stage, last_category = _classify_transport_error(exc)
+                    self._record_daily_telemetry(
+                        requests_delta=1,
+                        tokens_delta=0,
+                        rate_limited=False,
+                        error=True,
+                        http_status=None,
+                        error_category=last_category,
+                        latency_ms=latency_ms,
+                    )
                     hint = (
                         " (Windows SystemRoot missing from subprocess environment)"
                         if last_category == "missing_windows_systemroot"
@@ -572,7 +776,7 @@ class NvidiaNimProvider:
                         f"NVIDIA NIM {last_category} at stage [{last_stage}] for host [{parsed.hostname}]: "
                         f"{sanitize_error_text(str(exc))}{hint}"
                     )
-                    if attempt < self.config.max_retries - 1:
+                    if attempt < attempts - 1:
                         self.budget.retry_attempts += 1
                         wait_s = self.config.backoff_base_seconds * (2**attempt)
                         time.sleep(wait_s)
@@ -582,6 +786,8 @@ class NvidiaNimProvider:
                         hostname=parsed.hostname,
                         request_stage=last_stage,
                         error_category=last_category,
+                        http_status=None,
+                        latency_ms=latency_ms,
                     ) from exc
         finally:
             if own_client:
@@ -592,15 +798,144 @@ class NvidiaNimProvider:
             hostname=parsed.hostname,
             request_stage=last_stage,
             error_category=last_category,
+            http_status=last_http_status,
+            latency_ms=last_latency_ms,
         )
+
+    def list_models(self, *, allow_external_transmission: bool = False) -> dict[str, Any]:
+        """Execute a single read-only GET /models discovery request (never retries automatically)."""
+        cfg_check = self.validate_local_config()
+        if not cfg_check["api_key_configured"]:
+            return {
+                "ok": False,
+                "status": "configuration_required",
+                "models": [],
+                "diagnostics": self._safe_diagnostics(
+                    request_stage="config_validation",
+                    error_category="missing_api_key",
+                    endpoint_path="/v1/models",
+                ),
+                "message": "NVIDIA_NIM_API_KEY is not configured in server environment.",
+            }
+        if not (allow_external_transmission or self.config.allow_external_transmission):
+            return {
+                "ok": False,
+                "status": "approval_required",
+                "models": [],
+                "diagnostics": self._safe_diagnostics(
+                    request_stage="approval_gate",
+                    error_category="approval_required",
+                    endpoint_path="/v1/models",
+                ),
+                "message": "External NVIDIA model discovery requires explicit user approval.",
+            }
+
+        api_key = self._api_key()
+        assert api_key is not None
+        base = self._normalized_base_url()
+        parsed = urlparse(base)
+        url = f"{base}/models"
+        headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+
+        own_client = self._client is None
+        client = self._client or httpx.Client(timeout=self.config.timeout_seconds, verify=True)
+        t0 = time.monotonic()
+        try:
+            resp = client.get(url, headers=headers)
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            if resp.status_code >= 400:
+                cat = "authentication_failed" if resp.status_code in (401, 403) else (
+                    "rate_limited" if resp.status_code == 429 else "http_client_error"
+                )
+                self._record_daily_telemetry(
+                    requests_delta=1,
+                    tokens_delta=0,
+                    rate_limited=resp.status_code == 429,
+                    error=resp.status_code != 429,
+                    http_status=resp.status_code,
+                    error_category=cat,
+                    latency_ms=latency_ms,
+                )
+                return {
+                    "ok": False,
+                    "status": "discovery_failed",
+                    "http_status": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "models": [],
+                    "diagnostics": self._safe_diagnostics(
+                        request_stage="http_request",
+                        error_category=cat,
+                        http_status=resp.status_code,
+                        endpoint_path="/v1/models",
+                    ),
+                    "message": f"NVIDIA model catalog returned HTTP {resp.status_code}.",
+                }
+
+            body = resp.json()
+            raw_data = body.get("data", []) if isinstance(body, dict) else []
+            model_ids = sorted(
+                {str(item.get("id")).strip() for item in raw_data if isinstance(item, dict) and item.get("id")}
+            )
+            self._record_daily_telemetry(
+                requests_delta=1,
+                tokens_delta=0,
+                rate_limited=False,
+                error=False,
+                http_status=resp.status_code,
+                error_category="none",
+                latency_ms=latency_ms,
+            )
+            return {
+                "ok": True,
+                "status": "discovered",
+                "http_status": resp.status_code,
+                "latency_ms": latency_ms,
+                "total_models": len(model_ids),
+                "models": model_ids,
+                "diagnostics": self._safe_diagnostics(
+                    request_stage="completed",
+                    error_category="none",
+                    http_status=resp.status_code,
+                    endpoint_path="/v1/models",
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            stage, cat = _classify_transport_error(exc)
+            self._record_daily_telemetry(
+                requests_delta=1,
+                tokens_delta=0,
+                rate_limited=False,
+                error=True,
+                http_status=None,
+                error_category=cat,
+                latency_ms=latency_ms,
+            )
+            return {
+                "ok": False,
+                "status": "discovery_failed",
+                "http_status": None,
+                "latency_ms": latency_ms,
+                "models": [],
+                "diagnostics": self._safe_diagnostics(
+                    request_stage=stage,
+                    error_category=cat,
+                    endpoint_path="/v1/models",
+                ),
+                "message": sanitize_error_text(str(exc)),
+            }
+        finally:
+            if own_client:
+                client.close()
 
     def test_connection(
         self,
         *,
         model: str | None = None,
         allow_external_transmission: bool = False,
+        allow_retries: bool = False,
     ) -> dict[str, Any]:
-        """Dedicated minimal harmless connection check — NEVER runs a research cycle."""
+        """Dedicated minimal harmless connection check — single attempt by default (no automatic retries)."""
         target_model = (model or self.config.model).strip()
         cfg_check = self.validate_local_config(target_model)
 
@@ -608,7 +943,9 @@ class NvidiaNimProvider:
             return {
                 "ok": False,
                 "status": "configuration_required",
+                "requested_model": target_model,
                 "model": target_model,
+                "http_status": None,
                 "latency_ms": None,
                 "usage": None,
                 "diagnostics": self._safe_diagnostics(request_stage="config_validation", error_category="missing_api_key"),
@@ -620,7 +957,9 @@ class NvidiaNimProvider:
             return {
                 "ok": False,
                 "status": "invalid_configuration",
+                "requested_model": target_model,
                 "model": target_model,
+                "http_status": None,
                 "latency_ms": None,
                 "usage": None,
                 "diagnostics": self._safe_diagnostics(request_stage="config_validation", error_category="invalid_url"),
@@ -632,7 +971,9 @@ class NvidiaNimProvider:
             return {
                 "ok": False,
                 "status": "approval_required",
+                "requested_model": target_model,
                 "model": target_model,
+                "http_status": None,
                 "latency_ms": None,
                 "usage": None,
                 "diagnostics": self._safe_diagnostics(request_stage="approval_gate", error_category="approval_required"),
@@ -645,7 +986,8 @@ class NvidiaNimProvider:
                 system_prompt="You are a connectivity check endpoint. Reply strictly with compact JSON.",
                 user_prompt='Return exactly: {"status":"ok","service":"confluence_ai_ping"}',
                 model=target_model,
-                max_tokens=48,
+                max_tokens=64,
+                max_attempts_override=None if allow_retries else 1,
             )
             parsed_ok = True
             try:
@@ -656,7 +998,9 @@ class NvidiaNimProvider:
             return {
                 "ok": True,
                 "status": "connected",
+                "requested_model": target_model,
                 "model": rec.model,
+                "http_status": rec.status_code,
                 "latency_ms": rec.latency_ms,
                 "json_response_verified": parsed_ok,
                 "usage": {
@@ -666,57 +1010,40 @@ class NvidiaNimProvider:
                     "estimated": rec.tokens_estimated,
                 },
                 "rate_limit_hits": self.budget.rate_limit_hits,
-                "diagnostics": self._safe_diagnostics(request_stage="completed", error_category="none"),
-                "message": f"Connected to NVIDIA NIM model [{rec.model}] in {rec.latency_ms:.1f} ms.",
+                "diagnostics": self._safe_diagnostics(
+                    request_stage="completed",
+                    error_category="none",
+                    http_status=rec.status_code,
+                ),
+                "message": f"Connected to NVIDIA NIM model [{rec.model}] (HTTP {rec.status_code}) in {rec.latency_ms:.1f} ms.",
                 "errors": [],
             }
         except NimRequestDiagnosticsError as exc:
             return {
                 "ok": False,
                 "status": "connection_failed",
+                "requested_model": target_model,
                 "model": target_model,
-                "latency_ms": None,
+                "http_status": exc.http_status,
+                "latency_ms": exc.latency_ms,
                 "usage": None,
                 "rate_limit_hits": self.budget.rate_limit_hits,
                 "diagnostics": self._safe_diagnostics(
                     request_stage=exc.request_stage,
                     error_category=exc.error_category,
+                    http_status=exc.http_status,
                 ),
-                "message": sanitize_error_text(str(exc)),
-                "errors": [sanitize_error_text(str(exc))],
-            }
-        except PermissionError as exc:
-            return {
-                "ok": False,
-                "status": "connection_failed",
-                "model": target_model,
-                "latency_ms": None,
-                "usage": None,
-                "rate_limit_hits": self.budget.rate_limit_hits,
-                "diagnostics": self._safe_diagnostics(request_stage="http_request", error_category="authentication_failed"),
-                "message": sanitize_error_text(str(exc)),
-                "errors": [sanitize_error_text(str(exc))],
-            }
-        except ValueError as exc:
-            return {
-                "ok": False,
-                "status": "connection_failed",
-                "model": target_model,
-                "latency_ms": None,
-                "usage": None,
-                "rate_limit_hits": self.budget.rate_limit_hits,
-                "diagnostics": self._safe_diagnostics(request_stage="http_request", error_category="model_or_request_rejected"),
                 "message": sanitize_error_text(str(exc)),
                 "errors": [sanitize_error_text(str(exc))],
             }
         except Exception as exc:  # noqa: BLE001
             stage, cat = _classify_transport_error(exc)
-            if "429" in str(exc):
-                stage, cat = "http_request", "rate_limited"
             return {
                 "ok": False,
                 "status": "connection_failed",
+                "requested_model": target_model,
                 "model": target_model,
+                "http_status": None,
                 "latency_ms": None,
                 "usage": None,
                 "rate_limit_hits": self.budget.rate_limit_hits,

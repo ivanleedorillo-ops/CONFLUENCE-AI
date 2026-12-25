@@ -103,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
     tn.add_argument("--model", default=None)
     tn.add_argument("--approve-external", action="store_true")
 
+    lm = sub.add_parser("list-nvidia-models", help="Run one read-only GET /models discovery check on NVIDIA NIM.")
+    lm.add_argument("--approve-external", action="store_true")
+
     sub.add_parser("worker-status", help="Inspect optional background research worker state and queue.")
 
     wc = sub.add_parser("worker-control", help="Enable, pause, or stop the optional background worker.")
@@ -246,8 +249,18 @@ def main(argv: list[str] | None = None) -> int:
             model_override=args.model,
         )
         nim = NvidiaNimProvider(config=nim_cfg, storage=storage)
-        res = nim.test_connection(model=args.model, allow_external_transmission=bool(args.approve_external))
-        return _emit(res, exit_code=0 if res.get("ok") else 0)
+        res = nim.test_connection(
+            model=args.model,
+            allow_external_transmission=bool(args.approve_external),
+            allow_retries=False,
+        )
+        return _emit(res, exit_code=0)
+
+    if args.command == "list-nvidia-models":
+        nim_cfg = NvidiaNimConfig.from_env(allow_external_transmission=bool(args.approve_external))
+        nim = NvidiaNimProvider(config=nim_cfg, storage=storage)
+        res = nim.list_models(allow_external_transmission=bool(args.approve_external))
+        return _emit(res, exit_code=0)
 
     if args.command == "run-research-cycle":
         df = storage.read_parquet(Path(args.dataset_path))
