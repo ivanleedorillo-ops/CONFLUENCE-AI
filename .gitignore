@@ -1,0 +1,50 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+
+# Dependencies
+**/vendor/
+**/node_modules/
+**/.venv/
+**/venv/
+**/__pycache__/
+**/.pytest_cache/
+
+# Laravel generated files
+web/storage/logs/
+web/storage/framework/
+web/bootstrap/cache/*.php
+web/public/build/
+web/public/hot
+web/database/*.sqlite
+web/database/*.sqlite-*
+
+# Local setup backups
+**/setup-backup-*/
+*.bak
+*.bak-*
+*.backup-*
+
+# Research data and generated outputs
+market_data/
+research_memory/
+experiments/
+backtest_results/
+checkpoints/
+logs/
+reports/
+backups/
+*.parquet
+*.feather
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
