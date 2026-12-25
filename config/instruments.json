@@ -1,0 +1,44 @@
+{
+  "account_currency": "USD",
+  "research_only": true,
+  "instruments": {
+    "XAUUSD": {
+      "symbol": "XAUUSD",
+      "asset_class": "metals",
+      "description": "Spot Gold vs US Dollar",
+      "digits": 2,
+      "point": 0.01,
+      "contract_size": 100.0,
+      "tick_size": 0.01,
+      "tick_value": 1.0,
+      "base_currency": "XAU",
+      "quote_currency": "USD",
+      "profit_currency": "USD",
+      "min_lot": 0.01,
+      "max_lot": 100.0,
+      "lot_step": 0.01,
+      "default_spread_points": 25.0,
+      "default_slippage_points": 5.0,
+      "commission_per_lot_round_turn": 7.0
+    },
+    "EURUSD": {
+      "symbol": "EURUSD",
+      "asset_class": "forex",
+      "description": "Euro vs US Dollar",
+      "digits": 5,
+      "point": 0.00001,
+      "contract_size": 100000.0,
+      "tick_size": 0.00001,
+      "tick_value": 1.0,
+      "base_currency": "EUR",
+      "quote_currency": "USD",
+      "profit_currency": "USD",
+      "min_lot": 0.01,
+      "max_lot": 100.0,
+      "lot_step": 0.01,
+      "default_spread_points": 12.0,
+      "default_slippage_points": 2.0,
+      "commission_per_lot_round_turn": 7.0
+    }
+  }
+}
