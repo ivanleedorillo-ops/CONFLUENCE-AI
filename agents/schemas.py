@@ -110,10 +110,14 @@ class AgentMessage(BaseModel):
     round_number: int = 1
     requested_provider: ProviderMode = "local_deterministic"
     provider_mode: ProviderMode = "local_deterministic"
+    requested_model: str = "local-deterministic-v1"
     model_used: str = "local-deterministic-v1"
+    schema_validation_passed: bool = True
     used_fallback: bool = False
     fallback_reason: str | None = None
     latency_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     tokens_used: int = 0
     disclaimer: str = (
         "Agent output represents a research hypothesis or analytical review — never a verified guarantee of future market returns."

@@ -203,8 +203,8 @@ def redact_outbound_payload(data: Any) -> Any:
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Safely parse a JSON object from an LLM response (stripping optional ```json fences)."""
-    text = raw_text.strip()
+    """Safely parse a JSON object from an LLM response (stripping optional <think> tags and ```json fences)."""
+    text = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
     if text.startswith("```"):
         lines = text.splitlines()
         if lines and lines[0].startswith("```"):
@@ -322,10 +322,14 @@ class StructuredCompletionOutcome:
     payload: dict[str, Any]
     requested_provider: str
     provider_mode: str
+    requested_model: str
     model_used: str
+    schema_validation_passed: bool
     used_fallback: bool
     fallback_reason: str | None
     latency_ms: float
+    prompt_tokens: int
+    completion_tokens: int
     tokens_used: int
 
 
@@ -1129,10 +1133,14 @@ class NvidiaNimProvider:
                 payload=validated,
                 requested_provider="local_deterministic",
                 provider_mode="local_deterministic",
+                requested_model="local-deterministic-v1",
                 model_used="local-deterministic-v1",
+                schema_validation_passed=True,
                 used_fallback=False,
                 fallback_reason=None,
                 latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                prompt_tokens=0,
+                completion_tokens=0,
                 tokens_used=0,
             )
 
@@ -1151,10 +1159,14 @@ class NvidiaNimProvider:
                 payload=validated,
                 requested_provider="nvidia_nim",
                 provider_mode="local_deterministic",
+                requested_model=target_model,
                 model_used="local-deterministic-v1",
+                schema_validation_passed=False,
                 used_fallback=True,
                 fallback_reason=reason,
                 latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                prompt_tokens=0,
+                completion_tokens=0,
                 tokens_used=0,
             )
 
@@ -1167,27 +1179,34 @@ class NvidiaNimProvider:
                 payload=validated,
                 requested_provider="nvidia_nim",
                 provider_mode="local_deterministic",
+                requested_model=target_model,
                 model_used="local-deterministic-v1",
+                schema_validation_passed=False,
                 used_fallback=True,
                 fallback_reason=model_err,
                 latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                prompt_tokens=0,
+                completion_tokens=0,
                 tokens_used=0,
             )
 
         minimized = redact_outbound_payload(context_payload)
         schema_json = json.dumps(schema_cls.model_json_schema(), sort_keys=True)
         user_prompt = (
-            "Respond ONLY with a single valid JSON object conforming strictly to this JSON Schema.\n"
+            "Return ONLY a single flat JSON data object (NOT the JSON Schema itself, no markdown commentary) "
+            "satisfying every required field, type, length bound, and exact enum value in this JSON Schema. "
+            "Keep any internal reasoning brief so the JSON object completes cleanly without truncation.\n"
             f"SCHEMA:\n{schema_json}\n\n"
             f"RESEARCH_CONTEXT:\n{json.dumps(minimized, sort_keys=True, default=str)}"
         )
 
+        rec: NimUsageRecord | None = None
         try:
             raw_content, rec = self._post_chat_completion(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 model=target_model,
-                max_tokens=900,
+                max_tokens=2048,
             )
             parsed = _extract_json_object(raw_content)
             validated = schema_cls(**parsed).model_dump()
@@ -1195,10 +1214,14 @@ class NvidiaNimProvider:
                 payload=validated,
                 requested_provider="nvidia_nim",
                 provider_mode="nvidia_nim",
+                requested_model=target_model,
                 model_used=rec.model,
+                schema_validation_passed=True,
                 used_fallback=False,
                 fallback_reason=None,
                 latency_ms=rec.latency_ms,
+                prompt_tokens=rec.prompt_tokens,
+                completion_tokens=rec.completion_tokens,
                 tokens_used=rec.total_tokens,
             )
         except (json.JSONDecodeError, ValidationError, ValueError) as exc:
@@ -1210,11 +1233,15 @@ class NvidiaNimProvider:
                 payload=validated,
                 requested_provider="nvidia_nim",
                 provider_mode="local_deterministic",
-                model_used="local-deterministic-v1",
+                requested_model=target_model,
+                model_used=rec.model if rec is not None else "local-deterministic-v1",
+                schema_validation_passed=False,
                 used_fallback=True,
                 fallback_reason=f"Invalid NVIDIA structured output rejected by schema guard: {sanitize_error_text(str(exc))}",
-                latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
-                tokens_used=0,
+                latency_ms=rec.latency_ms if rec is not None else round((time.monotonic() - t0) * 1000.0, 2),
+                prompt_tokens=rec.prompt_tokens if rec is not None else 0,
+                completion_tokens=rec.completion_tokens if rec is not None else 0,
+                tokens_used=rec.total_tokens if rec is not None else 0,
             )
         except (ProviderBudgetExhaustedError, PermissionError, RuntimeError, httpx.HTTPError) as exc:
             self.budget.fallback_count += 1
@@ -1224,10 +1251,14 @@ class NvidiaNimProvider:
                 payload=validated,
                 requested_provider="nvidia_nim",
                 provider_mode="local_deterministic",
+                requested_model=target_model,
                 model_used="local-deterministic-v1",
+                schema_validation_passed=False,
                 used_fallback=True,
                 fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
                 latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                prompt_tokens=0,
+                completion_tokens=0,
                 tokens_used=0,
             )
 

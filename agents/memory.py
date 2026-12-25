@@ -159,7 +159,7 @@ class ResearchMemoryStore:
                 continue
             if exclude_experiment_id and entry.experiment_id == exclude_experiment_id:
                 continue
-            if exclude_holdout and entry.is_holdout_result:
+            if exclude_holdout and (entry.is_holdout_result or entry.category == "backtest_outcome"):
                 continue
             if before_utc is not None:
                 entry_ts = datetime.fromisoformat(entry.timestamp_utc.replace("Z", "+00:00"))

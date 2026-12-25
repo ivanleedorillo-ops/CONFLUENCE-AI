@@ -283,6 +283,7 @@ class PythonEngineBridge
         $fixedLots = (float) ($options['fixed_lots'] ?? $cfg['fixed_lots'] ?? 0.10);
         $seed = (int) ($experiment->random_seed ?? 42);
         $useStrategyOverride = (bool) ($options['pin_strategy'] ?? $cfg['pin_strategy'] ?? true);
+        $noRetries = (bool) ($options['no_retries'] ?? $cfg['no_retries'] ?? false);
 
         $runningExp = $this->experimentService->start($experiment, $correlationId);
         $run = $this->backtestService->startRun(
@@ -325,10 +326,13 @@ class PythonEngineBridge
             if ($requestedProvider === 'nvidia_nim' && $approveExternal) {
                 $args[] = '--approve-external';
             }
+            if ($noRetries) {
+                $args[] = '--no-retries';
+            }
 
             $payload = $this->invokeCli(
                 $args,
-                timeoutSeconds: 240,
+                timeoutSeconds: 360,
                 forwardNimEnv: ($requestedProvider === 'nvidia_nim' && $approveExternal)
             );
 

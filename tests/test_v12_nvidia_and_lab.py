@@ -700,4 +700,114 @@ def test_minimal_ping_payload_structure_and_allowlisted_provider_error_parsing(
     assert "nvapi-" not in json.dumps(res_err)
 
 
+def test_qwen_think_stripping_per_agent_token_metrics_and_legacy_holdout_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify <think> tag stripping, prompt/completion token tracking, schema_validation_passed, and legacy holdout exclusion."""
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "nvapi-secret-qwen-test-12345")
+
+    valid_payload = {
+        "hypothesis_id": "HYP-QWEN-01",
+        "regime_hypothesis": "mean_reverting_intraday",
+        "proposed_mechanism": "Short-horizon price swings revert toward intraday equilibrium after liquidity spikes.",
+        "falsification_criteria": "Falsified if out-of-sample net profit <= 0 or trails buy-and-hold.",
+        "recommended_baseline_strategy": "rsi_signal",
+        "limitations": ["90-day window covers limited macro regimes."],
+        "summary": "Qwen 4 hypothesis testing causal Wilder RSI reversion on EURUSD H1.",
+        "heuristic_score": 0.44,
+    }
+    think_wrapped = f"<think>\nAnalyzing lag-1 autocorrelation carefully...\n</think>\n```json\n{json.dumps(valid_payload)}\n```"
+
+    def _ok_think(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen/qwen4-35b-a3b",
+                "choices": [{"message": {"role": "assistant", "content": think_wrapped}}],
+                "usage": {"prompt_tokens": 210, "completion_tokens": 145, "total_tokens": 355},
+            },
+        )
+
+    provider = NvidiaNimProvider(
+        config=NvidiaNimConfig(
+            enabled=True,
+            allow_external_transmission=True,
+            model="qwen/qwen4-35b-a3b",
+            max_retries=1,
+            min_request_interval_seconds=0.0,
+        ),
+        http_client=httpx.Client(transport=httpx.MockTransport(_ok_think)),
+    )
+    out = provider.complete_structured(
+        requested_provider="nvidia_nim",
+        system_prompt="sys",
+        context_payload={"symbol": "EURUSD"},
+        schema_cls=MarketAnalystOutputSchema,
+        fallback_fn=lambda: valid_payload,
+        model_override="qwen/qwen4-35b-a3b",
+    )
+    assert out.provider_mode == "nvidia_nim"
+    assert out.requested_model == "qwen/qwen4-35b-a3b"
+    assert out.model_used == "qwen/qwen4-35b-a3b"
+    assert out.schema_validation_passed is True
+    assert out.used_fallback is False
+    assert out.prompt_tokens == 210
+    assert out.completion_tokens == 145
+    assert out.tokens_used == 355
+
+    # Schema rejection on HTTP 200 MUST still preserve real prompt/completion token spend and actual model
+    def _bad_schema_200(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen/qwen4-35b-a3b",
+                "choices": [{"message": {"role": "assistant", "content": json.dumps({"bad": "fields"})}}],
+                "usage": {"prompt_tokens": 180, "completion_tokens": 70, "total_tokens": 250},
+            },
+        )
+
+    provider_bad = NvidiaNimProvider(
+        config=NvidiaNimConfig(
+            enabled=True,
+            allow_external_transmission=True,
+            model="qwen/qwen4-35b-a3b",
+            max_retries=1,
+            min_request_interval_seconds=0.0,
+        ),
+        http_client=httpx.Client(transport=httpx.MockTransport(_bad_schema_200)),
+    )
+    out_bad = provider_bad.complete_structured(
+        requested_provider="nvidia_nim",
+        system_prompt="sys",
+        context_payload={"symbol": "EURUSD"},
+        schema_cls=MarketAnalystOutputSchema,
+        fallback_fn=lambda: valid_payload,
+        model_override="qwen/qwen4-35b-a3b",
+    )
+    assert out_bad.provider_mode == "local_deterministic"
+    assert out_bad.used_fallback is True
+    assert out_bad.schema_validation_passed is False
+    assert out_bad.requested_model == "qwen/qwen4-35b-a3b"
+    assert out_bad.model_used == "qwen/qwen4-35b-a3b"
+    assert out_bad.prompt_tokens == 180
+    assert out_bad.completion_tokens == 70
+    assert out_bad.tokens_used == 250
+
+    # Legacy V1 backtest_outcome entry (without is_holdout_result=True) MUST still be excluded when exclude_holdout=True
+    storage = ResearchStorage(tmp_path)
+    mem = ResearchMemoryStore(storage)
+    mem.record(
+        category="backtest_outcome",
+        epistemic_label="backtest_result",
+        agent="deterministic-backtester",
+        symbol="EURUSD",
+        timeframe="H1",
+        summary="Legacy backtest outcome with OOS net=-140.80 USD.",
+        is_holdout_result=False,
+    )
+    assert mem.retrieve_prior_findings(symbol="EURUSD", timeframe="H1", exclude_holdout=True) == []
+
+
+
 

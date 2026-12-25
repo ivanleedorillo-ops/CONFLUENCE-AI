@@ -200,10 +200,14 @@ class MarketAnalystAgent:
             round_number=round_number,
             requested_provider=outcome.requested_provider,  # type: ignore[arg-type]
             provider_mode=outcome.provider_mode,  # type: ignore[arg-type]
+            requested_model=outcome.requested_model,
             model_used=outcome.model_used,
+            schema_validation_passed=outcome.schema_validation_passed,
             used_fallback=outcome.used_fallback,
             fallback_reason=outcome.fallback_reason,
             latency_ms=outcome.latency_ms,
+            prompt_tokens=outcome.prompt_tokens,
+            completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
         )
 
@@ -281,6 +285,7 @@ class StrategyResearcherAgent:
                 "analyst_hypothesis": analyst_msg.structured_payload,
                 "forced_strategy_template": strategy_override,
                 "approved_templates": list(STRATEGY_REGISTRY.keys()),
+                "approved_template_default_parameters": {k: v["parameters"] for k, v in defaults.items()},
                 "round_number": round_number,
             },
             schema_cls=StrategyResearcherOutputSchema,
@@ -316,10 +321,14 @@ class StrategyResearcherAgent:
             round_number=round_number,
             requested_provider=outcome.requested_provider,  # type: ignore[arg-type]
             provider_mode=outcome.provider_mode,  # type: ignore[arg-type]
+            requested_model=outcome.requested_model,
             model_used=outcome.model_used,
+            schema_validation_passed=outcome.schema_validation_passed,
             used_fallback=outcome.used_fallback,
             fallback_reason=outcome.fallback_reason,
             latency_ms=outcome.latency_ms,
+            prompt_tokens=outcome.prompt_tokens,
+            completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
         )
 
@@ -437,10 +446,14 @@ class RiskAnalystAgent:
             round_number=round_number,
             requested_provider=outcome.requested_provider,  # type: ignore[arg-type]
             provider_mode=outcome.provider_mode,  # type: ignore[arg-type]
+            requested_model=outcome.requested_model,
             model_used=outcome.model_used,
+            schema_validation_passed=outcome.schema_validation_passed,
             used_fallback=outcome.used_fallback,
             fallback_reason=outcome.fallback_reason,
             latency_ms=outcome.latency_ms,
+            prompt_tokens=outcome.prompt_tokens,
+            completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
         )
 
@@ -636,10 +649,14 @@ class BacktestReviewerAgent:
             round_number=round_number,
             requested_provider=outcome.requested_provider,  # type: ignore[arg-type]
             provider_mode=outcome.provider_mode,  # type: ignore[arg-type]
+            requested_model=outcome.requested_model,
             model_used=outcome.model_used,
+            schema_validation_passed=outcome.schema_validation_passed,
             used_fallback=outcome.used_fallback,
             fallback_reason=outcome.fallback_reason,
             latency_ms=outcome.latency_ms,
+            prompt_tokens=outcome.prompt_tokens,
+            completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
         )
 
@@ -1024,10 +1041,14 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
                 requested_provider=coord_outcome.requested_provider,  # type: ignore[arg-type]
                 provider_mode=coord_outcome.provider_mode,  # type: ignore[arg-type]
+                requested_model=coord_outcome.requested_model,
                 model_used=coord_outcome.model_used,
+                schema_validation_passed=coord_outcome.schema_validation_passed,
                 used_fallback=coord_outcome.used_fallback,
                 fallback_reason=coord_outcome.fallback_reason,
                 latency_ms=coord_outcome.latency_ms,
+                prompt_tokens=coord_outcome.prompt_tokens,
+                completion_tokens=coord_outcome.completion_tokens,
                 tokens_used=coord_outcome.tokens_used,
             )
             all_messages.append(coordinator_msg)

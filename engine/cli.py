@@ -96,6 +96,8 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--max-rounds", type=int, default=1)
     rc.add_argument("--max-api-requests", type=int, default=8)
     rc.add_argument("--token-budget", type=int, default=16000)
+    rc.add_argument("--no-retries", action="store_true")
+    rc.add_argument("--timeout-seconds", type=float, default=60.0)
     rc.add_argument("--approve-external", action="store_true")
     rc.add_argument("--save-artifacts", action="store_true")
 
@@ -271,6 +273,9 @@ def main(argv: list[str] | None = None) -> int:
             max_requests_per_cycle=args.max_api_requests,
             token_budget_per_cycle=args.token_budget,
         )
+        nim_cfg.timeout_seconds = float(args.timeout_seconds)
+        if args.no_retries:
+            nim_cfg.max_retries = 1
         if args.provider == "nvidia_nim" and args.approve_external:
             nim_cfg.enabled = True
         nim = NvidiaNimProvider(config=nim_cfg, storage=storage, rng_seed=args.seed)
