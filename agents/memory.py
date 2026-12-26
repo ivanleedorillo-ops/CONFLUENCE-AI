@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 import uuid
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from agents.schemas import (
     AgentExecutionOutcome,
+    CycleFinalizationState,
     CycleHealthStatus,
     EvaluationMode,
     EvaluationStage,
@@ -20,6 +24,7 @@ from agents.schemas import (
     ExternalRequestState,
     MemoryCorrectionRecord,
     ProviderMode,
+    ResearchCompletenessStatus,
     ResearchMemoryEntry,
 )
 from engine.storage import ResearchStorage
@@ -52,24 +57,82 @@ class ResearchMemoryStore:
     LOG_RELATIVE_PATH = Path("research_memory/memory_log.jsonl")
     CORRECTIONS_RELATIVE_PATH = Path("research_memory/memory_corrections.jsonl")
     INDEX_RELATIVE_PATH = Path("research_memory/summary_index.json")
+    FINALIZATIONS_RELATIVE_PATH = Path("research_memory/cycle_finalizations.json")
+    LOCK_RELATIVE_PATH = Path("research_memory/.memory.lock")
 
     def __init__(self, storage: ResearchStorage) -> None:
         self.storage = storage
         self.storage.ensure_structure()
         self.log_path = self.storage.resolve_safe_path(self.LOG_RELATIVE_PATH)
         self.corrections_path = self.storage.resolve_safe_path(self.CORRECTIONS_RELATIVE_PATH)
+        self.finalizations_path = self.storage.resolve_safe_path(self.FINALIZATIONS_RELATIVE_PATH)
+        self.lock_path = self.storage.resolve_safe_path(self.LOCK_RELATIVE_PATH)
+
+    @contextmanager
+    def _memory_lock(self, timeout_seconds: float = 10.0) -> Iterator[None]:
+        """Short-lived cross-process lock protecting atomic memory/overlay/finalization mutations."""
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + timeout_seconds
+        acquired = False
+        while time.monotonic() < deadline:
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(
+                        fd,
+                        json.dumps({"pid": os.getpid(), "acquired_at_utc": datetime.now(timezone.utc).isoformat()}).encode(
+                            "utf-8"
+                        ),
+                    )
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                acquired = True
+                break
+            except FileExistsError:
+                try:
+                    if (time.time() - self.lock_path.stat().st_mtime) >= 30.0:
+                        self.lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                time.sleep(0.01)
+        if not acquired:
+            raise TimeoutError(f"Timed out acquiring research memory lock [{self.lock_path}].")
+        try:
+            yield
+        finally:
+            try:
+                self.lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _load_cycle_finalizations_unlocked(self) -> dict[str, dict[str, Any]]:
+        if not self.finalizations_path.is_file():
+            return {}
+        raw = json.loads(self.finalizations_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Corrupted cycle_finalizations.json (expected object, got {type(raw).__name__}).")
+        return raw
+
+    def load_cycle_finalizations(self) -> dict[str, dict[str, Any]]:
+        with self._memory_lock():
+            return self._load_cycle_finalizations_unlocked()
+
+    def _save_cycle_finalizations_unlocked(self, data: dict[str, dict[str, Any]]) -> None:
+        self.storage.atomic_write_json(self.FINALIZATIONS_RELATIVE_PATH, data, overwrite=True)
 
     def append(self, entry: ResearchMemoryEntry) -> ResearchMemoryEntry:
         payload = entry.model_dump()
         _assert_no_secrets(payload)
 
         line = json.dumps(payload, sort_keys=True, default=str) + "\n"
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
-            handle.flush()
-
-        self._refresh_index()
+        with self._memory_lock():
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+            self._refresh_index()
         return entry
 
     def record(
@@ -82,6 +145,7 @@ class ResearchMemoryStore:
         symbol: str | None = None,
         timeframe: str | None = None,
         experiment_id: str | None = None,
+        cycle_id: str | None = None,
         job_id: str | None = None,
         hypothesis_id: str | None = None,
         confidence: float | None = None,
@@ -99,6 +163,8 @@ class ResearchMemoryStore:
         fallback_category: str | None = None,
         fallback_reason: str | None = None,
         cycle_status: CycleHealthStatus = "completed",
+        cycle_finalization_state: CycleFinalizationState = "legacy_untracked",
+        research_completeness: ResearchCompletenessStatus = "legacy_unclassified",
         degraded: bool = False,
         latency_ms: float = 0.0,
         reserved_tokens: int = 0,
@@ -250,6 +316,7 @@ class ResearchMemoryStore:
             symbol=symbol.upper() if symbol else None,
             timeframe=timeframe.upper() if timeframe else None,
             experiment_id=experiment_id,
+            cycle_id=cycle_id or experiment_id,
             job_id=job_id or (experiment_id if isinstance(experiment_id, str) and experiment_id.startswith("job-") else None),
             hypothesis_id=hypothesis_id,
             summary=summary,
@@ -273,6 +340,8 @@ class ResearchMemoryStore:
             fallback_category=fallback_category,
             fallback_reason=fallback_reason,
             cycle_status=cycle_status,
+            cycle_finalization_state=cycle_finalization_state,
+            research_completeness=research_completeness,
             degraded=degraded,
             latency_ms=latency_ms,
             reserved_tokens=reserved_tokens,
@@ -331,12 +400,16 @@ class ResearchMemoryStore:
         )
         payload = rec.model_dump()
         _assert_no_secrets(payload)
+        with self._memory_lock():
+            self._append_correction_unlocked(payload)
+            self._refresh_index()
+        return rec
+
+    def _append_correction_unlocked(self, payload: dict[str, Any]) -> None:
         self.corrections_path.parent.mkdir(parents=True, exist_ok=True)
         with self.corrections_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, sort_keys=True, default=str) + "\n")
             handle.flush()
-        self._refresh_index()
-        return rec
 
     def load_corrections(self) -> list[MemoryCorrectionRecord]:
         if not self.corrections_path.is_file():
@@ -553,43 +626,228 @@ class ResearchMemoryStore:
         *,
         experiment_id: str,
         reason: str,
+        terminal_status: str = "failed",
         authoritative_sources: list[str] | None = None,
     ) -> list[MemoryCorrectionRecord]:
         """Mark all existing memory entries from a failed/incomplete cycle ineligible via append-only overlay.
 
-        Preserves original memory_log.jsonl lines and deterministic metrics untouched while ensuring future
-        retrieval distinguishes incomplete research evidence from completed genuine AI reviews.
+        Preserves original memory_log.jsonl lines and deterministic metrics untouched while explicitly separating
+        deterministic calculation validity from research-cycle completeness. Idempotent across repeated calls.
         """
-        existing_corrs = self.get_effective_corrections_by_entry()
-        target_entries = self.query(experiment_id=experiment_id)
         created: list[MemoryCorrectionRecord] = []
-        for entry in target_entries:
-            if any(
-                c.target_experiment_id == experiment_id and c.correction_type == "incomplete_failed_cycle"
-                for c in (existing_corrs.get(entry.entry_id) or [])
-            ):
-                continue
-            corr = self.append_correction(
-                target_entry_id=entry.entry_id,
-                target_experiment_id=experiment_id,
-                correction_type="incomplete_failed_cycle",
-                retrieval_eligible=False,
-                reason=reason,
-                corrected_facts={
-                    "research_completeness": "incomplete_failed_ai_cycle",
-                    "approved_or_validated_strategy": False,
-                    "original_category": entry.category,
-                    "original_execution_classification": entry.execution_classification or entry.execution_outcome,
-                },
-                reconstructed_provenance={
-                    "experiment_id": entry.experiment_id,
-                    "agent_id": entry.agent_id or entry.agent,
-                    "request_id": entry.request_id,
-                },
-                authoritative_sources=list(authoritative_sources or []),
-            )
-            created.append(corr)
+        with self._memory_lock():
+            existing_corrs = self.get_effective_corrections_by_entry()
+            all_entries = self.read_all()
+            target_entries = [
+                e for e in all_entries if e.experiment_id == experiment_id or e.cycle_id == experiment_id
+            ]
+            for entry in target_entries:
+                if any(
+                    c.correction_type == "incomplete_failed_cycle"
+                    for c in (existing_corrs.get(entry.entry_id) or [])
+                ):
+                    continue
+                is_det_math = (
+                    entry.category == "backtest_outcome" or entry.agent == "deterministic-backtester"
+                )
+                rec = MemoryCorrectionRecord(
+                    correction_id=f"corr-{uuid.uuid4().hex[:10]}",
+                    target_entry_id=entry.entry_id,
+                    target_experiment_id=entry.experiment_id or experiment_id,
+                    correction_type="incomplete_failed_cycle",
+                    retrieval_eligible=False,
+                    reason=reason,
+                    corrected_facts={
+                        "research_completeness": "incomplete_failed_cycle",
+                        "terminal_status": terminal_status,
+                        "approved_or_validated_strategy": False,
+                        "deterministic_calculation_valid": True if is_det_math else None,
+                        "evidence_validity_status": (
+                            "deterministic_calculation_valid_cycle_incomplete"
+                            if is_det_math
+                            else "partial_ai_cycle_incomplete"
+                        ),
+                        "original_category": entry.category,
+                        "original_execution_classification": entry.execution_classification or entry.execution_outcome,
+                    },
+                    reconstructed_provenance={
+                        "experiment_id": entry.experiment_id or experiment_id,
+                        "cycle_id": entry.cycle_id or entry.experiment_id or experiment_id,
+                        "agent_id": entry.agent_id or entry.agent,
+                        "request_id": entry.request_id,
+                    },
+                    authoritative_sources=list(authoritative_sources or []),
+                )
+                payload = rec.model_dump()
+                _assert_no_secrets(payload)
+                self._append_correction_unlocked(payload)
+                created.append(rec)
+            if created:
+                self._refresh_index()
         return created
+
+    def finalize_cycle_memory(
+        self,
+        *,
+        experiment_id: str | None,
+        terminal_status: str,
+        reason: str = "",
+        cycle_id: str | None = None,
+        authoritative_sources: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically finalize provisional research-memory eligibility for a completed or aborted cycle.
+
+        NON-NEGOTIABLE INVARIANTS (V1.5.2 Sections 13-15):
+          - Provisional records written mid-cycle remain excluded from ordinary retrieval until finalized here.
+          - Terminal-state fencing: once finalized as `finalized_incomplete` (due to budget_exhausted, failed,
+            interrupted, cancelled, deadline exhaustion, post-dispatch grant revocation, or crash recovery), a
+            late completion attempt CANNOT promote the cycle to `finalized_completed`.
+          - For any incomplete terminal status, idempotently appends `incomplete_failed_cycle` overlays
+            (`retrieval_eligible = False`) while keeping deterministic math validity distinct from completeness.
+          - Repeated/duplicate calls are completely idempotent (zero duplicate overlays).
+        """
+        cycle_key = (experiment_id or cycle_id or "").strip()
+        if not cycle_key:
+            return {
+                "cycle_key": None,
+                "final_state": "skipped_no_cycle_key",
+                "promoted": False,
+                "idempotent_replay": False,
+                "overlays_created": 0,
+            }
+
+        norm_status = str(terminal_status or "failed").strip().lower()
+        if norm_status == "completed":
+            desired_state: CycleFinalizationState = "finalized_completed"
+            desired_completeness: ResearchCompletenessStatus = "completed_cycle"
+        elif norm_status == "completed_degraded":
+            desired_state = "finalized_completed_degraded"
+            desired_completeness = "completed_degraded_cycle"
+        else:
+            desired_state = "finalized_incomplete"
+            desired_completeness = "incomplete_failed_cycle"
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        overlays_created: list[MemoryCorrectionRecord] = []
+
+        with self._memory_lock():
+            fins = self._load_cycle_finalizations_unlocked()
+            existing = fins.get(cycle_key)
+
+            # Terminal fencing: NEVER allow a late completion to promote an already-incomplete cycle!
+            if (
+                existing is not None
+                and existing.get("final_state") == "finalized_incomplete"
+                and desired_state in ("finalized_completed", "finalized_completed_degraded")
+            ):
+                late_list = list(existing.get("late_finalization_attempts") or [])
+                late_list.append(
+                    {
+                        "attempted_terminal_status": norm_status,
+                        "attempted_final_state": desired_state,
+                        "reason": reason[:300],
+                        "blocked_at_utc": now_iso,
+                    }
+                )
+                existing["late_finalization_attempts"] = late_list
+                fins[cycle_key] = existing
+                self._save_cycle_finalizations_unlocked(fins)
+                return {
+                    "cycle_key": cycle_key,
+                    "final_state": "finalized_incomplete",
+                    "research_completeness": "incomplete_failed_cycle",
+                    "promoted": False,
+                    "late_promotion_blocked": True,
+                    "idempotent_replay": False,
+                    "overlays_created": 0,
+                }
+
+            idempotent_replay = existing is not None and existing.get("final_state") == desired_state
+
+            # For incomplete cycles, always ensure EVERY entry for cycle_key has an append-only overlay
+            # (handles crash-during-finalization or late-written entries cleanly & idempotently!).
+            if desired_state == "finalized_incomplete":
+                existing_corrs = self.get_effective_corrections_by_entry()
+                all_entries = self.read_all()
+                target_entries = [
+                    e for e in all_entries if e.experiment_id == cycle_key or e.cycle_id == cycle_key
+                ]
+                eff_reason = (
+                    reason.strip()
+                    or f"Cycle [{cycle_key}] terminated with non-complete status [{norm_status}]; partial records "
+                    "preserved for audit but marked retrieval_eligible=False for ordinary hypothesis generation."
+                )
+                for entry in target_entries:
+                    if any(
+                        c.correction_type == "incomplete_failed_cycle"
+                        for c in (existing_corrs.get(entry.entry_id) or [])
+                    ):
+                        continue
+                    is_det_math = (
+                        entry.category == "backtest_outcome" or entry.agent == "deterministic-backtester"
+                    )
+                    rec = MemoryCorrectionRecord(
+                        correction_id=f"corr-{uuid.uuid4().hex[:10]}",
+                        target_entry_id=entry.entry_id,
+                        target_experiment_id=entry.experiment_id or cycle_key,
+                        correction_type="incomplete_failed_cycle",
+                        retrieval_eligible=False,
+                        reason=eff_reason,
+                        corrected_facts={
+                            "research_completeness": "incomplete_failed_cycle",
+                            "terminal_status": norm_status,
+                            "approved_or_validated_strategy": False,
+                            "deterministic_calculation_valid": True if is_det_math else None,
+                            "evidence_validity_status": (
+                                "deterministic_calculation_valid_cycle_incomplete"
+                                if is_det_math
+                                else "partial_ai_cycle_incomplete"
+                            ),
+                            "original_category": entry.category,
+                            "original_execution_classification": (
+                                entry.execution_classification or entry.execution_outcome
+                            ),
+                        },
+                        reconstructed_provenance={
+                            "experiment_id": entry.experiment_id or cycle_key,
+                            "cycle_id": entry.cycle_id or entry.experiment_id or cycle_key,
+                            "agent_id": entry.agent_id or entry.agent,
+                            "request_id": entry.request_id,
+                        },
+                        authoritative_sources=list(authoritative_sources or []),
+                    )
+                    payload = rec.model_dump()
+                    _assert_no_secrets(payload)
+                    self._append_correction_unlocked(payload)
+                    overlays_created.append(rec)
+
+            if not idempotent_replay:
+                fins[cycle_key] = {
+                    "cycle_key": cycle_key,
+                    "final_state": desired_state,
+                    "research_completeness": desired_completeness,
+                    "terminal_status": norm_status,
+                    "reason": reason[:400],
+                    "authoritative_sources": list(authoritative_sources or []),
+                    "finalized_at_utc": now_iso,
+                    "late_finalization_attempts": [],
+                }
+                self._save_cycle_finalizations_unlocked(fins)
+
+            if overlays_created or not idempotent_replay:
+                self._refresh_index()
+
+        return {
+            "cycle_key": cycle_key,
+            "final_state": desired_state,
+            "research_completeness": desired_completeness,
+            "terminal_status": norm_status,
+            "promoted": desired_state in ("finalized_completed", "finalized_completed_degraded"),
+            "late_promotion_blocked": False,
+            "idempotent_replay": idempotent_replay,
+            "overlays_created": len(overlays_created),
+            "overlay_ids": [c.correction_id for c in overlays_created],
+        }
 
     def read_all(self) -> list[ResearchMemoryEntry]:
         if not self.log_path.is_file():
@@ -693,12 +951,17 @@ class ResearchMemoryStore:
         excl_tail_overlap = 0
         excl_missing_temporal_prov = 0
         excl_corrected_ineligible = 0
+        excl_provisional_or_incomplete = 0
         excl_cross_scope_temporal = 0
-        corrections_by_entry = self.get_effective_corrections_by_entry()
+
+        with self._memory_lock():
+            all_entries_snapshot = self.read_all()
+            corrections_by_entry = self.get_effective_corrections_by_entry()
+            cycle_finalizations = self._load_cycle_finalizations_unlocked()
 
         strict_temporal_barrier = exclude_after_evidence_utc is not None or exclude_tail_from_utc is not None
 
-        for entry in reversed(self.read_all()):
+        for entry in reversed(all_entries_snapshot):
             if exclude_experiment_id and entry.experiment_id == exclude_experiment_id:
                 continue
 
@@ -726,6 +989,26 @@ class ResearchMemoryStore:
             entry_corrs = corrections_by_entry.get(entry.entry_id) or []
             if entry_corrs and any(not c.retrieval_eligible for c in entry_corrs):
                 excl_corrected_ineligible += 1
+                continue
+
+            # V1.5.2 Provisional & Incomplete Cycle Guard (prevents active-run / crash / race exposure!):
+            cycle_key = entry.experiment_id or entry.cycle_id
+            fin_rec = cycle_finalizations.get(cycle_key) if cycle_key else None
+            if fin_rec is not None and fin_rec.get("final_state") == "finalized_incomplete":
+                excl_provisional_or_incomplete += 1
+                continue
+            if entry.cycle_finalization_state == "provisional":
+                if fin_rec is None or fin_rec.get("final_state") not in (
+                    "finalized_completed",
+                    "finalized_completed_degraded",
+                ):
+                    excl_provisional_or_incomplete += 1
+                    continue
+            elif (
+                entry.cycle_finalization_state == "finalized_incomplete"
+                or entry.research_completeness == "incomplete_failed_cycle"
+            ):
+                excl_provisional_or_incomplete += 1
                 continue
 
             if exclude_holdout:
@@ -788,6 +1071,7 @@ class ResearchMemoryStore:
             + excl_tail_overlap
             + excl_missing_temporal_prov
             + excl_corrected_ineligible
+            + excl_provisional_or_incomplete
         )
         audit = {
             "scanned_matching_symbol_timeframe": scanned,
@@ -801,6 +1085,7 @@ class ResearchMemoryStore:
             "excluded_tail_overlap_count": excl_tail_overlap,
             "excluded_missing_temporal_provenance_count": excl_missing_temporal_prov,
             "excluded_corrected_ineligible_count": excl_corrected_ineligible,
+            "excluded_provisional_or_incomplete_count": excl_provisional_or_incomplete,
             "excluded_cross_scope_temporal_count": excl_cross_scope_temporal,
             "temporal_evidence_barrier_utc": (
                 exclude_after_evidence_utc.isoformat() if exclude_after_evidence_utc is not None else None
@@ -811,6 +1096,7 @@ class ResearchMemoryStore:
             "holdout_protection_enforced": bool(exclude_holdout),
             "legacy_quarantine_enforced": bool(exclude_holdout and quarantine_legacy),
             "correction_overlay_enforced": True,
+            "provisional_cycle_guard_enforced": True,
             "underlying_interval_temporal_isolation_enforced": strict_temporal_barrier,
         }
         return results, audit
@@ -988,12 +1274,30 @@ class ResearchMemoryStore:
             )
 
         corrections = self.load_corrections()
+        finalizations = self._load_cycle_finalizations_unlocked()
+        counts_by_corr_type: dict[str, int] = {}
+        for c in corrections:
+            counts_by_corr_type[c.correction_type] = counts_by_corr_type.get(c.correction_type, 0) + 1
+        finalized_incomplete_cycles = sum(
+            1 for f in finalizations.values() if f.get("final_state") == "finalized_incomplete"
+        )
+        provisional_unfinalized_keys = {
+            (e.experiment_id or e.cycle_id)
+            for e in entries
+            if e.cycle_finalization_state == "provisional"
+            and (e.experiment_id or e.cycle_id) not in finalizations
+        }
         summary = {
             "total_entries": len(entries),
             "total_corrections": len(corrections),
+            "incomplete_failed_cycle_overlays": counts_by_corr_type.get("incomplete_failed_cycle", 0),
+            "counts_by_correction_type": counts_by_corr_type,
             "ineligible_corrected_entries": len(
                 {c.target_entry_id for c in corrections if not c.retrieval_eligible}
             ),
+            "finalized_cycles_count": len(finalizations),
+            "finalized_incomplete_cycles_count": finalized_incomplete_cycles,
+            "provisional_unfinalized_cycles_count": len(provisional_unfinalized_keys),
             "counts_by_category": counts_by_category,
             "counts_by_outcome": counts_by_outcome,
             "counts_by_provider": counts_by_provider,

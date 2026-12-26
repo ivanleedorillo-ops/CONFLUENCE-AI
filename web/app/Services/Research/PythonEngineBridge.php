@@ -688,6 +688,10 @@ class PythonEngineBridge
                     ],
                     'ai_lab' => [
                         'requested_provider' => $payload['requested_provider'] ?? $requestedProvider,
+                        'evidence_digest_version' => $payload['evidence_digest_version'] ?? null,
+                        'cycle_budget_plan' => $payload['cycle_budget_plan'] ?? null,
+                        'research_completeness' => $payload['research_completeness'] ?? null,
+                        'memory_completeness' => $payload['memory_completeness'] ?? null,
                         'cycle_status' => $cycleStatus,
                         'degraded' => $isDegraded,
                         'degraded_reason' => $degradedReason,

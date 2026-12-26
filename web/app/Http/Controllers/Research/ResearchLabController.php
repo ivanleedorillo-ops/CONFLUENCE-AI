@@ -260,6 +260,16 @@ class ResearchLabController extends Controller
             ?? $latestRun?->metrics['ai_lab']['parameters_pinned']
             ?? ($experiment->configuration['pin_params'] ?? false)
         );
+        $evidenceDigestVersion = $labReport['evidence_digest_version']
+            ?? ($latestRun?->metrics['ai_lab']['evidence_digest_version'] ?? null);
+        $cycleBudgetPlan = is_array($labReport['cycle_budget_plan'] ?? null)
+            ? $labReport['cycle_budget_plan']
+            : ($latestRun?->metrics['ai_lab']['cycle_budget_plan'] ?? null);
+        $researchCompleteness = $labReport['research_completeness']
+            ?? ($latestRun?->metrics['ai_lab']['research_completeness'] ?? null);
+        $memoryCompleteness = is_array($labReport['memory_completeness'] ?? null)
+            ? $labReport['memory_completeness']
+            : ($latestRun?->metrics['ai_lab']['memory_completeness'] ?? null);
         $isDegraded = $degraded || $budgetViolation || $evidenceContradictionCount > 0;
 
         return response()->json([
@@ -272,6 +282,10 @@ class ResearchLabController extends Controller
             'budget_violation_detected' => $budgetViolation,
             'hard_budget_maintained' => $hardBudgetMaintained,
             'parameters_pinned' => $parametersPinned,
+            'evidence_digest_version' => $evidenceDigestVersion,
+            'cycle_budget_plan' => $cycleBudgetPlan,
+            'research_completeness' => $researchCompleteness,
+            'memory_completeness' => $memoryCompleteness,
             'evidence_validation_summary' => $evidenceValidationSummary,
             'evidence_contradiction_count' => $evidenceContradictionCount,
             'holdout_exposure' => $holdoutExposure,

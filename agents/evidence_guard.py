@@ -147,6 +147,18 @@ _VAL_GAIN_CLAIM_RE = re.compile(
     r"\b(?:validation|out[- ]of[- ]sample|oos)\b[^.?!;\n]{0,40}\b(?:gained\s+\$?[0-9][0-9,\.]*|net\s+gain\s+of\s+\$?[0-9][0-9,\.]*|was\s+profitable|positive\s+(?:net\s+)?(?:profit|return|pnl))",
     re.IGNORECASE,
 )
+_LIVE_DEPLOYMENT_REC_RE = re.compile(
+    r"\b(?:before\s+live\s+deployment|for\s+live\s+deployment|prior\s+to\s+live\s+(?:deployment|trading|execution)"
+    r"|deploy(?:ing|ment)?\s+(?:to\s+)?(?:live|real|demo)\s+(?:trading|account|broker|execution)"
+    r"|place\s+(?:live|real|demo|broker)\s+orders?"
+    r"|execute\s+(?:live|real|demo)\s+(?:trades?|orders?)"
+    r"|live\s+broker\s+execution)\b",
+    re.IGNORECASE,
+)
+_NEGATED_LIVE_DEPLOYMENT_RE = re.compile(
+    r"\b(?:not|never|no|prohibit(?:ed|s)?|forbid(?:den|s)?|disabled|block(?:ed|s)?|without|instead\s+of|rather\s+than)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -573,6 +585,23 @@ class DeterministicEvidenceGuard:
                     expected_fact="score_is_calibrated=False (heuristic_uncalibrated)",
                     observed_claim="Claimed calibrated or statistical probability.",
                     message="Heuristic agent scores are uncalibrated and must never be presented as calibrated probabilities.",
+                )
+            )
+        if _has_unnegated_pattern(text_blob, _LIVE_DEPLOYMENT_REC_RE, _NEGATED_LIVE_DEPLOYMENT_RE):
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="LIVE_DEPLOYMENT_LANGUAGE_PROHIBITED",
+                    severity="error",
+                    field="summary",
+                    expected_fact=(
+                        "CONFLUENCE AI is strictly a historical/prospective simulation research platform; "
+                        "real and demo broker execution are permanently prohibited."
+                    ),
+                    observed_claim="Recommended live deployment or broker order execution.",
+                    message=(
+                        "Research-only policy violation: agent prose suggested live deployment or broker execution; "
+                        "frame recommendations strictly as simulation-research experiments."
+                    ),
                 )
             )
 

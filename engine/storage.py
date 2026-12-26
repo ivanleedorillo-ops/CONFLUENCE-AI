@@ -69,16 +69,25 @@ class ResearchStorage:
             raise UnsafeStoragePathError("Directory traversal segments ('..') are forbidden.")
 
         path_obj = Path(raw)
-        resolved = path_obj.resolve() if path_obj.is_absolute() else (self.root / path_obj).resolve()
+        target_raw = path_obj if path_obj.is_absolute() else (self.root / path_obj)
+        resolved = target_raw.resolve()
 
         # On Windows Python 3.12, Path.resolve() may return a local extended-length prefix (\\?\C:\...)
-        # when another process holds an exclusive lock on the file; strip \\?\ only for local drive paths
-        # (never for \\?\UNC\ paths) so relative_to(self.root) remains consistent under concurrency.
+        # when another process holds an exclusive lock on the file, or C:\$Extend\$Deleted\<id> if a
+        # cross-process lock/atomic-replace file is mid-unlink in NTFS. Handle both safely while still
+        # resolving the parent directory and verifying strict containment under self.root.
         if os.name == "nt":
             r_str = str(resolved)
             root_str = str(self.root)
             if r_str.startswith("\\\\?\\") and not r_str.upper().startswith("\\\\?\\UNC\\") and not root_str.startswith("\\\\?\\"):
                 resolved = Path(r_str[4:])
+                r_str = str(resolved)
+            if "\\$EXTEND\\$DELETED\\" in r_str.upper() and not target_raw.is_symlink():
+                parent_res = target_raw.parent.resolve()
+                p_str = str(parent_res)
+                if p_str.startswith("\\\\?\\") and not p_str.upper().startswith("\\\\?\\UNC\\") and not root_str.startswith("\\\\?\\"):
+                    parent_res = Path(p_str[4:])
+                resolved = parent_res / target_raw.name
 
         try:
             resolved.relative_to(self.root)

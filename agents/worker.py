@@ -42,6 +42,14 @@ from agents.budget_ledger import (
     EmergencyStopActiveError,
     SharedBudgetLedger,
 )
+from agents.budget_planner import (
+    AGENT_SEQUENCE,
+    DEFAULT_AGENT_BUDGET_TARGETS,
+    NOMINAL_TARGET_COMPLETION_TOTAL,
+    NOMINAL_TARGET_CYCLE_TOTAL,
+    NOMINAL_TARGET_INPUT_TOTAL,
+)
+from agents.evidence_digest import EVIDENCE_DIGEST_VERSION
 from agents.external_grants import (
     ExternalGrantError,
     ExternalGrantStore,
@@ -1074,6 +1082,7 @@ class BackgroundResearchWorker:
             state.shutdown_requested = True
             state.next_scheduled_cycle_utc = None
 
+            interrupted_ids_for_mem: list[str] = []
             with self._queue_transaction() as jobs:
                 for j in jobs:
                     if j.status == "queued":
@@ -1094,6 +1103,19 @@ class BackgroundResearchWorker:
                             "completed_agents": list(j.completed_agents),
                         }
                         j.error_message = f"Interrupted by emergency stop: {stop_reason}"
+                        interrupted_ids_for_mem.append(j.job_id)
+
+            if interrupted_ids_for_mem:
+                mem_store = ResearchMemoryStore(self.storage)
+                for jid in interrupted_ids_for_mem:
+                    try:
+                        mem_store.finalize_cycle_memory(
+                            experiment_id=jid,
+                            terminal_status="interrupted",
+                            reason=f"Emergency stop interrupted active job [{jid}]: {stop_reason}",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
 
             state.current_job_id = None
             state.current_stage = None
@@ -1349,6 +1371,14 @@ class BackgroundResearchWorker:
 
         # Level 4 (after Level 2 released!): immediately revoke any grant bound to cancelled job
         self.grant_store.revoke_grants_for_job(job_id, reason="job_cancelled_by_operator")
+        try:
+            ResearchMemoryStore(self.storage).finalize_cycle_memory(
+                experiment_id=job_id,
+                terminal_status="cancelled",
+                reason=f"Job [{job_id}] cancelled by operator; any partial provisional records fenced incomplete.",
+            )
+        except Exception:  # noqa: BLE001
+            pass
         return updated
 
     # ------------------------------------------------------------------
@@ -1376,6 +1406,7 @@ class BackgroundResearchWorker:
         marked_interrupted_no_retry = 0
         exhausted_failed = 0
         jobs_needing_grant_revocation: list[tuple[str, str]] = []
+        jobs_needing_memory_incomplete: list[tuple[str, str, str]] = []
         any_running_remaining = False
 
         # Level 2 atomic queue transaction (never holds Level 4 grant lock inside!)
@@ -1401,6 +1432,9 @@ class BackgroundResearchWorker:
                             "External NVIDIA job interrupted; automatic retry prohibited and grant permanently revoked."
                         )
                         jobs_needing_grant_revocation.append((job.job_id, "interrupted_external_job_recovery"))
+                        jobs_needing_memory_incomplete.append(
+                            (job.job_id, "interrupted", "Crash recovery classified interrupted external job as incomplete.")
+                        )
                         marked_interrupted_no_retry += 1
                     else:
                         assert_valid_job_transition(job.status, "queued")
@@ -1438,6 +1472,9 @@ class BackgroundResearchWorker:
                         "Interrupted during external NVIDIA inference; automatic retry prohibited and grant permanently revoked."
                     )
                     jobs_needing_grant_revocation.append((job.job_id, "interrupted_external_job_recovery"))
+                    jobs_needing_memory_incomplete.append(
+                        (job.job_id, "interrupted", "Crash recovery classified interrupted external job as incomplete.")
+                    )
                     marked_interrupted_no_retry += 1
                     state.interrupted_job_count += 1
                 elif job.recovery_attempts < job.max_local_retries:
@@ -1460,6 +1497,9 @@ class BackgroundResearchWorker:
                     job.retry_eligible = False
                     job.finished_at_utc = now.isoformat()
                     job.error_message = "Marked failed after exhausting local crash-recovery retry limit."
+                    jobs_needing_memory_incomplete.append(
+                        (job.job_id, "failed", "Crash recovery exhausted retry limit; partial records fenced incomplete.")
+                    )
                     exhausted_failed += 1
                     state.failed_job_count += 1
 
@@ -1467,6 +1507,19 @@ class BackgroundResearchWorker:
         revoked_grants = 0
         for jid, rev_reason in jobs_needing_grant_revocation:
             revoked_grants += self.grant_store.revoke_grants_for_job(jid, reason=rev_reason)
+
+        # Finalize incomplete partial memory records idempotently after releasing Level 2 queue lock
+        if jobs_needing_memory_incomplete:
+            mem_store = ResearchMemoryStore(self.storage)
+            for jid, term_st, mem_reason in jobs_needing_memory_incomplete:
+                try:
+                    mem_store.finalize_cycle_memory(
+                        experiment_id=jid,
+                        terminal_status=term_st,
+                        reason=mem_reason,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
         if live_locked_job_id is None:
             active_grant = self.grant_store.get_active_grant()
@@ -1663,9 +1716,26 @@ class BackgroundResearchWorker:
                 msg_dicts,
                 interrupted_agent_role=interrupted_role,
             )
+            planner_snap = (
+                provider.get_cycle_budget_planner().to_dict()
+                if (provider is not None and provider.get_cycle_budget_planner() is not None)
+                else None
+            )
+            schema_rejections = [
+                {
+                    "role": m.get("role"),
+                    "fallback_category": m.get("fallback_category"),
+                    "reason": str(m.get("fallback_reason") or "")[:240],
+                }
+                for m in msg_dicts
+                if (not bool(m.get("schema_validation_passed", True)))
+                or m.get("fallback_category") == "schema_validation_failed"
+            ]
             partial_report_rel = Path("experiments") / f"{job_id}_partial_failure_report.json"
             report_doc = {
                 "incomplete_failed_cycle": True,
+                "research_completeness": "incomplete_failed_cycle",
+                "evidence_digest_version": EVIDENCE_DIGEST_VERSION,
                 "approved_or_validated_strategy": False,
                 "job_id": job_id,
                 "experiment_name": claimed_target.experiment_name,
@@ -1680,6 +1750,8 @@ class BackgroundResearchWorker:
                 "last_agent": last_agent,
                 "completed_agents": comp_roles,
                 "agent_completion_details": comp_details,
+                "schema_rejection_reasons": schema_rejections,
+                "cycle_budget_plan": planner_snap,
                 "request_accounting": request_accounting,
                 "messages": msg_dicts,
                 "stage_transitions": list(local_stage_transitions),
@@ -1687,11 +1759,22 @@ class BackgroundResearchWorker:
                 "diagnostics": extra_diagnostics or {},
                 "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
             }
+            saved_path_str: str | None = None
             try:
                 rp_path = self.storage.atomic_write_json(partial_report_rel, report_doc, overwrite=True)
-                return str(rp_path), comp_roles, comp_details
+                saved_path_str = str(rp_path)
             except Exception:  # noqa: BLE001
-                return None, comp_roles, comp_details
+                saved_path_str = None
+            try:
+                ResearchMemoryStore(self.storage).finalize_cycle_memory(
+                    experiment_id=job_id,
+                    terminal_status=terminal_status,
+                    reason=f"Worker job [{job_id}] terminated with [{terminal_status}]: {failure_reason[:260]}",
+                    authoritative_sources=[saved_path_str] if saved_path_str else [],
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return saved_path_str, comp_roles, comp_details
 
         def _append_transition(job_obj: QueuedResearchJob, stage_name: str, agent_name: str | None = None) -> None:
             entry = {
@@ -2170,10 +2253,30 @@ class BackgroundResearchWorker:
             )
 
             # Check on-disk authoritative status atomically BEFORE saving final completion!
+            schema_rej_completed = [
+                {
+                    "role": m.get("role"),
+                    "fallback_category": m.get("fallback_category"),
+                    "reason": str(m.get("fallback_reason") or "")[:240],
+                }
+                for m in (output.get("messages") or [])
+                if isinstance(m, dict)
+                and (
+                    (not bool(m.get("schema_validation_passed", True)))
+                    or m.get("fallback_category") == "schema_validation_failed"
+                )
+            ]
             proposed_summary = {
                 "experiment_name": claimed_target.experiment_name,
                 "config_fingerprint": recomputed_fp,
                 "grant_id": resolved_grant_id,
+                "evidence_digest_version": output.get("evidence_digest_version", EVIDENCE_DIGEST_VERSION),
+                "cycle_budget_plan": output.get("cycle_budget_plan"),
+                "research_completeness": output.get(
+                    "research_completeness",
+                    "completed_degraded_cycle" if is_degraded else "completed_cycle",
+                ),
+                "schema_rejection_reasons": schema_rej_completed,
                 "cycle_status": output.get("cycle_status", "completed"),
                 "degraded": is_degraded,
                 "degraded_reason": output.get("degraded_reason"),
@@ -2252,6 +2355,14 @@ class BackgroundResearchWorker:
             reservation_id = None
 
             if not completed_applied:
+                try:
+                    ResearchMemoryStore(self.storage).finalize_cycle_memory(
+                        experiment_id=job_id,
+                        terminal_status=final_job.status,
+                        reason=f"Late completion blocked after authoritative terminal status [{final_job.status}].",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
                 # Authoritative terminal state (e.g. cancelled/interrupted) was preserved!
                 # Retain late output only as a separate audit file; NEVER promote to completed!
                 late_audit_path = self.storage.atomic_write_json(
@@ -2504,6 +2615,13 @@ class BackgroundResearchWorker:
                 "last_agent": last_agent,
                 "completed_agents": list(comp_roles),
                 "agent_completion_details": partial_details,
+                "evidence_digest_version": EVIDENCE_DIGEST_VERSION,
+                "research_completeness": "incomplete_failed_cycle",
+                "cycle_budget_plan": (
+                    provider.get_cycle_budget_planner().to_dict()
+                    if (provider is not None and provider.get_cycle_budget_planner() is not None)
+                    else None
+                ),
                 "request_accounting": req_acct,
                 "confirmed_requests_before_failure": req_acct["requests_confirmed_provider_response"],
                 "confirmed_tokens_before_failure": req_acct["confirmed_tokens"],
@@ -2619,7 +2737,17 @@ class BackgroundResearchWorker:
         grant_snap = self.grant_store.snapshot()
         reg_summary = self.registry.summarize()
         lib_report = self.market_library.coverage_report()
-        mem_entries = ResearchMemoryStore(self.storage).read_all()
+        mem_store = ResearchMemoryStore(self.storage)
+        mem_entries = mem_store.read_all()
+        mem_corrections = mem_store.load_corrections()
+        mem_finalizations = mem_store.load_cycle_finalizations()
+
+        incomplete_overlays_by_job: dict[str, int] = {}
+        for corr in mem_corrections:
+            if corr.correction_type == "incomplete_failed_cycle" and corr.target_experiment_id:
+                incomplete_overlays_by_job[corr.target_experiment_id] = (
+                    incomplete_overlays_by_job.get(corr.target_experiment_id, 0) + 1
+                )
 
         counts_by_status: dict[str, int] = {}
         for j in jobs:
@@ -2630,6 +2758,59 @@ class BackgroundResearchWorker:
             holdout_warnings.append(str(ov.get("warning")))
         for short_key in lib_report.get("short_window_under_180d", []):
             holdout_warnings.append(f"Dataset coverage under 180 days: {short_key} (insufficient for multi-year claims).")
+
+        enriched_recent_jobs: list[dict[str, Any]] = []
+        for j in reversed(jobs[-15:]):
+            jd = asdict(j)
+            rs = jd.get("result_summary") if isinstance(jd.get("result_summary"), dict) else {}
+            pe = jd.get("partial_evidence") if isinstance(jd.get("partial_evidence"), dict) else {}
+            fin = mem_finalizations.get(j.job_id) or {}
+            if j.status == "completed":
+                completeness = rs.get("research_completeness") or "completed_cycle"
+            elif j.status == "completed_degraded":
+                completeness = rs.get("research_completeness") or "completed_degraded_cycle"
+            elif j.status in ("failed", "budget_exhausted", "interrupted", "cancelled"):
+                completeness = fin.get("research_completeness") or pe.get("research_completeness") or "incomplete_failed_cycle"
+            elif j.status in ("running", "validating"):
+                completeness = "provisional_in_progress"
+            else:
+                completeness = "queued_pending"
+
+            schema_rejections = rs.get("schema_rejection_reasons") or pe.get("schema_rejection_reasons")
+            if schema_rejections is None and isinstance(pe.get("partial_report_path"), str):
+                try:
+                    prp = self.storage.resolve_safe_path(pe["partial_report_path"])
+                    if prp.is_file():
+                        pdoc = json.loads(prp.read_text(encoding="utf-8"))
+                        schema_rejections = pdoc.get("schema_rejection_reasons") or [
+                            {
+                                "role": m.get("role"),
+                                "fallback_category": m.get("fallback_category"),
+                                "reason": str(m.get("fallback_reason") or "")[:240],
+                            }
+                            for m in (pdoc.get("messages") or [])
+                            if isinstance(m, dict)
+                            and (
+                                (not bool(m.get("schema_validation_passed", True)))
+                                or m.get("fallback_category") == "schema_validation_failed"
+                            )
+                        ]
+                except Exception:  # noqa: BLE001
+                    schema_rejections = []
+
+            jd["evidence_digest_version"] = (
+                rs.get("evidence_digest_version") or pe.get("evidence_digest_version")
+            )
+            jd["cycle_budget_plan"] = rs.get("cycle_budget_plan") or pe.get("cycle_budget_plan")
+            jd["research_completeness"] = completeness
+            jd["partial_cycle_memory_overlays_count"] = incomplete_overlays_by_job.get(j.job_id, 0)
+            jd["partial_cycle_memory_classification"] = (
+                "incomplete_failed_cycle (retrieval_eligible=false)"
+                if incomplete_overlays_by_job.get(j.job_id, 0) > 0
+                else (fin.get("final_state") or "standard")
+            )
+            jd["schema_rejection_reasons"] = schema_rejections or []
+            enriched_recent_jobs.append(jd)
 
         return {
             "state": asdict(state),
@@ -2648,10 +2829,37 @@ class BackgroundResearchWorker:
             "interrupted_count": counts_by_status.get("interrupted", 0),
             "budget_exhausted_count": counts_by_status.get("budget_exhausted", 0),
             "counts_by_status": counts_by_status,
-            "recent_jobs": [asdict(j) for j in reversed(jobs[-15:])],
+            "recent_jobs": enriched_recent_jobs,
             "budget": budget_snap,
             "memory_growth": {
                 "total_memory_entries": len(mem_entries),
+                "total_correction_overlays": len(mem_corrections),
+                "incomplete_failed_cycle_overlays": sum(
+                    1 for c in mem_corrections if c.correction_type == "incomplete_failed_cycle"
+                ),
+                "ineligible_memory_entries": len(
+                    {c.target_entry_id for c in mem_corrections if not c.retrieval_eligible}
+                ),
+                "finalized_incomplete_cycles": sum(
+                    1 for f in mem_finalizations.values() if f.get("final_state") == "finalized_incomplete"
+                ),
+                "evidence_digest_version": EVIDENCE_DIGEST_VERSION,
+                "cycle_budget_targets": {
+                    "cycle_cap_tokens": 12000,
+                    "nominal_target_input_tokens": NOMINAL_TARGET_INPUT_TOTAL,
+                    "nominal_target_completion_tokens": NOMINAL_TARGET_COMPLETION_TOTAL,
+                    "nominal_target_total_tokens": NOMINAL_TARGET_CYCLE_TOTAL,
+                    "nominal_safety_margin_tokens": 12000 - NOMINAL_TARGET_CYCLE_TOTAL,
+                    "agents": [
+                        {
+                            "role": r,
+                            "target_input": DEFAULT_AGENT_BUDGET_TARGETS[r].target_input_tokens,
+                            "target_completion": DEFAULT_AGENT_BUDGET_TARGETS[r].target_completion_tokens,
+                            "max_completion_cap": DEFAULT_AGENT_BUDGET_TARGETS[r].default_max_completion_tokens,
+                        }
+                        for r in AGENT_SEQUENCE
+                    ],
+                },
                 "registry_records": reg_summary["total_records"],
                 "pending_proposals": reg_summary["pending_proposals_count"],
             },

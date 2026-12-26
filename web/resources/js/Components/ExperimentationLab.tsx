@@ -75,6 +75,56 @@ export interface ProviderComparisonBucket {
     mean_oos_net_profit: number | null;
 }
 
+export interface CycleBudgetAgentRow {
+    role: string;
+    round_number: number;
+    target_input_tokens: number;
+    target_completion_tokens: number;
+    min_completion_tokens: number;
+    max_completion_cap: number;
+    serialized_prompt_chars?: number | null;
+    estimated_input_tokens?: number | null;
+    completion_allowance?: number | null;
+    conservative_reservation?: number | null;
+    downstream_protected_floor?: number | null;
+    actual_prompt_tokens?: number | null;
+    actual_completion_tokens?: number | null;
+    actual_total_tokens?: number | null;
+    actual_tokens_authoritative?: boolean | null;
+    unused_released_tokens?: number | null;
+    remaining_after_call?: number | null;
+    status: string;
+    schema_rejection_reason?: string | null;
+    fallback_category?: string | null;
+}
+
+export interface CycleBudgetPlan {
+    planner_version?: string;
+    cycle_token_budget: number;
+    cycle_request_budget?: number;
+    effective_starting_budget?: number;
+    strict_coordinator_protection?: boolean;
+    pre_cycle_feasible?: boolean;
+    nominal_target_input_tokens?: number;
+    nominal_target_completion_tokens?: number;
+    nominal_target_total_tokens?: number;
+    nominal_safety_margin_tokens?: number;
+    estimated_input_tokens_so_far?: number;
+    confirmed_tokens_used?: number;
+    unused_reserved_tokens_released?: number;
+    remaining_cycle_tokens: number;
+    coordinator_budget?: {
+        coordinator_capacity_available: boolean;
+        status: string;
+        coordinator_min_required_tokens: number;
+        coordinator_target_tokens?: number;
+        remaining_cycle_tokens: number;
+    };
+    budget_exhausted_reason?: string | null;
+    estimation_disclaimer?: string;
+    agents: CycleBudgetAgentRow[];
+}
+
 export interface LabAndWorkerState {
     default_provider: string;
     nvidia_nim: {
@@ -204,6 +254,10 @@ export interface LabAndWorkerState {
             result_summary?: {
                 cycle_status?: string;
                 research_status?: string;
+                research_completeness?: string;
+                evidence_digest_version?: string | null;
+                cycle_budget_plan?: CycleBudgetPlan | null;
+                schema_rejection_reasons?: Array<{ role?: string; fallback_category?: string; reason?: string }>;
                 net_profit?: number;
                 max_drawdown_pct?: number;
                 trade_count?: number;
@@ -217,6 +271,12 @@ export interface LabAndWorkerState {
                 } | null;
                 api_usage?: { requests_used?: number; tokens_used?: number } | null;
             } | null;
+            evidence_digest_version?: string | null;
+            cycle_budget_plan?: CycleBudgetPlan | null;
+            research_completeness?: string | null;
+            partial_cycle_memory_overlays_count?: number;
+            partial_cycle_memory_classification?: string | null;
+            schema_rejection_reasons?: Array<{ role?: string; fallback_category?: string; reason?: string }>;
             completed_agents?: string[];
             current_stage?: string | null;
             status: string;
@@ -325,8 +385,26 @@ export interface LabAndWorkerState {
         };
         memory_growth?: {
             total_memory_entries: number;
+            total_correction_overlays?: number;
+            incomplete_failed_cycle_overlays?: number;
+            ineligible_memory_entries?: number;
+            finalized_incomplete_cycles?: number;
+            evidence_digest_version?: string;
+            cycle_budget_targets?: {
+                cycle_cap_tokens: number;
+                nominal_target_input_tokens: number;
+                nominal_target_completion_tokens: number;
+                nominal_target_total_tokens: number;
+                nominal_safety_margin_tokens: number;
+                agents: Array<{
+                    role: string;
+                    target_input: number;
+                    target_completion: number;
+                    max_completion_cap: number;
+                }>;
+            };
             registry_records: number;
-            holdout_inspections: number;
+            holdout_inspections?: number;
             pending_proposals: number;
         };
         failure_categories?: Record<string, number>;
@@ -397,6 +475,8 @@ interface AgentMessageRecord {
     prompt_tokens?: number;
     completion_tokens?: number;
     tokens_used: number;
+    evidence_digest_version?: string | null;
+    evidence_digest_id?: string | null;
     round_number: number;
     structured_payload: Record<string, unknown>;
     uncertainty_notes: string[];
@@ -412,6 +492,14 @@ interface LabReportDetail {
     budget_violation_detected?: boolean;
     hard_budget_maintained?: boolean;
     parameters_pinned?: boolean;
+    evidence_digest_version?: string | null;
+    cycle_budget_plan?: CycleBudgetPlan | null;
+    research_completeness?: string | null;
+    memory_completeness?: {
+        final_state?: string;
+        research_completeness?: string;
+        overlays_created?: number;
+    } | null;
     evidence_contradiction_count?: number;
     evidence_validation_summary?: {
         status?: string;
@@ -445,6 +533,14 @@ interface LabReportDetail {
     latest_run_uuid: string | null;
     lab_report: {
         requested_provider?: string;
+        evidence_digest_version?: string | null;
+        cycle_budget_plan?: CycleBudgetPlan | null;
+        research_completeness?: string | null;
+        memory_completeness?: {
+            final_state?: string;
+            research_completeness?: string;
+            overlays_created?: number;
+        } | null;
         cycle_status?: string;
         degraded?: boolean;
         degraded_reason?: string | null;
@@ -1104,6 +1200,10 @@ export function ExperimentationLab({
                         const hoExp = inspectedLab.holdout_exposure ?? inspectedLab.lab_report?.holdout_exposure;
                         const warnings = inspectedLab.research_integrity_warnings ?? inspectedLab.lab_report?.research_integrity_warnings ?? [];
                         const usageObj = inspectedLab.lab_report?.api_usage;
+                        const digestVer = inspectedLab.evidence_digest_version ?? inspectedLab.lab_report?.evidence_digest_version;
+                        const budgetPlan = inspectedLab.cycle_budget_plan ?? inspectedLab.lab_report?.cycle_budget_plan;
+                        const completeness = inspectedLab.research_completeness ?? inspectedLab.lab_report?.research_completeness;
+                        const memComp = inspectedLab.memory_completeness ?? inspectedLab.lab_report?.memory_completeness;
                         const totalAgents = execSum?.total_agents ?? inspectedLab.lab_report?.messages?.length ?? 0;
                         const realNimCount = execSum?.real_nvidia_count ?? 0;
                         const fbCount = execSum?.deterministic_fallback_count ?? 0;
@@ -1188,15 +1288,89 @@ export function ExperimentationLab({
                                         </div>
                                     </div>
                                     <div className="rounded border border-slate-800 bg-slate-900/80 p-2">
-                                        <div className="text-slate-500">Prior Memory Filter</div>
+                                        <div className="text-slate-500">Prior Memory Filter &amp; Digest</div>
                                         <div className="text-slate-200">
                                             {memAudit
-                                                ? `${memAudit.retrieved_count ?? 0} retrieved · ${memAudit.excluded_total_count ?? 0} excluded`
-                                                : 'Not recorded (pre-V1.3.2)'}
+                                                ? `${memAudit.retrieved_count ?? 0} ret · ${memAudit.excluded_total_count ?? 0} excl`
+                                                : 'Not recorded'}
+                                            {digestVer ? ` · ${digestVer}` : ''}
+                                            {completeness ? ` · ${completeness}` : ''}
+                                            {memComp?.final_state ? ` (${memComp.final_state})` : ''}
                                         </div>
                                     </div>
                                 </div>
                             ) : null}
+
+                            {budgetPlan && budgetPlan.agents && budgetPlan.agents.length > 0 && (
+                                <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3 space-y-2 text-[11px] font-mono">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="font-sans text-xs font-semibold text-cyan-300">
+                                            Cycle Token Budget Allocation ({budgetPlan.planner_version ?? 'v1.5.2'})
+                                            {digestVer ? ` · Digest ${digestVer}` : ''}
+                                        </span>
+                                        <span className="text-slate-300">
+                                            Remaining: {budgetPlan.remaining_cycle_tokens.toLocaleString()} / {budgetPlan.cycle_token_budget.toLocaleString()} tok ·{' '}
+                                            Coordinator:{' '}
+                                            <span
+                                                className={
+                                                    budgetPlan.coordinator_budget?.coordinator_capacity_available
+                                                        ? 'text-emerald-300'
+                                                        : 'text-rose-300'
+                                                }
+                                            >
+                                                {budgetPlan.coordinator_budget?.status ?? 'unknown'}
+                                            </span>{' '}
+                                            (floor {budgetPlan.coordinator_budget?.coordinator_min_required_tokens ?? 0})
+                                        </span>
+                                    </div>
+                                    <p className="font-sans text-[10px] text-slate-400">
+                                        Estimates (Est. Input / Allowance) are conservative pre-call reservations and are explicitly separated from Confirmed Actual provider token counts.
+                                    </p>
+                                    <div className="overflow-x-auto">
+                                        <table className="w-full text-left text-[10px]">
+                                            <thead className="border-b border-slate-800 text-slate-400">
+                                                <tr>
+                                                    <th className="py-1 pr-2">Agent</th>
+                                                    <th className="py-1 pr-2">Est. Input (Est.)</th>
+                                                    <th className="py-1 pr-2">Comp. Allowance</th>
+                                                    <th className="py-1 pr-2">Confirmed Actual (In/Out/Tot)</th>
+                                                    <th className="py-1 pr-2">Rem. After</th>
+                                                    <th className="py-1">Status / Schema Note</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-800/60">
+                                                {budgetPlan.agents.map((row, rIdx) => (
+                                                    <tr key={`${row.role}-${row.round_number}-${rIdx}`}>
+                                                        <td className="py-1 pr-2 text-slate-200">{row.role}</td>
+                                                        <td className="py-1 pr-2 text-amber-200">
+                                                            {row.estimated_input_tokens ?? `~${row.target_input_tokens}`}
+                                                        </td>
+                                                        <td className="py-1 pr-2 text-cyan-200">
+                                                            {row.completion_allowance ?? row.max_completion_cap}
+                                                        </td>
+                                                        <td className="py-1 pr-2 text-emerald-200">
+                                                            {row.actual_total_tokens !== null && row.actual_total_tokens !== undefined
+                                                                ? `${row.actual_prompt_tokens ?? 0}/${row.actual_completion_tokens ?? 0}/${row.actual_total_tokens}`
+                                                                : 'Not confirmed'}
+                                                        </td>
+                                                        <td className="py-1 pr-2 text-slate-300">
+                                                            {row.remaining_after_call !== null && row.remaining_after_call !== undefined
+                                                                ? row.remaining_after_call.toLocaleString()
+                                                                : '—'}
+                                                        </td>
+                                                        <td className="py-1 text-slate-300">
+                                                            {row.status}
+                                                            {row.schema_rejection_reason ? (
+                                                                <span className="ml-1 text-rose-300">· {row.schema_rejection_reason.slice(0, 90)}</span>
+                                                            ) : null}
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            )}
 
                             <p className="text-[11px] text-slate-400">
                                 Scientific notice: Transport completion (HTTP 200 / schema pass) is independent from analytical validity and NEVER implies strategy profitability or future edge.

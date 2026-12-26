@@ -34,6 +34,7 @@ from agents.budget_ledger import (
     EmergencyStopActiveError,
     SharedBudgetLedger,
 )
+from agents.budget_planner import CycleTokenBudgetPlanner
 from agents.external_grants import ExternalGrantError, ExternalGrantStore
 from agents.schemas import AgentExecutionOutcome, ExternalRequestState
 from engine.storage import ResearchStorage
@@ -649,6 +650,7 @@ class NvidiaNimProvider:
         self._grant_job_id = grant_job_id
         self._grant_config_fingerprint = grant_config_fingerprint
         self._grant_dataset_sha256 = grant_dataset_sha256
+        self._cycle_budget_planner: CycleTokenBudgetPlanner | None = None
         self._last_request_monotonic: float = 0.0
         self._cycle_deadline_monotonic: float | None = (
             time.monotonic() + float(self.config.experiment_deadline_seconds)
@@ -669,6 +671,13 @@ class NvidiaNimProvider:
             self._cycle_deadline_monotonic = None
         else:
             self._cycle_deadline_monotonic = time.monotonic() + float(deadline_seconds)
+
+    def set_cycle_budget_planner(self, planner: CycleTokenBudgetPlanner | None) -> None:
+        """Attach or clear a deterministic V1.5.2 cycle-wide adaptive token budget planner."""
+        self._cycle_budget_planner = planner
+
+    def get_cycle_budget_planner(self) -> CycleTokenBudgetPlanner | None:
+        return self._cycle_budget_planner
 
     def remaining_deadline_seconds(self) -> float | None:
         if self._cycle_deadline_monotonic is None:
@@ -814,6 +823,8 @@ class NvidiaNimProvider:
         requested_max_tokens: int,
         min_completion_tokens: int | None = None,
         model: str | None = None,
+        agent_role: str | None = None,
+        round_number: int = 1,
     ) -> tuple[int, int, int]:
         """Hard pre-call token-budget reservation with fail-closed ledger, emergency-stop, and grant enforcement.
 
@@ -892,6 +903,7 @@ class NvidiaNimProvider:
         # If a single-job external grant is bound, also bound completion allowance by remaining grant tokens
         # and strictly validate the grant immediately before dispatching ANY external request (Checkpoint 5).
         target_model = (model or self.config.model).strip()
+        grant_remaining_tokens: int | None = None
         if self._grant_store is not None or self._grant_id is not None:
             if self._grant_store is None:
                 raise ExternalGrantError("grant_id configured without ExternalGrantStore; failing closed.")
@@ -913,17 +925,40 @@ class NvidiaNimProvider:
             requested_max_tokens,
             min_completion_tokens if min_completion_tokens is not None else self.config.min_completion_tokens,
         )
-        available_for_completion = remaining - est_prompt
-        if available_for_completion < min_comp:
-            if self._grant_store is not None and self._grant_id is not None:
-                self._grant_store.revoke_grant(self._grant_id, reason="grant_or_cycle_token_budget_exhausted")
-            raise ProviderBudgetExhaustedError(
-                f"Insufficient remaining token budget ({remaining} remaining; need >= {est_prompt} est. prompt + "
-                f"{min_comp} min completion tokens = {est_prompt + min_comp})."
-            )
 
-        effective_max_tokens = min(int(requested_max_tokens), int(available_for_completion))
-        reserved_total = est_prompt + effective_max_tokens
+        # V1.5.2 Cycle-Wide Adaptive Token Budget Planner (preserves downstream/Coordinator capacity!)
+        if self._cycle_budget_planner is not None and agent_role is not None:
+            decision = self._cycle_budget_planner.allocate_for_agent(
+                role=agent_role,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                current_cycle_tokens_used=self.budget.tokens_used,
+                current_daily_remaining_tokens=remaining_daily,
+                current_grant_remaining_tokens=grant_remaining_tokens,
+                round_number=round_number,
+            )
+            if not decision.allowed:
+                if self._grant_store is not None and self._grant_id is not None:
+                    self._grant_store.revoke_grant(self._grant_id, reason="grant_or_cycle_token_budget_exhausted")
+                raise ProviderBudgetExhaustedError(
+                    decision.reason
+                    or f"Cycle budget planner rejected [{agent_role}] to protect remaining cycle/Coordinator capacity."
+                )
+            est_prompt = decision.estimated_input_tokens
+            effective_max_tokens = min(int(requested_max_tokens), int(decision.completion_allowance))
+            reserved_total = est_input_res = est_prompt + effective_max_tokens
+            _ = est_input_res
+        else:
+            available_for_completion = remaining - est_prompt
+            if available_for_completion < min_comp:
+                if self._grant_store is not None and self._grant_id is not None:
+                    self._grant_store.revoke_grant(self._grant_id, reason="grant_or_cycle_token_budget_exhausted")
+                raise ProviderBudgetExhaustedError(
+                    f"Insufficient remaining token budget ({remaining} remaining; need >= {est_prompt} est. prompt + "
+                    f"{min_comp} min completion tokens = {est_prompt + min_comp})."
+                )
+            effective_max_tokens = min(int(requested_max_tokens), int(available_for_completion))
+            reserved_total = est_prompt + effective_max_tokens
 
         if self._grant_store is not None and self._grant_id is not None:
             self._grant_store.validate_grant(
@@ -951,6 +986,8 @@ class NvidiaNimProvider:
         max_attempts_override: int | None = None,
         apply_reasoning_control: bool = False,
         min_completion_tokens: int | None = None,
+        agent_role: str | None = None,
+        round_number: int = 1,
     ) -> tuple[str, NimUsageRecord]:
         api_key = self._api_key()
         if api_key is None:
@@ -962,6 +999,8 @@ class NvidiaNimProvider:
             requested_max_tokens=max_tokens,
             min_completion_tokens=min_completion_tokens,
             model=model,
+            agent_role=agent_role,
+            round_number=round_number,
         )
 
         remaining_deadline = self.remaining_deadline_seconds()
@@ -1808,6 +1847,8 @@ class NvidiaNimProvider:
         fallback_fn: Callable[[], dict[str, Any]],
         model_override: str | None = None,
         allow_fallback: bool = True,
+        agent_role: str | None = None,
+        round_number: int = 1,
     ) -> StructuredCompletionOutcome:
         """Execute either local deterministic logic OR validated NVIDIA NIM inference with honest fallback."""
         req = "nvidia_nim" if requested_provider == "nvidia_nim" else "local_deterministic"
@@ -1817,6 +1858,38 @@ class NvidiaNimProvider:
             t0 = time.monotonic()
             local_data = fallback_fn()
             validated = schema_cls(**local_data).model_dump()
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                minimized_local = redact_outbound_payload(context_payload)
+                compact_schema_local, length_hints_local = _compact_json_schema(schema_cls)
+                schema_json_local = json.dumps(compact_schema_local, sort_keys=True, separators=(",", ":"))
+                bounds_line_local = (
+                    f"Hard character limits (stay comfortably below each cap): {'; '.join(length_hints_local)}.\n"
+                    if length_hints_local
+                    else ""
+                )
+                local_user_prompt = (
+                    "Output ONLY valid JSON matching SCHEMA (no fences/preamble), staying under every length cap.\n"
+                    f"{bounds_line_local}"
+                    f"SCHEMA:{schema_json_local}\n"
+                    f"CONTEXT:{json.dumps(minimized_local, sort_keys=True, separators=(',', ':'), default=str)}"
+                )
+                self._cycle_budget_planner.allocate_for_agent(
+                    role=agent_role,
+                    system_prompt=system_prompt,
+                    user_prompt=local_user_prompt,
+                    current_cycle_tokens_used=0,
+                    round_number=round_number,
+                )
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=0,
+                    actual_completion_tokens=0,
+                    actual_total_tokens=0,
+                    tokens_authoritative=True,
+                    current_cycle_tokens_used=0,
+                    status="completed",
+                )
             return StructuredCompletionOutcome(
                 payload=validated,
                 requested_provider="local_deterministic",
@@ -1881,8 +1954,7 @@ class NvidiaNimProvider:
             else ""
         )
         user_prompt = (
-            "Output ONLY a compact, valid flat JSON object (NOT the schema, no markdown fences, no preamble). "
-            "Satisfy every required key, type, exact enum, and length bound in SCHEMA concisely.\n"
+            "Output ONLY valid JSON matching SCHEMA (no fences/preamble), staying under every length cap.\n"
             f"{bounds_line}"
             f"SCHEMA:{schema_json}\n"
             f"CONTEXT:{json.dumps(minimized, sort_keys=True, separators=(',', ':'), default=str)}"
@@ -1899,6 +1971,8 @@ class NvidiaNimProvider:
                 max_tokens=self.config.max_completion_tokens,
                 apply_reasoning_control=True,
                 min_completion_tokens=self.config.min_completion_tokens,
+                agent_role=agent_role,
+                round_number=round_number,
             )
 
             # If a single-job grant was revoked due to provider overshoot, terminate immediately!
@@ -1907,6 +1981,18 @@ class NvidiaNimProvider:
                 and self._grant_store is not None
                 and self._grant_id is not None
             ):
+                if self._cycle_budget_planner is not None and agent_role is not None:
+                    self._cycle_budget_planner.reconcile_agent_outcome(
+                        role=agent_role,
+                        round_number=round_number,
+                        actual_prompt_tokens=rec.prompt_tokens,
+                        actual_completion_tokens=rec.completion_tokens,
+                        actual_total_tokens=rec.total_tokens,
+                        tokens_authoritative=not rec.tokens_estimated,
+                        current_cycle_tokens_used=self.budget.tokens_used,
+                        status="rejected_budget_exhausted",
+                        fallback_category="budget_overshoot",
+                    )
                 raise ExternalGrantRevokedAfterDispatchError(
                     f"Single-job grant [{self._grant_id}] revoked after provider token overshoot on [{rec.request_id}]; terminating cycle immediately.",
                     grant_id=self._grant_id,
@@ -1920,6 +2006,19 @@ class NvidiaNimProvider:
             if rec.finish_reason == "length":
                 self.budget.truncated_output_count += 1
                 self.budget.invalid_output_count += 1
+                if self._cycle_budget_planner is not None and agent_role is not None:
+                    self._cycle_budget_planner.reconcile_agent_outcome(
+                        role=agent_role,
+                        round_number=round_number,
+                        actual_prompt_tokens=rec.prompt_tokens,
+                        actual_completion_tokens=rec.completion_tokens,
+                        actual_total_tokens=rec.total_tokens,
+                        tokens_authoritative=not rec.tokens_estimated,
+                        current_cycle_tokens_used=self.budget.tokens_used,
+                        status="fallback",
+                        schema_rejection_reason="output_truncated_max_tokens (finish_reason='length')",
+                        fallback_category="output_truncated_max_tokens",
+                    )
                 return self._run_fallback_or_no_output(
                     schema_cls=schema_cls,
                     fallback_fn=fallback_fn,
@@ -1946,6 +2045,17 @@ class NvidiaNimProvider:
             parsed = _extract_json_object(raw_content)
             # Strict validation — NEVER silently truncate fields or fabricate missing keys!
             validated = schema_cls(**parsed).model_dump()
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=rec.prompt_tokens,
+                    actual_completion_tokens=rec.completion_tokens,
+                    actual_total_tokens=rec.total_tokens,
+                    tokens_authoritative=not rec.tokens_estimated,
+                    current_cycle_tokens_used=self.budget.tokens_used,
+                    status="completed",
+                )
             return StructuredCompletionOutcome(
                 payload=validated,
                 requested_provider="nvidia_nim",
@@ -1974,6 +2084,20 @@ class NvidiaNimProvider:
                 if rec is not None
                 else round((time.monotonic() - attempt_t0) * 1000.0, 2)
             )
+            schema_err_clean = sanitize_error_text(str(exc))
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=rec.prompt_tokens if rec is not None else 0,
+                    actual_completion_tokens=rec.completion_tokens if rec is not None else 0,
+                    actual_total_tokens=rec.total_tokens if rec is not None else 0,
+                    tokens_authoritative=(not rec.tokens_estimated) if rec is not None else True,
+                    current_cycle_tokens_used=self.budget.tokens_used,
+                    status="fallback",
+                    schema_rejection_reason=schema_err_clean[:240],
+                    fallback_category="schema_validation_failed",
+                )
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
                 fallback_fn=fallback_fn,
@@ -1981,7 +2105,7 @@ class NvidiaNimProvider:
                 target_model=target_model,
                 model_used_on_failure=rec.model if rec is not None else "local-deterministic-v1",
                 fallback_category="schema_validation_failed",
-                fallback_reason=f"Invalid NVIDIA structured output rejected by schema guard: {sanitize_error_text(str(exc))}",
+                fallback_reason=f"Invalid NVIDIA structured output rejected by schema guard: {schema_err_clean}",
                 actual_latency_ms=actual_latency,
                 finish_reason=rec.finish_reason if rec is not None else None,
                 reserved_tokens=rec.reserved_tokens if rec is not None else self.budget.reserved_tokens_last_call,

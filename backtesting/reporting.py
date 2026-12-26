@@ -365,7 +365,8 @@ def build_multi_year_report(
             "Simulated results incorporate recorded MT5 bar spread (with configured instrument fallback on "
             "zero-spread bars), configured slippage per side, and a simulated round-turn commission assumption "
             f"(${float((combined_result.cost_assumptions or {}).get('commission_per_lot_round_turn', 7.0)):.2f}/lot — NOT verified live "
-            "broker pricing). Overnight swap/rollover financing charges, broker margin calls/requirements, "
-            "order-book depth/liquidity impact, and partial fills are NOT modeled."
+            "broker pricing). Overnight swap/rollover financing charges (whose magnitude and direction — positive "
+            "carry or negative financing cost — depend on broker rates and position side and have NOT been modeled), "
+            "broker margin calls/requirements, order-book depth/liquidity impact, and partial fills are NOT modeled."
         ),
     }

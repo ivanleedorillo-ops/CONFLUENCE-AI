@@ -494,6 +494,26 @@ export function BackgroundResearchControlCenter({
                             </span>
                         </div>
                         <div className="flex justify-between">
+                            <span className="text-slate-400">Overlays (Incomplete-Cycle)</span>
+                            <span className="text-amber-300">
+                                {memGrowth?.total_correction_overlays ?? 0} ({memGrowth?.incomplete_failed_cycle_overlays ?? 0} partial)
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Evidence Digest Protocol</span>
+                            <span className="text-cyan-200">{memGrowth?.evidence_digest_version ?? 'cep_v1.5.2'}</span>
+                        </div>
+                        {memGrowth?.cycle_budget_targets && (
+                            <div className="flex justify-between">
+                                <span className="text-slate-400">5-Agent Cycle Target (Est.)</span>
+                                <span className="text-slate-200">
+                                    {memGrowth.cycle_budget_targets.nominal_target_total_tokens.toLocaleString()} /{' '}
+                                    {memGrowth.cycle_budget_targets.cycle_cap_tokens.toLocaleString()} tok (+
+                                    {memGrowth.cycle_budget_targets.nominal_safety_margin_tokens.toLocaleString()} margin)
+                                </span>
+                            </div>
+                        )}
+                        <div className="flex justify-between">
                             <span className="text-slate-400">Pending Follow-Up Proposals</span>
                             <span className="text-slate-200">{memGrowth?.pending_proposals ?? 0}</span>
                         </div>
@@ -682,6 +702,33 @@ export function BackgroundResearchControlCenter({
                                         )}
                                         {j.error_message && (
                                             <div className="text-[11px] text-amber-300">{j.error_message}</div>
+                                        )}
+                                        <div className="text-[10px] font-mono text-slate-400">
+                                            completeness={j.research_completeness ?? j.status}
+                                            {j.evidence_digest_version ? ` · digest=${j.evidence_digest_version}` : ''}
+                                            {j.partial_cycle_memory_classification
+                                                ? ` · memory=${j.partial_cycle_memory_classification}`
+                                                : ''}
+                                            {j.partial_cycle_memory_overlays_count
+                                                ? ` (${j.partial_cycle_memory_overlays_count} overlay(s))`
+                                                : ''}
+                                        </div>
+                                        {j.cycle_budget_plan && (
+                                            <div className="text-[10px] font-mono text-cyan-300/90">
+                                                cycle_budget: confirmed={(j.cycle_budget_plan.confirmed_tokens_used ?? 0).toLocaleString()} /{' '}
+                                                {j.cycle_budget_plan.cycle_token_budget.toLocaleString()} tok · rem=
+                                                {j.cycle_budget_plan.remaining_cycle_tokens.toLocaleString()} · est_in=
+                                                {(j.cycle_budget_plan.estimated_input_tokens_so_far ?? 0).toLocaleString()} (est) ·
+                                                coord={j.cycle_budget_plan.coordinator_budget?.status ?? 'unknown'}
+                                            </div>
+                                        )}
+                                        {j.schema_rejection_reasons && j.schema_rejection_reasons.length > 0 && (
+                                            <div className="text-[10px] font-mono text-rose-300">
+                                                schema_rejection:{' '}
+                                                {j.schema_rejection_reasons
+                                                    .map((r) => `${r.role ?? 'agent'} (${r.reason?.slice(0, 100) ?? r.fallback_category})`)
+                                                    .join(' | ')}
+                                            </div>
                                         )}
                                         {j.late_arrival_audit && j.late_arrival_audit.length > 0 && (
                                             <div className="text-[10px] font-mono text-cyan-300">

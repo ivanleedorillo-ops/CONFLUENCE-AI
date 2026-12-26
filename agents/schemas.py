@@ -44,6 +44,20 @@ EvaluationMode = Literal[
     "research_60_20_20",
     "chronological_pre_exposure_60_20_20",
 ]
+CycleFinalizationState = Literal[
+    "provisional",
+    "finalized_completed",
+    "finalized_completed_degraded",
+    "finalized_incomplete",
+    "legacy_untracked",
+]
+ResearchCompletenessStatus = Literal[
+    "provisional_in_progress",
+    "completed_cycle",
+    "completed_degraded_cycle",
+    "incomplete_failed_cycle",
+    "legacy_unclassified",
+]
 AutocorrDirection = Literal["positive", "negative", "near_zero"]
 ProfitabilityStatus = Literal["profitable", "unprofitable", "flat"]
 BenchmarkComparisonStatus = Literal[
@@ -191,6 +205,8 @@ class AgentMessage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     tokens_used: int = 0
+    evidence_digest_version: str | None = None
+    evidence_digest_id: str | None = None
     disclaimer: str = (
         "Agent output represents a research hypothesis or analytical review — never a verified guarantee of future market returns."
     )
@@ -225,6 +241,7 @@ class ResearchMemoryEntry(BaseModel):
     symbol: str | None = None
     timeframe: str | None = None
     experiment_id: str | None = None
+    cycle_id: str | None = None
     job_id: str | None = None
     hypothesis_id: str | None = None
     summary: str
@@ -248,6 +265,8 @@ class ResearchMemoryEntry(BaseModel):
     fallback_category: str | None = None
     fallback_reason: str | None = None
     cycle_status: CycleHealthStatus = "completed"
+    cycle_finalization_state: CycleFinalizationState = "legacy_untracked"
+    research_completeness: ResearchCompletenessStatus = "legacy_unclassified"
     degraded: bool = False
     latency_ms: float = 0.0
     reserved_tokens: int = 0

@@ -11,6 +11,7 @@ Workflow order (Phase B3):
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import math
 import time
@@ -21,6 +22,16 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
+from agents.budget_ledger import BudgetLimitExceededError, EmergencyStopActiveError
+from agents.budget_planner import CycleTokenBudgetPlanner, NOMINAL_TARGET_CYCLE_TOTAL
+from agents.evidence_digest import (
+    EVIDENCE_DIGEST_VERSION,
+    build_backtest_reviewer_digest,
+    build_market_analyst_digest,
+    build_research_coordinator_digest,
+    build_risk_analyst_digest,
+    build_strategy_researcher_digest,
+)
 from agents.evidence_guard import (
     DeterministicEvidenceGuard,
     build_backtest_evidence_facts,
@@ -29,7 +40,11 @@ from agents.evidence_guard import (
     build_spread_and_cost_context,
 )
 from agents.memory import ResearchMemoryStore
-from agents.providers.nvidia_nim import ExperimentDeadlineExceededError, NvidiaNimProvider
+from agents.providers.nvidia_nim import (
+    ExperimentDeadlineExceededError,
+    ExternalGrantRevokedAfterDispatchError,
+    NvidiaNimProvider,
+)
 from agents.research_registry import ResearchRegistryStore
 from agents.schemas import (
     AgentMessage,
@@ -134,22 +149,56 @@ def _sanitize_strategy_params(strategy_name: str, proposed: dict[str, Any]) -> d
         return dict(create_strategy(strategy_name, {}).params)
 
 
+def _call_structured_compat(
+    nim: NvidiaNimProvider,
+    *,
+    requested_provider: str,
+    system_prompt: str,
+    context_payload: dict[str, Any],
+    schema_cls: Any,
+    fallback_fn: Callable[[], dict[str, Any]],
+    model_override: str | None = None,
+    agent_role: str | None = None,
+    round_number: int = 1,
+) -> Any:
+    """Invoke nim.complete_structured, forwarding agent_role/round_number only when accepted by provider/mocks."""
+    kwargs: dict[str, Any] = {
+        "requested_provider": requested_provider,
+        "system_prompt": system_prompt,
+        "context_payload": context_payload,
+        "schema_cls": schema_cls,
+        "fallback_fn": fallback_fn,
+        "model_override": model_override,
+    }
+    try:
+        sig = inspect.signature(nim.complete_structured)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_var_kw or "agent_role" in params:
+            kwargs["agent_role"] = agent_role
+        if accepts_var_kw or "round_number" in params:
+            kwargs["round_number"] = round_number
+    except (TypeError, ValueError):
+        pass
+    return nim.complete_structured(**kwargs)
+
+
 class MarketAnalystAgent:
     """Agent 1: Inspects historical OHLCV statistics and produces falsifiable hypotheses."""
 
     name = "market-analyst-agent"
     role = "market_analyst"
     SYSTEM_PROMPT = (
-        "You are Agent 1 (Market Analyst) in CONFLUENCE AI, a historical market research platform. "
-        "Analyze ONLY the authoritative historical statistics and execution_cost_context provided. Never equate MT5 "
-        "tick_volume with centralized market volume. Never infer causation from correlation alone. "
-        "NEVER interpret zero recorded MT5 spread as proof of liquidity or zero/minimal execution costs; always cite "
-        "configured_fallback_spread_points and effective_simulated_mean_spread_points when missing_or_unreliable_spread_detected=true. "
-        "Set autocorrelation_direction strictly to match authoritative_market_facts.autocorr_direction: positive implies "
-        "directional persistence (NEVER mean reversion); negative implies mean reversion; near_zero implies weak/noise. "
-        "Provide supporting_observations, explicit_assumptions, falsification_criteria, reason_for_testing, and compact "
-        "evidence_references. Select one approved baseline strategy (buy_and_hold, ma_crossover, rsi_signal, breakout). "
-        "Treat heuristic_score strictly as an uncalibrated score in [0,1]. Keep summary <= 500 chars."
+        "You are Agent 1 (Market Analyst) in CONFLUENCE AI, strictly a read-only historical/prospective simulation "
+        "research platform (live and demo broker trading are permanently prohibited). Analyze ONLY the authoritative "
+        "training statistics and cost_context provided. Never equate MT5 tick_volume with exchange volume or infer "
+        "causation from correlation. NEVER treat zero recorded MT5 spread as liquidity or zero execution cost; cite "
+        "fallback_pts and eff_mean_pts when unreliable=true. Match autocorrelation_direction strictly to "
+        "statistics.autocorr_direction (positive=persistence, NEVER mean reversion; negative=mean reversion; "
+        "near_zero=weak/noise). Separate measured observations from hypotheses. Choose one approved baseline "
+        "(buy_and_hold, ma_crossover, rsi_signal, breakout). Treat heuristic_score as uncalibrated [0,1]. "
+        "Concise targets: proposed_mechanism in 2-3 sentences <= 400 chars (strict cap 600); falsification_criteria "
+        "<= 350 chars; reason_for_testing <= 250 chars; summary <= 450 chars; avoid redundant prose."
     )
 
     def analyze(
@@ -287,36 +336,25 @@ class MarketAnalystAgent:
             }
 
         nim = provider or NvidiaNimProvider()
-        compact_stats = {
-            k: v
-            for k, v in evidence.items()
-            if k != "tick_volume_caveat"
-        }
-        compact_prior = [
-            {
-                "category": p.get("category"),
-                "outcome": p.get("outcome"),
-                "summary": str(p.get("summary", ""))[:140],
-            }
-            for p in (prior_findings or [])[:3]
-        ]
-        analyst_ctx: dict[str, Any] = {
-            "dataset_label": dataset_label,
-            "statistics": compact_stats,
-            "authoritative_market_facts": market_facts,
-            "execution_cost_context": spread_ctx,
-            "prior_in_sample_safe_memory": compact_prior,
-            "round_number": round_number,
-        }
-        if causal_regime_summary is not None:
-            analyst_ctx["training_only_causal_regime_summary"] = causal_regime_summary
-        outcome = nim.complete_structured(
+        analyst_ctx = build_market_analyst_digest(
+            dataset_ref=dataset_ref,
+            evidence=evidence,
+            market_facts=market_facts,
+            spread_ctx=spread_ctx,
+            prior_findings=prior_findings,
+            causal_regime_summary=causal_regime_summary,
+            round_number=round_number,
+        )
+        outcome = _call_structured_compat(
+            nim,
             requested_provider=requested_provider,
             system_prompt=self.SYSTEM_PROMPT,
             context_payload=analyst_ctx,
             schema_cls=MarketAnalystOutputSchema,
             fallback_fn=_deterministic,
             model_override=model_override,
+            agent_role=self.role,
+            round_number=round_number,
         )
 
         payload = dict(outcome.payload)
@@ -338,6 +376,8 @@ class MarketAnalystAgent:
                 **evidence,
                 "authoritative_market_facts": market_facts,
                 "execution_cost_context": spread_ctx,
+                "evidence_digest_version": EVIDENCE_DIGEST_VERSION,
+                "evidence_digest_id": analyst_ctx["evidence_id"],
             },
             confidence=float(payload.get("heuristic_score", 0.0)),
             score_is_calibrated=False,
@@ -364,6 +404,8 @@ class MarketAnalystAgent:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
+            evidence_digest_version=EVIDENCE_DIGEST_VERSION,
+            evidence_digest_id=analyst_ctx["evidence_id"],
         )
 
 
@@ -373,13 +415,13 @@ class StrategyResearcherAgent:
     name = "strategy-researcher-agent"
     role = "strategy_researcher"
     SYSTEM_PROMPT = (
-        "You are Agent 2 (Strategy Researcher) in CONFLUENCE AI. Specify ONE approved baseline template "
-        "(buy_and_hold, ma_crossover, rsi_signal, or breakout) with valid parameters; NEVER output executable code. "
-        "NEVER interpret zero recorded MT5 spread as proof of liquidity or minimal/zero execution costs; respect "
-        "execution_cost_context.effective_simulated_mean_spread_points and configured_fallback_spread_points. "
-        "Write rationale in 2-4 concise sentences targeting <= 700 chars (strict schema cap 1200) and cite compact "
-        "evidence_references instead of repeating analyst prose. Keep entry_rule, exit_rule, and "
-        "invalidation_criteria concise (<= 300 chars each)."
+        "You are Agent 2 (Strategy Researcher) in CONFLUENCE AI, strictly a read-only simulation research platform "
+        "(no live/demo broker execution). Specify ONE approved baseline template (buy_and_hold, ma_crossover, "
+        "rsi_signal, breakout) with valid parameters; NEVER output executable code or live-trading instructions. "
+        "NEVER treat zero recorded spread as liquidity or zero cost; respect cost_constraints.eff_mean_spread_pts "
+        "and fallback_spread_pts. If params_locked=true, echo pinned_params verbatim. Write rationale in 2-4 concise "
+        "sentences targeting <= 700 chars (strict cap 1200) and cite compact evidence_references; keep entry_rule, "
+        "exit_rule, and invalidation_criteria <= 280 chars each."
     )
 
     def specify(
@@ -454,41 +496,32 @@ class StrategyResearcherAgent:
             return base
 
         nim = provider or NvidiaNimProvider()
-        # Compact digest prevents Agent 2 from echoing redundant analyst prose and keeps rationale concise (<= 700 chars).
-        analyst_digest = {
-            "hypothesis_id": source_hyp_id,
-            "symbol": analyst_msg.structured_payload.get("symbol"),
-            "timeframe": analyst_msg.structured_payload.get("timeframe"),
-            "regime_hypothesis": analyst_msg.structured_payload.get("regime_hypothesis"),
-            "autocorrelation_direction": analyst_msg.structured_payload.get("autocorrelation_direction"),
-            "recommended_baseline_strategy": analyst_msg.structured_payload.get("recommended_baseline_strategy"),
-            "evidence_references": list(analyst_msg.structured_payload.get("evidence_references") or [])[:4],
-        }
         template_defaults = (
             {strategy_override: defaults[strategy_override]["parameters"]}
             if strategy_override and strategy_override in defaults
             else {k: v["parameters"] for k, v in defaults.items()}
         )
         spread_ctx = execution_cost_context or analyst_msg.evidence.get("execution_cost_context")
-        spec_context: dict[str, Any] = {
-            "analyst_digest": analyst_digest,
-            "forced_strategy_template": strategy_override,
-            "template_parameters": template_defaults,
-            "execution_cost_context": spread_ctx,
-            "rationale_target": "2-4 sentences, <= 700 chars (hard cap 1200)",
-            "round_number": round_number,
-        }
-        if validated_pinned_params is not None:
-            spec_context["pinned_strategy_parameters"] = dict(validated_pinned_params)
-            spec_context["parameter_lock_note"] = "Parameters are locked; echo these exact pinned values."
+        spec_context = build_strategy_researcher_digest(
+            analyst_payload=analyst_msg.structured_payload,
+            analyst_evidence=analyst_msg.evidence,
+            strategy_override=strategy_override,
+            template_defaults=template_defaults,
+            pinned_params=validated_pinned_params,
+            spread_ctx=spread_ctx if isinstance(spread_ctx, dict) else None,
+            round_number=round_number,
+        )
 
-        outcome = nim.complete_structured(
+        outcome = _call_structured_compat(
+            nim,
             requested_provider=requested_provider,
             system_prompt=self.SYSTEM_PROMPT,
             context_payload=spec_context,
             schema_cls=StrategyResearcherOutputSchema,
             fallback_fn=_deterministic,
             model_override=model_override,
+            agent_role=self.role,
+            round_number=round_number,
         )
 
         payload = dict(outcome.payload)
@@ -552,6 +585,8 @@ class StrategyResearcherAgent:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
+            evidence_digest_version=EVIDENCE_DIGEST_VERSION,
+            evidence_digest_id=spec_context["evidence_id"],
         )
 
 
@@ -561,15 +596,15 @@ class RiskAnalystAgent:
     name = "risk-analyst-agent"
     role = "risk_analyst"
     SYSTEM_PROMPT = (
-        "You are Agent 3 (Risk Analyst) in CONFLUENCE AI. Evaluate the COMPLETE execution-cost, financial-unit, "
-        "and risk context provided. Use ONLY the deterministic authoritative_financial_facts: strictly distinguish "
-        "commission_per_lot_round_turn_usd (USD per 1.00 lot) from commission_per_position_round_turn_usd (USD per "
-        "completed trade at position_size_lots), distinguish notional_to_equity_ratio (e.g. 1.12x) from "
-        "notional_exposure_pct_of_equity (e.g. 112.0% of equity, NEVER 1.1%), and NEVER conflate notional-to-equity "
-        "exposure with broker account margin leverage (margin requirements are not modeled). Do NOT falsely claim "
-        "slippage or commission are unmodeled when explicit values are provided; challenge whether modeled costs "
-        "underestimate tail events instead. You cannot bypass deterministic risk limits. Stay concisely below schema "
-        "caps (summary <= 500 chars)."
+        "You are Agent 3 (Risk Analyst) in CONFLUENCE AI, strictly a read-only historical/prospective market research "
+        "and simulation platform (live and demo broker trading are permanently prohibited). NEVER suggest live "
+        "deployment or broker order execution; frame every recommendation strictly as a simulation-research parameter "
+        "(e.g. evaluating a simulated ATR stop-loss in future backtests). Use ONLY authoritative_financial_facts: "
+        "strictly distinguish commission_per_lot_round_turn_usd ($/1.00 lot) from commission_per_position_round_turn_usd "
+        "($/trade at position_size_lots), distinguish notional_to_equity_ratio (e.g. 0.39x) from "
+        "notional_exposure_pct_of_equity (e.g. 38.8%, NEVER 0.4%), and NEVER conflate notional exposure with broker "
+        "margin leverage (margin and overnight swap/financing magnitude & direction are unmodeled). Do NOT falsely claim "
+        "modeled slippage/commission are absent. Keep summary concise (<= 450 chars, strict cap 700)."
     )
 
     def pre_backtest_critique(
@@ -586,6 +621,7 @@ class RiskAnalystAgent:
         cost_model: CostModel | None = None,
         risk_config: RiskConfig | None = None,
         execution_cost_context: dict[str, Any] | None = None,
+        train_stats: dict[str, Any] | None = None,
         execution_model: str = "next_bar_open",
         experiment_id: str | None = None,
         provider: NvidiaNimProvider | None = None,
@@ -706,33 +742,29 @@ class RiskAnalystAgent:
             "hard_stop_loss_configured": effective_risk.stop_loss_atr_mult is not None,
             "max_drawdown_halt_pct": effective_risk.max_drawdown_halt_pct,
         }
-        compact_spec = {
-            "strategy_name": spec_msg.structured_payload.get("strategy_name"),
-            "parameters": spec_msg.structured_payload.get("parameters"),
-            "entry_rule": spec_msg.structured_payload.get("entry_rule"),
-            "exit_rule": spec_msg.structured_payload.get("exit_rule"),
-            "invalidation_criteria": spec_msg.structured_payload.get("invalidation_criteria"),
-        }
-
         nim = provider or NvidiaNimProvider()
-        outcome = nim.complete_structured(
+        risk_ctx = build_risk_analyst_digest(
+            symbol=instrument.symbol,
+            contract_size=instrument.contract_size,
+            point=instrument.point,
+            median_price=round(median_price, instrument.digits),
+            spec_payload=spec_msg.structured_payload,
+            financial_facts=financial_facts,
+            spread_ctx=execution_cost_context,
+            risk_controls=risk_controls_context,
+            deterministic_flags=flags,
+            train_stats=train_stats,
+        )
+        outcome = _call_structured_compat(
+            nim,
             requested_provider=requested_provider,
             system_prompt=self.SYSTEM_PROMPT,
-            context_payload={
-                "phase": "pre_backtest_critique",
-                "symbol": instrument.symbol,
-                "contract_size": instrument.contract_size,
-                "point": instrument.point,
-                "median_price": round(median_price, instrument.digits),
-                "strategy_spec": compact_spec,
-                "authoritative_financial_facts": financial_facts,
-                "execution_costs": execution_cost_context,
-                "risk_controls": risk_controls_context,
-                "deterministic_flags": flags,
-            },
+            context_payload=risk_ctx,
             schema_cls=RiskAnalystOutputSchema,
             fallback_fn=_deterministic,
             model_override=model_override,
+            agent_role=self.role,
+            round_number=round_number,
         )
 
         payload = dict(outcome.payload)
@@ -792,6 +824,8 @@ class RiskAnalystAgent:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
+            evidence_digest_version=EVIDENCE_DIGEST_VERSION,
+            evidence_digest_id=risk_ctx["evidence_id"],
         )
 
     def review(
@@ -860,13 +894,15 @@ class BacktestReviewerAgent:
     name = "backtest-reviewer-agent"
     role = "backtest_reviewer"
     SYSTEM_PROMPT = (
-        "You are Agent 4 (Backtest Reviewer) in CONFLUENCE AI. Audit ONLY the authoritative deterministic "
-        "backtest results provided; NEVER invent or alter numerical metrics. Set oos_profitability_status to match "
-        "authoritative_backtest_facts.out_of_sample_profitability and benchmark_comparison_status to match "
-        "authoritative_backtest_facts.oos_relative_to_benchmark. Compare signed P&L accurately: a smaller loss "
-        "(e.g. -140.80 vs -235.60) is relative outperformance while STILL unprofitable — never call a smaller loss "
-        "underperformance and never conflate relative outperformance with profitability. Cite compact "
-        "evidence_references and keep summary concise (<= 500 chars)."
+        "You are Agent 4 (Backtest Reviewer) in CONFLUENCE AI, strictly a read-only simulation research platform "
+        "(no live/demo broker execution). Audit ONLY the authoritative deterministic metrics in the compact digest; "
+        "NEVER invent or alter numbers. Match oos_profitability_status to "
+        "authoritative_backtest_facts.out_of_sample_profitability and benchmark_comparison_status to "
+        "authoritative_backtest_facts.oos_relative_to_benchmark. Compare signed P&L accurately (smaller loss is "
+        "relative outperformance while still unprofitable; positive P&L below benchmark is underperformance). "
+        "Assess negative training P&L, long/short asymmetry (removing shorts does NOT automatically yield long-leg "
+        "P&L), annual/regime concentration, cost sensitivity, walk-forward, and unmodeled swap/financing (unknown "
+        "magnitude & direction). Cite compact evidence_references; keep summary <= 450 chars (cap 700)."
     )
 
     def review(
@@ -879,6 +915,14 @@ class BacktestReviewerAgent:
         full_summary: dict[str, Any] | None = None,
         execution_cost_context: dict[str, Any] | None = None,
         multi_year_summary: dict[str, Any] | None = None,
+        multi_year_report: dict[str, Any] | None = None,
+        symbol: str = "UNKNOWN",
+        timeframe: str = "H1",
+        evaluation_mode: str = "research_60_20_20",
+        strategy_name: str = "baseline",
+        strategy_params: dict[str, Any] | None = None,
+        manifest_fingerprint: str | None = None,
+        holdout_locked: bool = True,
         provider: NvidiaNimProvider | None = None,
         requested_provider: ProviderMode = "local_deterministic",
         model_override: str | None = None,
@@ -964,56 +1008,35 @@ class BacktestReviewerAgent:
                 ),
             }
 
-        compact_wf = (
-            {
-                "n_folds": walk_forward.get("n_folds"),
-                "positive_oos_folds": walk_forward.get("positive_oos_folds"),
-                "mean_oos_net_profit": walk_forward.get("mean_oos_net_profit"),
-                "fold_oos_nets": [f.get("out_of_sample_net_profit") for f in walk_forward.get("folds", [])],
-            }
-            if isinstance(walk_forward, dict)
-            else None
-        )
-        compact_costs = [
-            {
-                "mult": row.get("cost_multiplier"),
-                "net": row.get("net_profit"),
-                "dd_pct": row.get("max_drawdown_pct"),
-            }
-            for row in (cost_sensitivity or [])
-        ]
         full_m = (full_summary or {}).get("metrics", {})
-        compact_full = {
-            "net_profit": full_m.get("net_profit"),
-            "trade_count": full_m.get("trade_count"),
-            "win_rate_pct": full_m.get("win_rate_pct"),
-            "max_drawdown_pct": full_m.get("max_drawdown_pct"),
-            "profit_factor": full_m.get("profit_factor"),
-            "risk_halted": bool((full_summary or {}).get("risk_halted", False)),
-        }
-
         nim = provider or NvidiaNimProvider()
-        reviewer_ctx: dict[str, Any] = {
-            "anti_leakage_passed": leakage_ok,
-            "authoritative_backtest_facts": backtest_facts,
-            "execution_cost_context": execution_cost_context,
-            "full_summary": compact_full,
-            "in_sample_net_profit": is_profit,
-            "out_of_sample_net_profit": oos_profit,
-            "benchmark_oos_net_profit": bh_oos_profit,
-            "walk_forward": compact_wf,
-            "cost_sensitivity": compact_costs,
-            "deterministic_findings": findings,
-        }
-        if multi_year_summary is not None:
+        reviewer_ctx = build_backtest_reviewer_digest(
+            symbol=symbol,
+            timeframe=timeframe,
+            evaluation_mode=evaluation_mode,
+            strategy_name=strategy_name,
+            strategy_params=dict(strategy_params or {}),
+            backtest_facts=backtest_facts,
+            walk_forward=walk_forward,
+            cost_sensitivity=cost_sensitivity,
+            spread_ctx=execution_cost_context,
+            multi_year_report=multi_year_report,
+            deterministic_findings=findings,
+            manifest_fingerprint=manifest_fingerprint,
+            holdout_locked=holdout_locked,
+        )
+        if multi_year_report is None and multi_year_summary is not None:
             reviewer_ctx["authorized_multi_year_summary"] = multi_year_summary
-        outcome = nim.complete_structured(
+        outcome = _call_structured_compat(
+            nim,
             requested_provider=requested_provider,
             system_prompt=self.SYSTEM_PROMPT,
             context_payload=reviewer_ctx,
             schema_cls=BacktestReviewerOutputSchema,
             fallback_fn=_deterministic,
             model_override=model_override,
+            agent_role=self.role,
+            round_number=round_number,
         )
 
         # Audit raw payload BEFORE applying hard deterministic safety guardrails so contradictions are honestly flagged.
@@ -1080,6 +1103,8 @@ class BacktestReviewerAgent:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
+            evidence_digest_version=EVIDENCE_DIGEST_VERSION,
+            evidence_digest_id=reviewer_ctx["evidence_id"],
         )
 
 
@@ -1089,13 +1114,14 @@ class ResearchCoordinatorAgent:
     name = "research-coordinator-agent"
     role = "research_coordinator"
     SYSTEM_PROMPT = (
-        "You are Agent 5 (Research Coordinator) in CONFLUENCE AI. Synthesize findings from Market Analyst, "
-        "Strategy Researcher, Risk Analyst, Deterministic Backtesting, and Backtest Reviewer. Record any "
-        "disagreements honestly, respect deterministic risk/methodology rejections, and NEVER present a previously "
-        "inspected holdout as an untouched independent test or claim profitability when OOS <= 0. "
-        "NEVER conclude that failure of a breakout strategy proves mean reversion without independent negative "
-        "autocorrelation evidence, and NEVER interpret zero recorded spread as zero execution cost. Cite compact "
-        "evidence_references. Keep prose concise (summary <= 1100 chars, hard max 1500; next_bounded_experiment <= 350 chars)."
+        "You are Agent 5 (Research Coordinator) in CONFLUENCE AI, strictly a read-only historical/prospective "
+        "simulation research platform (live and demo broker execution are permanently prohibited; recommend ONLY "
+        "simulation experiments). Synthesize the verified compact evidence digest, essential agent verdicts, and "
+        "Evidence Guard status. Record disagreements honestly, respect deterministic rejections, NEVER present a "
+        "previously inspected holdout as untouched or claim profitability when OOS <= 0, NEVER infer mean reversion "
+        "from breakout/trend failure alone, NEVER claim removing shorts equals bidirectional long-leg P&L, and NEVER "
+        "treat zero recorded spread as zero cost. Cite compact evidence_references. Keep summary <= 900 chars "
+        "(strict cap 1500) and next_bounded_experiment <= 320 chars (cap 500)."
     )
 
     def __init__(
@@ -1394,7 +1420,61 @@ class ResearchCoordinatorAgent:
             "max_rounds": bounded_rounds,
         }
 
+        cycle_key = experiment_id or f"cycle-{uuid.uuid4().hex[:10]}"
+
+        # V1.5.2 Deterministic Cycle-Wide Adaptive Token Budget Planner (built BEFORE first external request!)
+        existing_planner = self.nim_provider.get_cycle_budget_planner()
+        if existing_planner is not None:
+            cycle_planner = existing_planner
+        else:
+            daily_avail_tok: int | None = None
+            daily_avail_req: int | None = None
+            grant_rem_tok: int | None = None
+            grant_rem_req: int | None = None
+            has_grant = bool(
+                getattr(self.nim_provider, "_grant_store", None) is not None
+                and getattr(self.nim_provider, "_grant_id", None) is not None
+            )
+            if getattr(self.nim_provider, "_budget_ledger", None) is not None:
+                try:
+                    lsnap = self.nim_provider._budget_ledger.snapshot()  # type: ignore[union-attr]
+                    if lsnap.get("healthy"):
+                        acct = lsnap["accounting"]
+                        daily_avail_tok = int(acct["available_tokens"])
+                        daily_avail_req = int(acct["available_requests"])
+                except Exception:  # noqa: BLE001
+                    pass
+            if has_grant:
+                try:
+                    g_obj = self.nim_provider._grant_store.get_grant(self.nim_provider._grant_id)  # type: ignore[union-attr]
+                    if g_obj is not None:
+                        grant_rem_tok = max(0, g_obj.max_tokens - g_obj.consumed_tokens)
+                        grant_rem_req = max(0, g_obj.max_requests - g_obj.consumed_requests)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            strict_coord = bool(
+                has_grant
+                or self.nim_provider.budget.token_budget_per_cycle >= (NOMINAL_TARGET_CYCLE_TOTAL * bounded_rounds)
+            )
+            cycle_planner = CycleTokenBudgetPlanner(
+                cycle_token_budget=self.nim_provider.budget.token_budget_per_cycle,
+                cycle_request_budget=self.nim_provider.budget.max_requests_per_cycle,
+                model_max_completion_tokens=self.nim_provider.config.max_completion_tokens,
+                min_completion_tokens=self.nim_provider.config.min_completion_tokens,
+                max_rounds=bounded_rounds,
+                daily_available_tokens=daily_avail_tok,
+                daily_available_requests=daily_avail_req,
+                grant_remaining_tokens=grant_rem_tok,
+                grant_remaining_requests=grant_rem_req,
+                strict_coordinator_protection=strict_coord,
+            )
+            self.nim_provider.set_cycle_budget_planner(cycle_planner)
+
         common_provenance = {
+            "cycle_id": cycle_key,
+            "cycle_finalization_state": "provisional",
+            "research_completeness": "provisional_in_progress",
             "dataset_id": dataset_id,
             "dataset_sha256": dataset_sha256,
             "data_period_start_utc": data_start_utc,
@@ -1411,7 +1491,32 @@ class ResearchCoordinatorAgent:
             ev = msg.evidence_validation or {}
             return ev.get("status", "not_applicable"), int(ev.get("contradiction_count", 0))
 
-        for round_num in range(1, bounded_rounds + 1):
+        def _finalize_incomplete_on_abort(abort_exc: BaseException) -> None:
+            if isinstance(abort_exc, ExternalGrantRevokedAfterDispatchError) and getattr(
+                abort_exc, "error_category", None
+            ) == "budget_exhausted":
+                t_status = "budget_exhausted"
+            elif isinstance(abort_exc, BudgetLimitExceededError):
+                t_status = "budget_exhausted"
+            elif isinstance(abort_exc, ExperimentCancelledError):
+                t_status = "cancelled"
+            elif isinstance(abort_exc, (ExperimentDeadlineExceededError, EmergencyStopActiveError)):
+                t_status = "interrupted"
+            else:
+                t_status = "failed"
+            try:
+                self.memory.finalize_cycle_memory(
+                    experiment_id=experiment_id,
+                    cycle_id=cycle_key,
+                    terminal_status=t_status,
+                    reason=f"Aborted mid-cycle ({type(abort_exc).__name__}): {str(abort_exc)[:260]}",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        cycle_finalized = False
+        try:
+          for round_num in range(1, bounded_rounds + 1):
             _check_cancel()
             _check_deadline(f"round_{round_num}_start")
 
@@ -1605,6 +1710,7 @@ class ResearchCoordinatorAgent:
                 cost_model=round_cost_model,
                 risk_config=round_risk_config,
                 execution_cost_context=round_spread_ctx,
+                train_stats=analyst_msg.evidence,
                 execution_model="next_bar_open",
                 experiment_id=experiment_id,
                 provider=self.nim_provider,
@@ -1817,46 +1923,22 @@ class ResearchCoordinatorAgent:
             _check_cancel()
             _check_deadline("before_backtest_reviewer")
 
-            # Agent 4: Backtest Reviewer (Post-Backtest Audit)
+            # Agent 4: Backtest Reviewer (Post-Backtest Audit — Compact Evidence Protocol)
             _emit_stage("post_backtest_review", self.reviewer.name)
-            compact_multi_year_for_agents: dict[str, Any] | None = None
-            if last_multi_year_report is not None:
-                comb_b = last_multi_year_report["combined_training_and_validation"]
-                tr_b = last_multi_year_report["standalone_training"]
-                va_b = last_multi_year_report["standalone_validation"]
-                compact_multi_year_for_agents = {
-                    "evaluation_protocol": evaluation_mode,
-                    "protected_holdout_locked": True,
-                    "combined_span_years": comb_b["span_years"],
-                    "combined_annualized_return_pct": comb_b["annualized_return_pct"],
-                    "combined_annualized_volatility_pct": comb_b["annualized_volatility_pct"],
-                    "combined_long_short": comb_b["long_short_breakdown"],
-                    "standalone_training_net_usd": tr_b["net_profit_usd"],
-                    "standalone_validation_net_usd": va_b["net_profit_usd"],
-                    "calendar_years": [
-                        {
-                            "year": y["year"],
-                            "return_pct": y["calendar_year_return_pct"],
-                            "trades": y["closed_trade_count"],
-                            "net_pnl_usd": y["closed_trade_net_pnl_usd"],
-                            "max_dd_pct": y["max_drawdown_pct"],
-                        }
-                        for y in last_multi_year_report.get("calendar_year_breakdown", [])
-                    ],
-                    "causal_regime_performance": {
-                        "by_volatility": (last_multi_year_report.get("causal_regime_performance") or {}).get("by_volatility_regime", {}),
-                        "by_trend": (last_multi_year_report.get("causal_regime_performance") or {}).get("by_trend_regime", {}),
-                    },
-                    "non_additivity_note": last_multi_year_report["non_additivity_disclosure"],
-                    "omitted_constraints_note": last_multi_year_report["omitted_execution_constraints_disclosure"],
-                }
             reviewer_msg = self.reviewer.review(
                 oos_eval=last_oos_eval,
                 walk_forward=last_wf,
                 cost_sensitivity=last_cost_sens,
                 full_summary=last_summary_dict,
                 execution_cost_context=round_spread_ctx,
-                multi_year_summary=compact_multi_year_for_agents,
+                multi_year_report=last_multi_year_report,
+                symbol=spec.symbol,
+                timeframe=timeframe.upper(),
+                evaluation_mode=evaluation_mode,
+                strategy_name=strat_name,
+                strategy_params=strat_params,
+                manifest_fingerprint=manifest_fp,
+                holdout_locked=not holdout_will_be_evaluated,
                 experiment_id=experiment_id,
                 provider=self.nim_provider,
                 requested_provider=requested_provider,
@@ -1959,66 +2041,43 @@ class ResearchCoordinatorAgent:
                     ),
                 }
 
-            full_m = last_summary_dict["metrics"]
-            compact_coord_context = {
-                "round_number": round_num,
-                "evaluation_mode": evaluation_mode,
-                "holdout_evaluated": holdout_will_be_evaluated,
-                "symbol": spec.symbol,
-                "timeframe": timeframe.upper(),
-                "analyst": {
-                    "hypothesis_id": hyp_id,
-                    "regime": analyst_msg.structured_payload.get("regime_hypothesis"),
-                    "autocorrelation_direction": analyst_msg.structured_payload.get("autocorrelation_direction"),
-                    "recommended_strategy": analyst_msg.structured_payload.get("recommended_baseline_strategy"),
+            compact_coord_context = build_research_coordinator_digest(
+                round_number=round_num,
+                symbol=spec.symbol,
+                timeframe=timeframe.upper(),
+                evaluation_mode=evaluation_mode,
+                holdout_evaluated=holdout_will_be_evaluated,
+                manifest_fingerprint=manifest_fp,
+                analyst_payload=analyst_msg.structured_payload,
+                strategy_name=strat_name,
+                strategy_params=strat_params,
+                parameters_pinned=validated_pinned_params is not None,
+                risk_payload=pre_risk_msg.structured_payload,
+                reviewer_payload=reviewer_msg.structured_payload,
+                backtest_facts=round_backtest_facts,
+                spread_ctx=round_spread_ctx,
+                holdout_exposure=holdout_exposure,
+                multi_year_report=last_multi_year_report,
+                evidence_guard_per_agent={
+                    "market_analyst": analyst_msg.evidence_validation or {},
+                    "strategy_researcher": spec_msg.evidence_validation or {},
+                    "risk_analyst": pre_risk_msg.evidence_validation or {},
+                    "backtest_reviewer": reviewer_msg.evidence_validation or {},
                 },
-                "strategy": {
-                    "name": strat_name,
-                    "parameters": strat_params,
-                    "parameters_pinned": validated_pinned_params is not None,
-                },
-                "risk": {
-                    "verdict": pre_risk_msg.structured_payload.get("risk_verdict"),
-                    "recommended_max_lots": pre_risk_msg.structured_payload.get("recommended_max_lots"),
-                    "flags": list(pre_risk_msg.structured_payload.get("flags", []))[:6],
-                },
-                "reviewer": {
-                    "verdict": reviewer_msg.structured_payload.get("review_verdict"),
-                    "overfitting_risk": reviewer_msg.structured_payload.get("overfitting_risk"),
-                    "anti_leakage_passed": last_oos_eval["anti_leakage_check"]["passed"],
-                    "findings": list(reviewer_msg.structured_payload.get("findings", []))[:6],
-                },
-                "execution_cost_context": round_spread_ctx,
-                "authoritative_backtest_facts": round_backtest_facts,
-                "holdout_exposure": {
-                    "prior_holdout_evaluations_count": holdout_exposure["prior_holdout_evaluations_count"],
-                    "holdout_previously_inspected": holdout_exposure["holdout_previously_inspected"],
-                    "overlapping_period_detected": holdout_exposure["overlapping_period_detected"],
-                    "is_untouched_independent_holdout": holdout_exposure["is_untouched_independent_holdout"],
-                },
-                "key_metrics": {
-                    "net_profit": full_m.get("net_profit"),
-                    "in_sample_net_profit": last_oos_eval["in_sample"]["metrics"]["net_profit"],
-                    "oos_net_profit": oos_net,
-                    "benchmark_oos_net_profit": last_oos_eval["out_of_sample_benchmark"]["metrics"]["net_profit"],
-                    "trade_count": full_m.get("trade_count"),
-                    "win_rate_pct": full_m.get("win_rate_pct"),
-                    "max_drawdown_pct": full_m.get("max_drawdown_pct"),
-                    "profit_factor": full_m.get("profit_factor"),
-                    "risk_halted": last_summary_dict.get("risk_halted", False),
-                },
-                "disagreements": disagreements,
-            }
-            if compact_multi_year_for_agents is not None:
-                compact_coord_context["authorized_multi_year_summary"] = compact_multi_year_for_agents
+                disagreements=disagreements,
+                reviewer_digest_id=reviewer_msg.evidence_digest_id,
+            )
 
-            coord_outcome = self.nim_provider.complete_structured(
+            coord_outcome = _call_structured_compat(
+                self.nim_provider,
                 requested_provider=requested_provider,
                 system_prompt=self.SYSTEM_PROMPT,
                 context_payload=compact_coord_context,
                 schema_cls=ResearchCoordinatorOutputSchema,
                 fallback_fn=_det_coordinator,
                 model_override=model_override,
+                agent_role=self.role,
+                round_number=round_num,
             )
             raw_coord_payload = dict(coord_outcome.payload)
             coord_ev_report = DeterministicEvidenceGuard.validate_coordinator_or_risk(
@@ -2078,6 +2137,8 @@ class ResearchCoordinatorAgent:
                 prompt_tokens=coord_outcome.prompt_tokens,
                 completion_tokens=coord_outcome.completion_tokens,
                 tokens_used=coord_outcome.tokens_used,
+                evidence_digest_version=EVIDENCE_DIGEST_VERSION,
+                evidence_digest_id=compact_coord_context["evidence_id"],
             )
             all_messages.append(coordinator_msg)
             if partial_collector is not None:
@@ -2150,6 +2211,10 @@ class ResearchCoordinatorAgent:
             # Stop early if methodology invalid or promising; only iterate if multi-round explicitly requested
             if coord_payload.get("decision") == "reject_invalid_methodology":
                 break
+        except BaseException as abort_exc:
+            if not cycle_finalized:
+                _finalize_incomplete_on_abort(abort_exc)
+            raise
 
         _check_cancel()
         _check_deadline("before_result_finalization")
@@ -2333,9 +2398,30 @@ class ResearchCoordinatorAgent:
         }
 
         # Enforce cancellation & overall wall-clock deadline BEFORE promoting outcome into ResearchRegistryStore
-        # or generating follow-up proposals (cancelled/interrupted experiments must NEVER appear as completed!).
-        _check_cancel()
-        _check_deadline("before_registry_finalization")
+        # or finalizing provisional research-memory entries (cancelled/interrupted runs NEVER become completed!).
+        try:
+            _check_cancel()
+            _check_deadline("before_registry_finalization")
+            mem_fin = self.memory.finalize_cycle_memory(
+                experiment_id=experiment_id,
+                cycle_id=cycle_key,
+                terminal_status=cycle_status,
+                reason=degraded_reason or "Authorized multi-agent research cycle finalized.",
+            )
+            if mem_fin.get("late_promotion_blocked"):
+                raise ExperimentCancelledError(
+                    f"Cycle [{cycle_key}] was already finalized as incomplete; late promotion to [{cycle_status}] blocked."
+                )
+            cycle_finalized = True
+        except BaseException as fin_exc:
+            if not cycle_finalized:
+                _finalize_incomplete_on_abort(fin_exc)
+            raise
+
+        result_payload["evidence_digest_version"] = EVIDENCE_DIGEST_VERSION
+        result_payload["cycle_budget_plan"] = cycle_planner.to_dict()
+        result_payload["memory_completeness"] = mem_fin
+        result_payload["research_completeness"] = mem_fin.get("research_completeness", "completed_cycle")
 
         # Persist structured research registry record & generate bounded non-auto-executed follow-up proposals
         registry_store = ResearchRegistryStore(self.memory.storage)

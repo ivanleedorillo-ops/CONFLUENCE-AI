@@ -246,6 +246,14 @@ def main(argv: list[str] | None = None) -> int:
     bm.add_argument("--timeframe", required=True)
     bm.add_argument("--evaluation-mode", choices=list(VALID_EVALUATION_PROTOCOLS), default="chronological_pre_exposure_60_20_20")
     bm.add_argument("--end-utc", default=None)
+    mcf = sub.add_parser(
+        "memory-classify-failed-cycle",
+        help="Idempotently apply append-only incomplete_failed_cycle overlays to an aborted cycle's memory records.",
+    )
+    mcf.add_argument("--experiment-id", required=True)
+    mcf.add_argument("--terminal-status", default="failed")
+    mcf.add_argument("--reason", required=True)
+    mcf.add_argument("--source", action="append", default=[])
     sub.add_parser("research-proposals", help="Inspect structured research registry summary and pending follow-up proposals.")
 
     args = parser.parse_args(argv)
@@ -785,6 +793,23 @@ def main(argv: list[str] | None = None) -> int:
             return _emit({"ok": True, "evaluation_manifest": man})
         except Exception as exc:  # noqa: BLE001
             return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+    if args.command == "memory-classify-failed-cycle":
+        mem = ResearchMemoryStore(storage)
+        res = mem.finalize_cycle_memory(
+            experiment_id=args.experiment_id,
+            terminal_status=args.terminal_status,
+            reason=args.reason,
+            authoritative_sources=list(args.source or []),
+        )
+        return _emit(
+            {
+                "ok": True,
+                "result": res,
+                "total_memory_entries": len(mem.read_all()),
+                "total_correction_overlays": len(mem.load_corrections()),
+            }
+        )
 
     if args.command == "research-proposals":
         reg = ResearchRegistryStore(storage)
