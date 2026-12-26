@@ -11,6 +11,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from agents.budget_ledger import (
+    BudgetLimitExceededError,
+    EmergencyStopActiveError,
+    SharedBudgetLedger,
+)
 from agents.memory import ResearchMemoryStore
 from agents.providers.nvidia_nim import (
     DEFAULT_EXPERIMENT_DEADLINE_SECONDS,
@@ -20,6 +25,7 @@ from agents.providers.nvidia_nim import (
     NvidiaNimProvider,
     default_research_timeout_seconds,
 )
+from agents.research_registry import ResearchRegistryStore
 from agents.roles import ResearchCoordinatorAgent, decode_pinned_params_b64
 from agents.worker import BackgroundResearchWorker
 from backtesting import ENGINE_VERSION
@@ -33,6 +39,7 @@ from backtesting.validation import (
 from engine import __version__
 from engine.adapters.mt5_readonly import MT5ReadOnlyAdapter
 from engine.config import PRIMARY_RESEARCH_TIMEFRAMES, ResearchConfig, get_instrument_spec
+from engine.data.market_library import HistoricalMarketLibrary
 from engine.data.validation import validate_ohlcv
 from engine.pipeline import sync_mt5_dataset
 from engine.storage import ResearchStorage
@@ -108,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--no-retries", action="store_true")
     rc.add_argument("--timeout-seconds", type=float, default=None)
     rc.add_argument("--experiment-deadline-seconds", type=float, default=DEFAULT_EXPERIMENT_DEADLINE_SECONDS)
+    rc.add_argument("--evaluation-mode", choices=["regression_70_30", "research_60_20_20"], default="regression_70_30")
+    rc.add_argument("--unlock-holdout", action="store_true")
     rc.add_argument("--approve-external", action="store_true")
     rc.add_argument("--save-artifacts", action="store_true")
 
@@ -120,16 +129,27 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("worker-status", help="Inspect optional background research worker state and queue.")
 
-    wc = sub.add_parser("worker-control", help="Enable, pause, or stop the optional background worker.")
-    wc.add_argument("--action", required=True, choices=["enable", "pause", "stop"])
+    wc = sub.add_parser("worker-control", help="Control the optional background worker and scheduling limits.")
+    wc.add_argument(
+        "--action",
+        required=True,
+        choices=["enable", "pause", "resume", "stop", "shutdown", "emergency_stop", "clear_emergency_stop"],
+    )
     wc.add_argument("--max-experiments", type=int, default=None)
     wc.add_argument("--max-requests", type=int, default=None)
     wc.add_argument("--daily-budget", type=int, default=None)
+    wc.add_argument("--daily-job-limit", type=int, default=None)
+    wc.add_argument("--daily-token-limit", type=int, default=None)
     wc.add_argument("--token-budget", type=int, default=None)
     wc.add_argument("--schedule-seconds", type=int, default=None)
+    wc.add_argument("--storage-quota-mb", type=int, default=None)
+    wc.add_argument("--max-consecutive-failures", type=int, default=None)
+    wc.add_argument("--reason", default=None)
 
     we = sub.add_parser("worker-enqueue", help="Enqueue an approved historical research job into the bounded queue.")
     we.add_argument("--dataset-path", required=True)
+    we.add_argument("--dataset-id", default=None)
+    we.add_argument("--dataset-sha256", default=None)
     we.add_argument("--symbol", required=True)
     we.add_argument("--timeframe", required=True)
     we.add_argument("--strategy-override", default=None)
@@ -137,8 +157,17 @@ def main(argv: list[str] | None = None) -> int:
     we.add_argument("--model", default=None)
     we.add_argument("--seed", type=int, default=42)
     we.add_argument("--max-rounds", type=int, default=1)
+    we.add_argument("--evaluation-mode", choices=["regression_70_30", "research_60_20_20"], default="research_60_20_20")
+    we.add_argument("--unlock-holdout", action="store_true")
+    we.add_argument("--reconsideration-reason", default=None)
 
+    wcan = sub.add_parser("worker-cancel", help="Cancel a queued or non-terminal background job.")
+    wcan.add_argument("--job-id", required=True)
+
+    sub.add_parser("worker-recover", help="Run stale-lock and crash-recovery audit on worker queue.")
     sub.add_parser("worker-tick", help="Process at most one approved queued research job if worker is enabled.")
+    sub.add_parser("market-library-report", help="Inspect Historical Market Library coverage and period overlaps (read-only).")
+    sub.add_parser("research-proposals", help="Inspect structured research registry summary and pending follow-up proposals.")
 
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
@@ -310,6 +339,20 @@ def main(argv: list[str] | None = None) -> int:
             nim_cfg.enabled = True
         nim = NvidiaNimProvider(config=nim_cfg, storage=storage, rng_seed=args.seed)
         coordinator = ResearchCoordinatorAgent(memory=memory, nim_provider=nim)
+        ledger = SharedBudgetLedger(storage)
+        reservation_id: str | None = None
+        try:
+            res = ledger.reserve_job_budget(
+                source="manual_lab",
+                job_id=args.experiment_id or f"manual-{uuid.uuid4().hex[:8]}",
+                requests_needed=args.max_api_requests if args.provider == "nvidia_nim" else 0,
+                tokens_needed=args.token_budget if args.provider == "nvidia_nim" else 0,
+                enforce_min_interval=False,
+            )
+            reservation_id = res.reservation_id
+        except (BudgetLimitExceededError, EmergencyStopActiveError) as exc:
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
         try:
             output = coordinator.run_cycle(
                 df,
@@ -327,12 +370,26 @@ def main(argv: list[str] | None = None) -> int:
                 initial_equity=args.initial_equity,
                 fixed_lots=args.fixed_lots,
                 max_rounds=args.max_rounds,
+                evaluation_mode=args.evaluation_mode,
+                unlock_final_holdout=bool(args.unlock_holdout),
                 experiment_deadline_seconds=bounded_deadline,
                 storage=storage,
                 save_artifacts=bool(args.save_artifacts),
             )
+            api_u = output.get("api_usage") or {}
+            ledger.commit_job_outcome(
+                reservation_id=reservation_id,
+                succeeded=True,
+                actual_requests=int(api_u.get("requests_used", 0)),
+                actual_tokens=int(api_u.get("tokens_used", 0)),
+            )
+            reservation_id = None
         except ValueError as exc:
+            ledger.commit_job_outcome(reservation_id=reservation_id, succeeded=False, record_failure_streak=False)
             return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+        except Exception:
+            ledger.commit_job_outcome(reservation_id=reservation_id, succeeded=False, record_failure_streak=False)
+            raise
         return _emit({"ok": True, "engine_version": ENGINE_VERSION, **output})
 
     if args.command == "worker-status":
@@ -341,34 +398,70 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "worker-control":
         worker = BackgroundResearchWorker(storage)
-        st = worker.control(
-            args.action,
-            max_experiments_per_session=args.max_experiments,
-            max_requests_per_experiment=args.max_requests,
-            daily_request_budget=args.daily_budget,
-            token_budget=args.token_budget,
-            schedule_interval_seconds=args.schedule_seconds,
-        )
+        try:
+            st = worker.control(
+                args.action,
+                max_experiments_per_session=args.max_experiments,
+                max_requests_per_experiment=args.max_requests,
+                daily_request_budget=args.daily_budget,
+                daily_job_limit=args.daily_job_limit,
+                daily_token_limit=args.daily_token_limit,
+                token_budget=args.token_budget,
+                schedule_interval_seconds=args.schedule_seconds,
+                storage_quota_mb=args.storage_quota_mb,
+                max_consecutive_failures=args.max_consecutive_failures,
+                reason=args.reason,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
         return _emit({"ok": True, "state": asdict(st)})
 
     if args.command == "worker-enqueue":
         worker = BackgroundResearchWorker(storage)
-        job = worker.enqueue(
-            dataset_path=args.dataset_path,
-            symbol=args.symbol,
-            timeframe=args.timeframe,
-            strategy_override=args.strategy_override,
-            requested_provider=args.provider,
-            model_override=args.model,
-            random_seed=args.seed,
-            max_rounds=args.max_rounds,
-        )
+        try:
+            job = worker.enqueue(
+                dataset_path=args.dataset_path,
+                dataset_id=args.dataset_id,
+                dataset_sha256=args.dataset_sha256,
+                symbol=args.symbol,
+                timeframe=args.timeframe,
+                strategy_override=args.strategy_override,
+                requested_provider=args.provider,
+                model_override=args.model,
+                random_seed=args.seed,
+                max_rounds=args.max_rounds,
+                evaluation_mode=args.evaluation_mode,
+                unlock_final_holdout=bool(args.unlock_holdout),
+                reconsideration_reason=args.reconsideration_reason,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
         return _emit({"ok": True, "job": asdict(job)})
+
+    if args.command == "worker-cancel":
+        worker = BackgroundResearchWorker(storage)
+        try:
+            job = worker.cancel_job(args.job_id)
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+        return _emit({"ok": True, "job": asdict(job)})
+
+    if args.command == "worker-recover":
+        worker = BackgroundResearchWorker(storage)
+        return _emit({"ok": True, "recovery": worker.recover_stale_jobs_detailed()})
 
     if args.command == "worker-tick":
         worker = BackgroundResearchWorker(storage)
         res = worker.process_one()
         return _emit({"ok": True, **res})
+
+    if args.command == "market-library-report":
+        lib = HistoricalMarketLibrary(storage)
+        return _emit({"ok": True, "library": lib.coverage_report()})
+
+    if args.command == "research-proposals":
+        reg = ResearchRegistryStore(storage)
+        return _emit({"ok": True, "registry": reg.summarize()})
 
     return 1
 

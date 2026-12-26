@@ -9,9 +9,16 @@ NON-NEGOTIABLE SCIENTIFIC INTEGRITY INVARIANTS:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+
+from backtesting.models import CostModel
+from engine.config import InstrumentSpec
 
 AutocorrDirection = Literal["positive", "negative", "near_zero"]
 ProfitabilityStatus = Literal["profitable", "unprofitable", "flat"]
@@ -66,6 +73,26 @@ _CALIBRATED_PROB_CLAIM_RE = re.compile(
 )
 _NEGATED_PROB_RE = re.compile(
     r"\b(?:not|never|uncalibrated|rather\s+than)\s+(?:a\s+)?(?:calibrated\s+|statistical\s+)?probability",
+    re.IGNORECASE,
+)
+_ZERO_SPREAD_LIQUIDITY_CLAIM_RE = re.compile(
+    r"\b(?:(?:median\s+)?zero[- ]spread|zero\s+median\s+spread|0(?:\.0)?\s*(?:pt|pts|point|points)?\s*spread)\b[^.?!;\n]{0,90}\b(?:liquid(?:ity)?|minimal\s+(?:execution\s+)?costs?|zero\s+(?:execution\s+)?costs?|negligible\s+(?:execution\s+)?costs?|(?:execution\s+)?costs?\s+(?:minimal|zero|negligible|near[- ]zero)|low\s+friction|cost[- ]free)\b",
+    re.IGNORECASE,
+)
+_ZERO_COST_CLAIM_RE = re.compile(
+    r"\b(?:zero\s+execution\s+costs?|no\s+spread\s+cost|spread\s+cost\s+is\s+zero|free\s+of\s+spread\s+cost)\b",
+    re.IGNORECASE,
+)
+_NEGATED_ZERO_SPREAD_RE = re.compile(
+    r"\b(?:not|never|do(?:es)?\s+not|cannot|implausible|suspicious|artifact|unreliable|substitut(?:e|es|ed|ing)|fallback)\b",
+    re.IGNORECASE,
+)
+_BREAKOUT_PROVES_MEAN_REV_RE = re.compile(
+    r"\bbreakout\s+(?:failure|failed|loss|losses|unprofitable)\b[^.?!;\n]{0,80}\b(?:proves?|implies?|confirms?|demonstrates?|means?\s+(?:the\s+market\s+is\s+)?)\s*(?:a\s+)?mean[- ]revert",
+    re.IGNORECASE,
+)
+_NEGATED_BREAKOUT_MEAN_REV_RE = re.compile(
+    r"\b(?:does\s+not|cannot|never|not)\s+(?:prove|imply|confirm|demonstrate)\b",
     re.IGNORECASE,
 )
 
@@ -134,7 +161,123 @@ def classify_benchmark_comparison(
     return "underperforms_benchmark", delta
 
 
-def build_market_evidence_facts(evidence: dict[str, Any]) -> dict[str, Any]:
+def build_spread_and_cost_context(
+    df: pd.DataFrame,
+    *,
+    spec: InstrumentSpec,
+    cost_model: CostModel | None = None,
+    proposed_lots: float = 0.10,
+    execution_model: str = "next_bar_open",
+) -> dict[str, Any]:
+    """Explicitly distinguish recorded MT5 spread from unreliable/zero observations and effective simulated spread."""
+    effective_cost = cost_model or CostModel(
+        spread_mode="bar_spread",
+        slippage_points=spec.default_slippage_points,
+        commission_per_lot_round_turn=spec.commission_per_lot_round_turn,
+    )
+    bar_count = int(len(df))
+    has_spread_col = "spread" in df.columns and bar_count > 0
+
+    if has_spread_col:
+        raw_vals = pd.to_numeric(df["spread"], errors="coerce").to_numpy(dtype=np.float64)
+        finite_mask = np.isfinite(raw_vals)
+        missing_count = int((~finite_mask).sum())
+        zero_or_neg_mask = finite_mask & (raw_vals <= 0.0)
+        zero_count = int(zero_or_neg_mask.sum())
+        valid_recorded = raw_vals[finite_mask]
+        rec_mean = float(valid_recorded.mean()) if len(valid_recorded) > 0 else 0.0
+        rec_median = float(np.median(valid_recorded)) if len(valid_recorded) > 0 else 0.0
+        rec_max = float(valid_recorded.max()) if len(valid_recorded) > 0 else 0.0
+
+        # Compute exact simulated spread matching DeterministicBacktester._effective_spread_points
+        if effective_cost.spread_mode == "fixed_points":
+            eff_arr = np.full(bar_count, float(effective_cost.fixed_spread_points or 0.0), dtype=np.float64)
+        else:
+            eff_arr = np.where(
+                finite_mask & (raw_vals > 0.0),
+                raw_vals,
+                float(spec.default_spread_points),
+            )
+        eff_arr = eff_arr * float(effective_cost.spread_multiplier)
+        eff_mean = float(eff_arr.mean())
+        eff_median = float(np.median(eff_arr))
+        eff_max = float(eff_arr.max())
+    else:
+        missing_count = bar_count
+        zero_count = 0
+        rec_mean = 0.0
+        rec_median = 0.0
+        rec_max = 0.0
+        base_fb = (
+            float(effective_cost.fixed_spread_points or 0.0)
+            if effective_cost.spread_mode == "fixed_points"
+            else float(spec.default_spread_points)
+        )
+        eff_mean = base_fb * float(effective_cost.spread_multiplier)
+        eff_median = eff_mean
+        eff_max = eff_mean
+
+    zero_pct = round((zero_count / bar_count) * 100.0, 2) if bar_count > 0 else 0.0
+    missing_pct = round((missing_count / bar_count) * 100.0, 2) if bar_count > 0 else 0.0
+    unreliable = (not has_spread_col) or (missing_count > 0) or (rec_median <= 0.0) or (zero_pct >= 5.0)
+
+    point_value_per_lot_usd = abs(spec.price_delta_to_usd(spec.point, 1.0))
+    fallback_spread_usd = abs(spec.price_delta_to_usd(spec.default_spread_points * spec.point, proposed_lots))
+    eff_mean_spread_usd = abs(spec.price_delta_to_usd(eff_mean * spec.point, proposed_lots))
+    max_spread_usd = abs(spec.price_delta_to_usd(eff_max * spec.point, proposed_lots))
+    rt_slippage_usd = abs(
+        spec.price_delta_to_usd(2.0 * effective_cost.slippage_points * effective_cost.slippage_multiplier * spec.point, proposed_lots)
+    )
+    rt_commission_usd = round(effective_cost.commission_per_lot_round_turn * proposed_lots, 4)
+
+    if unreliable and effective_cost.spread_mode != "fixed_points":
+        disclosure = (
+            f"Recorded MT5 spread is 0 on {zero_count}/{bar_count} bars ({zero_pct:.2f}%) and missing on "
+            f"{missing_count} bars; zero recorded spread is a broker feed artifact, NOT proof of high liquidity "
+            f"or zero execution cost. Simulator substitutes configured fallback spread of "
+            f"{spec.default_spread_points:.1f} points (${fallback_spread_usd:.2f} at {proposed_lots:.2f} lots), "
+            f"yielding effective simulated mean spread of {eff_mean:.2f} points (${eff_mean_spread_usd:.2f})."
+        )
+    else:
+        disclosure = (
+            f"Recorded spread mean={rec_mean:.2f} pts, median={rec_median:.2f} pts; effective simulated "
+            f"mean spread={eff_mean:.2f} pts (${eff_mean_spread_usd:.2f} at {proposed_lots:.2f} lots)."
+        )
+
+    return {
+        "execution_model": execution_model,
+        "spread_mode": effective_cost.spread_mode,
+        "spread_units": "points",
+        "point_size_price": spec.point,
+        "usd_per_point_per_lot": round(point_value_per_lot_usd, 6),
+        "proposed_lots": round(float(proposed_lots), 4),
+        "recorded_mean_spread_points": round(rec_mean, 2),
+        "recorded_median_spread_points": round(rec_median, 2),
+        "recorded_max_spread_points": round(rec_max, 2),
+        "zero_spread_bar_count": zero_count,
+        "zero_spread_bar_pct": zero_pct,
+        "missing_spread_bar_count": missing_count,
+        "missing_spread_bar_pct": missing_pct,
+        "missing_or_unreliable_spread_detected": unreliable,
+        "configured_fallback_spread_points": float(spec.default_spread_points),
+        "fallback_spread_usd_at_proposed_lots": round(fallback_spread_usd, 4),
+        "effective_simulated_mean_spread_points": round(eff_mean, 2),
+        "effective_simulated_median_spread_points": round(eff_median, 2),
+        "effective_simulated_max_spread_points": round(eff_max, 2),
+        "effective_simulated_mean_spread_usd": round(eff_mean_spread_usd, 4),
+        "max_spread_cost_usd": round(max_spread_usd, 4),
+        "slippage_points_per_side": float(effective_cost.slippage_points),
+        "estimated_round_turn_slippage_usd": round(rt_slippage_usd, 4),
+        "commission_per_lot_round_turn_usd": float(effective_cost.commission_per_lot_round_turn),
+        "estimated_round_turn_commission_usd": round(rt_commission_usd, 4),
+        "spread_disclosure": disclosure,
+    }
+
+
+def build_market_evidence_facts(
+    evidence: dict[str, Any],
+    spread_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Construct the authoritative deterministic market-structure fact ledger."""
     autocorr_1 = float(evidence.get("lag1_return_autocorr", 0.0))
     autocorr_dir, autocorr_impl = classify_autocorrelation(autocorr_1)
@@ -151,6 +294,22 @@ def build_market_evidence_facts(evidence: dict[str, Any]) -> dict[str, Any]:
     else:
         vol_band = "high"
 
+    unreliable_spread = bool(
+        spread_context.get("missing_or_unreliable_spread_detected")
+        if isinstance(spread_context, dict)
+        else (median_spread <= 0.0)
+    )
+    fallback_pts = (
+        float(spread_context["configured_fallback_spread_points"])
+        if isinstance(spread_context, dict) and "configured_fallback_spread_points" in spread_context
+        else None
+    )
+    eff_mean_pts = (
+        float(spread_context["effective_simulated_mean_spread_points"])
+        if isinstance(spread_context, dict) and "effective_simulated_mean_spread_points" in spread_context
+        else float(evidence.get("mean_spread_points", 0.0))
+    )
+
     return {
         "lag1_return_autocorr": round(autocorr_1, 6),
         "autocorr_direction": autocorr_dir,
@@ -162,6 +321,9 @@ def build_market_evidence_facts(evidence: dict[str, Any]) -> dict[str, Any]:
         "median_spread_points": median_spread,
         "max_spread_points": max_spread,
         "zero_spread_median_detected": median_spread <= 0.0,
+        "missing_or_unreliable_spread_detected": unreliable_spread,
+        "configured_fallback_spread_points": fallback_pts,
+        "effective_simulated_mean_spread_points": round(eff_mean_pts, 2),
         "bar_count": bar_count,
         "short_sample_warning": bar_count < 3000,
     }
@@ -297,6 +459,38 @@ class DeterministicEvidenceGuard:
                 )
             )
 
+    @staticmethod
+    def _check_spread_interpretation(
+        text_blob: str,
+        unreliable_spread: bool,
+        fallback_points: float | None,
+        field_name: str,
+        contradictions: list[EvidenceContradiction],
+    ) -> None:
+        if not unreliable_spread:
+            return
+        if _has_unnegated_pattern(text_blob, _ZERO_SPREAD_LIQUIDITY_CLAIM_RE, _NEGATED_ZERO_SPREAD_RE) or _has_unnegated_pattern(
+            text_blob, _ZERO_COST_CLAIM_RE, _NEGATED_ZERO_SPREAD_RE
+        ):
+            fb_note = (
+                f"Simulator substitutes configured fallback spread of {fallback_points:.1f} pts on zero-spread bars."
+                if fallback_points is not None
+                else "Zero recorded spread is a broker feed artifact, not zero execution cost."
+            )
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="ZERO_SPREAD_MISINTERPRETED_AS_LIQUIDITY_OR_ZERO_COST",
+                    severity="error",
+                    field=field_name,
+                    expected_fact=f"missing_or_unreliable_spread_detected=True; {fb_note}",
+                    observed_claim="Interpreted zero recorded spread as proof of liquidity or zero/minimal execution costs.",
+                    message=(
+                        "Analytical contradiction: zero recorded MT5 spread is a feed artifact, not proof of high "
+                        f"liquidity or zero execution cost. {fb_note}"
+                    ),
+                )
+            )
+
     @classmethod
     def validate_market_analyst(
         cls,
@@ -311,6 +505,8 @@ class DeterministicEvidenceGuard:
             "sample_period_volatility",
             "mean_atr_pct_of_price",
             "median_spread_points",
+            "effective_simulated_mean_spread_points",
+            "missing_or_unreliable_spread_detected",
             "max_spread_points",
             "bar_count",
         ]
@@ -337,7 +533,8 @@ class DeterministicEvidenceGuard:
 
         # 2. Prevent positive autocorrelation being automatically described as mean reversion (and vice versa)
         regime_text = " ".join(
-            str(payload.get(k, "")) for k in ("regime_hypothesis", "proposed_mechanism", "summary")
+            str(payload.get(k, ""))
+            for k in ("regime_hypothesis", "proposed_mechanism", "summary", "reason_for_testing")
         )
         if expected_dir == "positive" and _has_unnegated_pattern(
             regime_text, _MEAN_REVERSION_CLAIM_RE, _NEGATED_MEAN_REV_RE
@@ -370,6 +567,13 @@ class DeterministicEvidenceGuard:
                 )
             )
 
+        cls._check_spread_interpretation(
+            regime_text,
+            bool(market_facts.get("missing_or_unreliable_spread_detected", False)),
+            market_facts.get("configured_fallback_spread_points"),
+            "proposed_mechanism",
+            contradictions,
+        )
         cls._check_universal_epistemic_rules(regime_text, contradictions)
 
         if not payload.get("evidence_references"):
@@ -538,13 +742,49 @@ class DeterministicEvidenceGuard:
         role: str,
         payload: dict[str, Any],
         backtest_facts: dict[str, Any] | None = None,
+        spread_context: dict[str, Any] | None = None,
+        market_facts: dict[str, Any] | None = None,
     ) -> EvidenceValidationReport:
         contradictions: list[EvidenceContradiction] = []
         warnings: list[str] = []
         checked = ["epistemic_rules"]
 
-        summary_text = str(payload.get("summary", ""))
+        summary_text = " ".join(
+            str(payload.get(k, ""))
+            for k in ("summary", "rationale", "entry_rule", "next_bounded_experiment")
+            if payload.get(k)
+        )
         cls._check_universal_epistemic_rules(summary_text, contradictions)
+
+        if isinstance(spread_context, dict):
+            checked.append("spread_interpretation")
+            cls._check_spread_interpretation(
+                summary_text,
+                bool(spread_context.get("missing_or_unreliable_spread_detected", False)),
+                spread_context.get("configured_fallback_spread_points"),
+                "rationale" if role == "strategy_researcher" else "summary",
+                contradictions,
+            )
+
+        if role == "research_coordinator":
+            checked.append("hypothesis_discipline")
+            autocorr_dir = (market_facts or {}).get("autocorr_direction")
+            if autocorr_dir != "negative" and _has_unnegated_pattern(
+                summary_text, _BREAKOUT_PROVES_MEAN_REV_RE, _NEGATED_BREAKOUT_MEAN_REV_RE
+            ):
+                contradictions.append(
+                    EvidenceContradiction(
+                        rule_id="BREAKOUT_FAILURE_CONFLATED_WITH_MEAN_REVERSION",
+                        severity="error",
+                        field="next_bounded_experiment",
+                        expected_fact=f"autocorr_direction={autocorr_dir}; breakout failure does not prove mean reversion.",
+                        observed_claim="Concluded breakout failure proves/implies mean reversion without negative-autocorr evidence.",
+                        message=(
+                            "Hypothesis-discipline violation: failure of a breakout strategy does NOT prove "
+                            "mean reversion; any mean-reversion proposal requires independent supporting evidence."
+                        ),
+                    )
+                )
 
         if backtest_facts is not None:
             checked.extend(["out_of_sample_net_profit", "anti_leakage_passed", "risk_halted"])

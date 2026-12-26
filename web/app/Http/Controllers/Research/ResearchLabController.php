@@ -73,6 +73,8 @@ class ResearchLabController extends Controller
             'reasoning_mode' => ['sometimes', 'string', 'in:auto,default,disable_thinking,reasoning_budget'],
             'pin_strategy' => ['sometimes', 'boolean'],
             'pin_params' => ['sometimes', 'boolean'],
+            'evaluation_mode' => ['sometimes', 'string', 'in:regression_70_30,research_60_20_20'],
+            'unlock_final_holdout' => ['sometimes', 'boolean'],
             'approve_external' => ['sometimes', 'boolean'],
             'execution_mode' => ['sometimes', 'string', 'in:sync,async'],
         ]);
@@ -126,6 +128,8 @@ class ResearchLabController extends Controller
                 'reasoning_mode' => $validated['reasoning_mode'] ?? null,
                 'pin_strategy' => (bool) ($validated['pin_strategy'] ?? true),
                 'pin_params' => (bool) ($validated['pin_params'] ?? false),
+                'evaluation_mode' => $validated['evaluation_mode'] ?? 'regression_70_30',
+                'unlock_final_holdout' => (bool) ($validated['unlock_final_holdout'] ?? false),
                 'approve_external' => $approveExternal,
             ];
 
@@ -302,17 +306,22 @@ class ResearchLabController extends Controller
     }
 
     /**
-     * Explicit user control for the optional, disabled-by-default background research worker.
+     * Explicit user control for the bounded, disabled-by-default background research worker.
      */
     public function controlWorker(Request $request): RedirectResponse
     {
         $validated = $request->validate([
-            'action' => ['required', 'string', 'in:enable,pause,stop,tick'],
+            'action' => ['required', 'string', 'in:enable,pause,resume,stop,shutdown,emergency_stop,clear_emergency_stop,tick,recover'],
             'max_experiments' => ['sometimes', 'integer', 'min:1', 'max:50'],
             'max_requests' => ['sometimes', 'integer', 'min:1', 'max:20'],
             'daily_budget' => ['sometimes', 'integer', 'min:1', 'max:1000'],
-            'token_budget' => ['sometimes', 'integer', 'min:500', 'max:200000'],
-            'schedule_seconds' => ['sometimes', 'integer', 'min:30', 'max:86400'],
+            'daily_job_limit' => ['sometimes', 'integer', 'min:1', 'max:200'],
+            'daily_token_limit' => ['sometimes', 'integer', 'min:1000', 'max:500000'],
+            'token_budget' => ['sometimes', 'integer', 'min:500', 'max:100000'],
+            'schedule_seconds' => ['sometimes', 'integer', 'min:0', 'max:86400'],
+            'storage_quota_mb' => ['sometimes', 'integer', 'min:10', 'max:100000'],
+            'max_consecutive_failures' => ['sometimes', 'integer', 'min:1', 'max:20'],
+            'reason' => ['nullable', 'string', 'max:250'],
         ]);
 
         try {
@@ -325,16 +334,34 @@ class ResearchLabController extends Controller
                 return back()->with('flash', ['type' => 'success', 'message' => $msg]);
             }
 
+            if ($validated['action'] === 'recover') {
+                $res = $this->engineBridge->workerRecover();
+                $rec = $res['recovery'] ?? [];
+                $count = (int) ($rec['total_recovered'] ?? 0);
+
+                return back()->with('flash', [
+                    'type' => 'success',
+                    'message' => "Crash-recovery audit completed ({$count} interrupted/stale job(s) processed).",
+                ]);
+            }
+
             $this->engineBridge->workerControl($validated['action'], [
                 'max_experiments' => $validated['max_experiments'] ?? null,
                 'max_requests' => $validated['max_requests'] ?? null,
                 'daily_budget' => $validated['daily_budget'] ?? null,
+                'daily_job_limit' => $validated['daily_job_limit'] ?? null,
+                'daily_token_limit' => $validated['daily_token_limit'] ?? null,
                 'token_budget' => $validated['token_budget'] ?? null,
                 'schedule_seconds' => $validated['schedule_seconds'] ?? null,
+                'storage_quota_mb' => $validated['storage_quota_mb'] ?? null,
+                'max_consecutive_failures' => $validated['max_consecutive_failures'] ?? null,
+                'reason' => $validated['reason'] ?? null,
             ]);
 
+            $flashType = $validated['action'] === 'emergency_stop' ? 'warning' : 'success';
+
             return back()->with('flash', [
-                'type' => 'success',
+                'type' => $flashType,
                 'message' => "Background research worker updated: action={$validated['action']}.",
             ]);
         } catch (Throwable $e) {
@@ -342,6 +369,42 @@ class ResearchLabController extends Controller
                 'type' => 'error',
                 'message' => 'Worker control failed: '.$e->getMessage(),
             ]);
+        }
+    }
+
+    /**
+     * Cancel a queued or non-terminal background research job.
+     */
+    public function cancelWorkerJob(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'job_id' => ['required', 'string', 'max:64'],
+        ]);
+
+        try {
+            $this->engineBridge->workerCancel($validated['job_id']);
+
+            return back()->with('flash', [
+                'type' => 'success',
+                'message' => "Cancelled background job {$validated['job_id']}.",
+            ]);
+        } catch (Throwable $e) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'Unable to cancel job: '.$e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Live read-only JSON status snapshot for the Background Research Control Center.
+     */
+    public function workerStatusApi(): JsonResponse
+    {
+        try {
+            return response()->json($this->engineBridge->workerStatus());
+        } catch (Throwable $e) {
+            return response()->json(['ok' => false, 'error' => $e->getMessage()], 500);
         }
     }
 
@@ -357,7 +420,16 @@ class ResearchLabController extends Controller
             'model' => ['nullable', 'string', 'max:128'],
             'random_seed' => ['sometimes', 'integer', 'min:0', 'max:2147483647'],
             'max_rounds' => ['sometimes', 'integer', 'min:1', 'max:3'],
+            'evaluation_mode' => ['sometimes', 'string', 'in:regression_70_30,research_60_20_20'],
+            'reconsideration_reason' => ['nullable', 'string', 'max:300'],
         ]);
+
+        if ($validated['provider'] === 'nvidia_nim') {
+            return back()->with('flash', [
+                'type' => 'warning',
+                'message' => 'External NVIDIA background jobs remain disabled by default and require separate explicit authorization.',
+            ]);
+        }
 
         $dataset = MarketDataset::query()->where('uuid', $validated['dataset_uuid'])->firstOrFail();
 
@@ -369,6 +441,8 @@ class ResearchLabController extends Controller
                 model: $validated['model'] ?? null,
                 seed: (int) ($validated['random_seed'] ?? 42),
                 maxRounds: (int) ($validated['max_rounds'] ?? 1),
+                evaluationMode: $validated['evaluation_mode'] ?? 'research_60_20_20',
+                reconsiderationReason: $validated['reconsideration_reason'] ?? null,
             );
 
             return back()->with('flash', [

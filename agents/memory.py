@@ -12,6 +12,7 @@ from typing import Any
 from agents.schemas import (
     AgentExecutionOutcome,
     CycleHealthStatus,
+    EvaluationMode,
     EvaluationStage,
     EvidenceClassification,
     EvidenceGuardStatus,
@@ -103,6 +104,7 @@ class ResearchMemoryStore:
         training_period: dict[str, str] | None = None,
         validation_period: dict[str, str] | None = None,
         holdout_period: dict[str, str] | None = None,
+        evaluation_mode: EvaluationMode = "regression_70_30",
         evaluation_stage: EvaluationStage | None = None,
         evidence_origin: EvidenceOrigin | None = None,
         evidence_classification: EvidenceClassification | None = None,
@@ -144,11 +146,21 @@ class ResearchMemoryStore:
         }
         resolved_origin: EvidenceOrigin = evidence_origin or origin_defaults.get(str(category), "legacy_unknown")
 
-        if category == "backtest_outcome" or is_holdout_result:
+        if (
+            evidence_classification == "validation_only"
+            and not is_holdout_result
+            and not derived_from_holdout
+            and not parent_has_holdout
+        ):
+            eff_is_holdout = False
+            eff_derived = False
+            eff_classification: EvidenceClassification = "validation_only"
+            eff_stage: EvaluationStage = evaluation_stage or "validation_selection"
+        elif category == "backtest_outcome" or is_holdout_result:
             eff_is_holdout = True
             eff_derived = True
-            eff_classification: EvidenceClassification = "holdout_direct"
-            eff_stage: EvaluationStage = evaluation_stage or "protected_holdout"
+            eff_classification = "holdout_direct"
+            eff_stage = evaluation_stage or "protected_holdout"
         elif (
             category in ("reviewer_finding", "research_decision")
             or derived_from_holdout
@@ -203,6 +215,7 @@ class ResearchMemoryStore:
             training_period=training_period,
             validation_period=validation_period,
             holdout_period=holdout_period,
+            evaluation_mode=evaluation_mode,
             evaluation_stage=eff_stage,
             evidence_origin=resolved_origin,
             evidence_classification=eff_classification,
@@ -262,6 +275,7 @@ class ResearchMemoryStore:
         scanned = 0
         excl_holdout_direct = 0
         excl_holdout_derived = 0
+        excl_validation = 0
         excl_legacy = 0
         excl_temporal = 0
 
@@ -276,6 +290,9 @@ class ResearchMemoryStore:
             scanned += 1
 
             if exclude_holdout:
+                if entry.evidence_classification == "validation_only":
+                    excl_validation += 1
+                    continue
                 if (
                     entry.is_holdout_result
                     or entry.category == "backtest_outcome"
@@ -308,13 +325,14 @@ class ResearchMemoryStore:
             if len(results) < limit:
                 results.append(entry)
 
-        total_excluded = excl_holdout_direct + excl_holdout_derived + excl_legacy + excl_temporal
+        total_excluded = excl_holdout_direct + excl_holdout_derived + excl_validation + excl_legacy + excl_temporal
         audit = {
             "scanned_matching_symbol_timeframe": scanned,
             "retrieved_count": len(results),
             "excluded_total_count": total_excluded,
             "excluded_holdout_direct_count": excl_holdout_direct,
             "excluded_holdout_derived_count": excl_holdout_derived,
+            "excluded_validation_count": excl_validation,
             "excluded_legacy_quarantined_count": excl_legacy,
             "excluded_temporal_count": excl_temporal,
             "holdout_protection_enforced": bool(exclude_holdout),

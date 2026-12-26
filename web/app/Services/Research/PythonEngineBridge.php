@@ -404,6 +404,14 @@ class PythonEngineBridge
             if ($noRetries) {
                 $args[] = '--no-retries';
             }
+            $evalMode = (string) ($options['evaluation_mode'] ?? $cfg['evaluation_mode'] ?? '');
+            if ($evalMode === 'research_60_20_20' || $evalMode === 'regression_70_30') {
+                $args[] = '--evaluation-mode';
+                $args[] = $evalMode;
+            }
+            if ((bool) ($options['unlock_final_holdout'] ?? $cfg['unlock_final_holdout'] ?? false)) {
+                $args[] = '--unlock-holdout';
+            }
 
             $payload = $this->invokeCli(
                 $args,
@@ -541,7 +549,7 @@ class PythonEngineBridge
     }
 
     /**
-     * @param  array<string, int|null>  $limits
+     * @param  array<string, int|string|null>  $limits
      * @return array<string, mixed>
      */
     public function workerControl(string $action, array $limits = []): array
@@ -551,20 +559,29 @@ class PythonEngineBridge
             'max_experiments' => '--max-experiments',
             'max_requests' => '--max-requests',
             'daily_budget' => '--daily-budget',
+            'daily_job_limit' => '--daily-job-limit',
+            'daily_token_limit' => '--daily-token-limit',
             'token_budget' => '--token-budget',
             'schedule_seconds' => '--schedule-seconds',
+            'storage_quota_mb' => '--storage-quota-mb',
+            'max_consecutive_failures' => '--max-consecutive-failures',
+            'reason' => '--reason',
         ];
         foreach ($flagMap as $key => $flag) {
-            if (isset($limits[$key]) && $limits[$key] !== null) {
+            if (isset($limits[$key]) && $limits[$key] !== null && $limits[$key] !== '') {
                 $args[] = $flag;
                 $args[] = (string) $limits[$key];
             }
         }
 
         $res = $this->invokeCli($args, timeoutSeconds: 20);
+        if (! ($res['ok'] ?? true)) {
+            throw new RuntimeException((string) ($res['error'] ?? "Worker control action [{$action}] failed."));
+        }
         $this->audit->record(
             eventType: 'worker.control',
             context: ['action' => $action, 'limits' => $limits],
+            severity: $action === 'emergency_stop' ? AuditEvent::SEVERITY_WARNING : AuditEvent::SEVERITY_INFO,
         );
 
         return $res;
@@ -573,17 +590,62 @@ class PythonEngineBridge
     /**
      * @return array<string, mixed>
      */
-    public function workerEnqueue(MarketDataset $dataset, ?string $strategyOverride, string $provider, ?string $model, int $seed, int $maxRounds): array
+    public function workerCancel(string $jobId): array
     {
+        $res = $this->invokeCli(['worker-cancel', '--job-id', $jobId], timeoutSeconds: 20);
+        if (! ($res['ok'] ?? true)) {
+            throw new RuntimeException((string) ($res['error'] ?? "Unable to cancel job [{$jobId}]."));
+        }
+        $this->audit->record(
+            eventType: 'worker.cancelled',
+            context: ['job_id' => $jobId],
+        );
+
+        return $res;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function workerRecover(): array
+    {
+        $res = $this->invokeCli(['worker-recover'], timeoutSeconds: 20);
+        $this->audit->record(
+            eventType: 'worker.recover',
+            context: ['recovery' => $res['recovery'] ?? null],
+        );
+
+        return $res;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function workerEnqueue(
+        MarketDataset $dataset,
+        ?string $strategyOverride,
+        string $provider,
+        ?string $model,
+        int $seed,
+        int $maxRounds,
+        string $evaluationMode = 'research_60_20_20',
+        ?string $reconsiderationReason = null
+    ): array {
         $args = [
             'worker-enqueue',
             '--dataset-path', $dataset->storage_path,
+            '--dataset-id', $dataset->uuid,
             '--symbol', $dataset->symbol,
             '--timeframe', $dataset->timeframe,
             '--provider', $provider,
             '--seed', (string) $seed,
             '--max-rounds', (string) max(1, min($maxRounds, 3)),
+            '--evaluation-mode', $evaluationMode,
         ];
+        if (! empty($dataset->sha256)) {
+            $args[] = '--dataset-sha256';
+            $args[] = (string) $dataset->sha256;
+        }
         if ($strategyOverride !== null && $strategyOverride !== '') {
             $args[] = '--strategy-override';
             $args[] = $strategyOverride;
@@ -592,14 +654,22 @@ class PythonEngineBridge
             $args[] = '--model';
             $args[] = trim($model);
         }
+        if ($reconsiderationReason !== null && trim($reconsiderationReason) !== '') {
+            $args[] = '--reconsideration-reason';
+            $args[] = trim($reconsiderationReason);
+        }
 
         $res = $this->invokeCli($args, timeoutSeconds: 20);
+        if (! ($res['ok'] ?? true)) {
+            throw new RuntimeException((string) ($res['error'] ?? 'Unable to enqueue background job.'));
+        }
         $this->audit->record(
             eventType: 'worker.enqueued',
             context: [
                 'symbol' => $dataset->symbol,
                 'timeframe' => $dataset->timeframe,
                 'provider' => $provider,
+                'evaluation_mode' => $evaluationMode,
                 'job_id' => $res['job']['job_id'] ?? null,
             ],
         );

@@ -100,31 +100,109 @@ export interface LabAndWorkerState {
         state: {
             enabled: boolean;
             status: string;
+            max_concurrent_experiments?: number;
             max_experiments_per_session: number;
             max_requests_per_experiment: number;
             daily_request_budget: number;
             token_budget: number;
+            max_job_duration_seconds?: number;
+            automatic_external_retries?: number;
             max_queue_depth: number;
             schedule_interval_seconds: number;
             allow_external_provider: boolean;
+            broker_orders_prohibited?: boolean;
+            emergency_stop?: boolean;
+            emergency_stop_reason?: string | null;
+            shutdown_requested?: boolean;
             session_completed_count: number;
             failed_job_count: number;
             recovered_job_count: number;
+            interrupted_job_count?: number;
             current_job_id: string | null;
+            current_stage?: string | null;
+            current_agent?: string | null;
+            completed_agents?: string[];
+            worker_heartbeat_utc?: string | null;
             last_successful_cycle_utc: string | null;
             next_scheduled_cycle_utc: string | null;
         };
+        lock?: {
+            locked: boolean;
+            details: Record<string, unknown> | null;
+        };
         queue_depth: number;
+        counts_by_status?: Record<string, number>;
         recent_jobs: Array<{
             job_id: string;
             symbol: string;
             timeframe: string;
             strategy_override: string | null;
             requested_provider: string;
+            evaluation_mode?: string;
+            current_stage?: string | null;
             status: string;
             error_message: string | null;
             created_at_utc: string;
         }>;
+        budget?: {
+            policy: {
+                daily_job_limit: number;
+                min_interval_between_experiments_seconds: number;
+                daily_api_request_limit: number;
+                daily_token_limit: number;
+                storage_quota_mb: number;
+                max_consecutive_failures: number;
+                max_requests_per_job: number;
+                max_tokens_per_job: number;
+                max_job_duration_seconds: number;
+                automatic_external_retries: number;
+                broker_orders_prohibited: boolean;
+            };
+            emergency_stop: boolean;
+            emergency_stop_reason: string | null;
+            consecutive_failures: number;
+            today: {
+                date_utc: string;
+                jobs_started: number;
+                jobs_completed: number;
+                jobs_failed: number;
+                manual_jobs: number;
+                background_jobs: number;
+                api_requests: number;
+                api_tokens: number;
+            };
+            storage?: {
+                used_bytes: number;
+                used_mb: number;
+                quota_mb: number;
+                within_quota: boolean;
+            };
+        };
+        memory_growth?: {
+            total_memory_entries: number;
+            registry_records: number;
+            holdout_inspections: number;
+            pending_proposals: number;
+        };
+        failure_categories?: Record<string, number>;
+        recent_findings?: Array<{
+            record_id: string;
+            symbol: string;
+            timeframe: string;
+            strategy_family: string;
+            evaluation_mode: string;
+            research_status: string;
+            failure_categories: string[];
+        }>;
+        recent_proposals?: Array<{
+            proposal_id: string;
+            symbol: string;
+            timeframe: string;
+            proposed_strategy_family: string;
+            reason_for_testing: string;
+            status: string;
+        }>;
+        holdout_integrity_warnings?: string[];
     };
 }
 

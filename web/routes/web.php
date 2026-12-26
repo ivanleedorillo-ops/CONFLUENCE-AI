@@ -14,15 +14,17 @@ Route::prefix('research')->name('research.')->group(function () {
     Route::post('/experiments/{experiment:uuid}/run', [ResearchActionController::class, 'runExperiment'])->name('experiments.run');
     Route::post('/experiments/{experiment:uuid}/cancel', [ResearchActionController::class, 'cancelExperiment'])->name('experiments.cancel');
 
-    // V1.2 NVIDIA NIM connection test, AI Experimentation Lab, and Optional Background Worker
+    // V1.2–V1.4 NVIDIA NIM connection test, AI Experimentation Lab, and Bounded Background Worker
     Route::post('/nvidia/test-connection', [ResearchLabController::class, 'testNvidiaConnection'])->name('nvidia.test');
     Route::post('/lab/experiments', [ResearchLabController::class, 'startLabExperiment'])->name('lab.experiments.store');
     Route::post('/worker/control', [ResearchLabController::class, 'controlWorker'])->name('worker.control');
     Route::post('/worker/enqueue', [ResearchLabController::class, 'enqueueWorkerJob'])->name('worker.enqueue');
+    Route::post('/worker/cancel', [ResearchLabController::class, 'cancelWorkerJob'])->name('worker.cancel');
 });
 
 Route::prefix('api/research')->name('api.research.')->group(function () {
     Route::get('/health', [DashboardController::class, 'health'])->name('health');
+    Route::get('/worker/status', [ResearchLabController::class, 'workerStatusApi'])->name('worker.status');
     Route::get('/backtests/{backtestRun:uuid}', [ResearchActionController::class, 'showBacktestRun'])->name('backtests.show');
     Route::get('/lab/experiments/{experiment:uuid}', [ResearchLabController::class, 'showLabExperiment'])->name('lab.experiments.show');
     Route::get('/lab/experiments/{experiment:uuid}/export', [ResearchLabController::class, 'exportLabReport'])->name('lab.experiments.export');

@@ -291,21 +291,33 @@ class DashboardController extends Controller
             }
         }
 
-        // 3. Optional background worker state & bounded queue (disabled by default)
+        // 3. Optional background worker state, lock, shared budget ledger, registry & market-library telemetry
         $workerState = [
             'enabled' => false,
             'status' => 'stopped',
+            'max_concurrent_experiments' => 1,
             'max_experiments_per_session' => 5,
-            'max_requests_per_experiment' => 6,
+            'max_requests_per_experiment' => 5,
             'daily_request_budget' => 50,
-            'token_budget' => 16000,
+            'token_budget' => 12000,
+            'max_job_duration_seconds' => 660,
+            'automatic_external_retries' => 0,
             'max_queue_depth' => 20,
-            'schedule_interval_seconds' => 300,
+            'schedule_interval_seconds' => 60,
             'allow_external_provider' => false,
+            'broker_orders_prohibited' => true,
+            'emergency_stop' => false,
+            'emergency_stop_reason' => null,
+            'shutdown_requested' => false,
             'session_completed_count' => 0,
             'failed_job_count' => 0,
             'recovered_job_count' => 0,
+            'interrupted_job_count' => 0,
             'current_job_id' => null,
+            'current_stage' => null,
+            'current_agent' => null,
+            'completed_agents' => [],
+            'worker_heartbeat_utc' => null,
             'last_successful_cycle_utc' => null,
             'next_scheduled_cycle_utc' => null,
         ];
@@ -317,12 +329,144 @@ class DashboardController extends Controller
             }
         }
 
-        $workerQueue = [];
+        $workerLock = ['locked' => false, 'details' => null];
+        $workerLockFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'worker.lock';
+        if (is_file($workerLockFile) && is_readable($workerLockFile)) {
+            $lockDecoded = json_decode((string) file_get_contents($workerLockFile), true);
+            $workerLock = ['locked' => true, 'details' => is_array($lockDecoded) ? $lockDecoded : null];
+        }
+
+        $allWorkerJobs = [];
         $workerQueueFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'worker_queue.json';
         if (is_file($workerQueueFile) && is_readable($workerQueueFile)) {
             $decoded = json_decode((string) file_get_contents($workerQueueFile), true);
             if (is_array($decoded)) {
-                $workerQueue = array_slice(array_reverse($decoded), 0, 15);
+                $allWorkerJobs = $decoded;
+            }
+        }
+        $workerQueue = array_slice(array_reverse($allWorkerJobs), 0, 15);
+        $countsByStatus = [];
+        foreach ($allWorkerJobs as $j) {
+            $st = (string) ($j['status'] ?? 'unknown');
+            $countsByStatus[$st] = ($countsByStatus[$st] ?? 0) + 1;
+        }
+
+        // 4. Centralized shared budget ledger & storage usage
+        $budgetLedger = [
+            'policy' => [
+                'daily_job_limit' => 20,
+                'min_interval_between_experiments_seconds' => 60,
+                'daily_api_request_limit' => 50,
+                'daily_token_limit' => 60000,
+                'storage_quota_mb' => 2048,
+                'max_consecutive_failures' => 3,
+                'max_requests_per_job' => 5,
+                'max_tokens_per_job' => 12000,
+                'max_job_duration_seconds' => 660,
+                'automatic_external_retries' => 0,
+                'broker_orders_prohibited' => true,
+            ],
+            'emergency_stop' => false,
+            'emergency_stop_reason' => null,
+            'consecutive_failures' => 0,
+            'today' => [
+                'date_utc' => $today,
+                'jobs_started' => 0,
+                'jobs_completed' => 0,
+                'jobs_failed' => 0,
+                'manual_jobs' => 0,
+                'background_jobs' => 0,
+                'api_requests' => 0,
+                'api_tokens' => 0,
+            ],
+        ];
+        $ledgerFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'shared_budget_ledger.json';
+        if (is_file($ledgerFile) && is_readable($ledgerFile)) {
+            $decoded = json_decode((string) file_get_contents($ledgerFile), true);
+            if (is_array($decoded)) {
+                if (isset($decoded['policy']) && is_array($decoded['policy'])) {
+                    $budgetLedger['policy'] = array_merge($budgetLedger['policy'], $decoded['policy']);
+                }
+                $budgetLedger['emergency_stop'] = (bool) ($decoded['emergency_stop'] ?? false);
+                $budgetLedger['emergency_stop_reason'] = $decoded['emergency_stop_reason'] ?? null;
+                $budgetLedger['consecutive_failures'] = (int) ($decoded['consecutive_failures'] ?? 0);
+                if (isset($decoded['days'][$today]) && is_array($decoded['days'][$today])) {
+                    $budgetLedger['today'] = array_merge($budgetLedger['today'], $decoded['days'][$today]);
+                }
+            }
+        }
+
+        // Actual storage usage inside E:\CONFLUENCE-DATA
+        $usedBytes = 0;
+        if (is_dir($root)) {
+            try {
+                $it = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS)
+                );
+                foreach ($it as $fileInfo) {
+                    if ($fileInfo->isFile()) {
+                        $usedBytes += $fileInfo->getSize();
+                    }
+                }
+            } catch (Throwable) {
+                $usedBytes = 0;
+            }
+        }
+        $quotaMb = (int) ($budgetLedger['policy']['storage_quota_mb'] ?? 2048);
+        $budgetLedger['storage'] = [
+            'used_bytes' => $usedBytes,
+            'used_mb' => round($usedBytes / (1024 * 1024), 2),
+            'quota_mb' => $quotaMb,
+            'within_quota' => $usedBytes < ($quotaMb * 1024 * 1024),
+        ];
+
+        // 5. Structured Research Registry, Failure Categories & Follow-Up Proposals
+        $registryRecords = [];
+        $registryFile = $root.DIRECTORY_SEPARATOR.'research_memory'.DIRECTORY_SEPARATOR.'research_registry.json';
+        if (is_file($registryFile) && is_readable($registryFile)) {
+            $decoded = json_decode((string) file_get_contents($registryFile), true);
+            if (is_array($decoded)) {
+                $registryRecords = $decoded;
+            }
+        }
+        $failureCategoryCounts = [];
+        foreach ($registryRecords as $rec) {
+            foreach (($rec['failure_categories'] ?? []) as $cat) {
+                $failureCategoryCounts[$cat] = ($failureCategoryCounts[$cat] ?? 0) + 1;
+            }
+        }
+
+        $proposals = [];
+        $proposalsFile = $root.DIRECTORY_SEPARATOR.'research_memory'.DIRECTORY_SEPARATOR.'followup_proposals.json';
+        if (is_file($proposalsFile) && is_readable($proposalsFile)) {
+            $decoded = json_decode((string) file_get_contents($proposalsFile), true);
+            if (is_array($decoded)) {
+                $proposals = array_slice(array_reverse($decoded), 0, 8);
+            }
+        }
+
+        // 6. Holdout exposure & memory growth summary
+        $memoryTotalLines = 0;
+        $memFile = $root.DIRECTORY_SEPARATOR.'research_memory'.DIRECTORY_SEPARATOR.'memory_log.jsonl';
+        if (is_file($memFile) && is_readable($memFile)) {
+            $memLines = @file($memFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            $memoryTotalLines = is_array($memLines) ? count($memLines) : 0;
+        }
+        $holdoutRegistryCount = 0;
+        $holdoutRegFile = $root.DIRECTORY_SEPARATOR.'research_memory'.DIRECTORY_SEPARATOR.'holdout_exposure_registry.json';
+        if (is_file($holdoutRegFile) && is_readable($holdoutRegFile)) {
+            $hDec = json_decode((string) file_get_contents($holdoutRegFile), true);
+            if (is_array($hDec)) {
+                $holdoutRegistryCount = count($hDec);
+            }
+        }
+        $holdoutWarnings = [];
+        foreach (MarketDataset::query()->where('status', MarketDataset::STATUS_VALIDATED)->get() as $dsItem) {
+            if ($dsItem->period_start && $dsItem->period_end) {
+                $spanDays = $dsItem->period_start->diffInDays($dsItem->period_end);
+                if ($spanDays < 180) {
+                    $holdoutWarnings[] = "{$dsItem->symbol} {$dsItem->timeframe} spans only {$spanDays} days (< 180d minimum for multi-regime durability).";
+                }
             }
         }
 
@@ -341,8 +485,21 @@ class DashboardController extends Controller
             'provider_comparison' => $providerComparison,
             'worker' => [
                 'state' => $workerState,
-                'queue_depth' => count(array_filter($workerQueue, fn ($j) => ($j['status'] ?? '') === 'queued')),
+                'lock' => $workerLock,
+                'queue_depth' => count(array_filter($allWorkerJobs, fn ($j) => ($j['status'] ?? '') === 'queued')),
+                'counts_by_status' => $countsByStatus,
                 'recent_jobs' => $workerQueue,
+                'budget' => $budgetLedger,
+                'memory_growth' => [
+                    'total_memory_entries' => $memoryTotalLines,
+                    'registry_records' => count($registryRecords),
+                    'holdout_inspections' => $holdoutRegistryCount,
+                    'pending_proposals' => count(array_filter($proposals, fn ($p) => ($p['status'] ?? '') === 'proposed_pending_approval')),
+                ],
+                'failure_categories' => $failureCategoryCounts,
+                'recent_findings' => array_slice(array_reverse($registryRecords), 0, 8),
+                'recent_proposals' => $proposals,
+                'holdout_integrity_warnings' => array_slice($holdoutWarnings, 0, 8),
             ],
         ];
     }

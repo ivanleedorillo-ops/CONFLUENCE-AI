@@ -32,6 +32,7 @@ AgentExecutionOutcome = Literal[
     "no_usable_output",
 ]
 CycleHealthStatus = Literal["completed", "completed_degraded", "failed"]
+EvaluationMode = Literal["regression_70_30", "research_60_20_20"]
 AutocorrDirection = Literal["positive", "negative", "near_zero"]
 ProfitabilityStatus = Literal["profitable", "unprofitable", "flat"]
 BenchmarkComparisonStatus = Literal[
@@ -77,6 +78,9 @@ class MarketAnalystOutputSchema(BaseModel):
     proposed_mechanism: str = Field(..., min_length=10, max_length=600)
     falsification_criteria: str = Field(..., min_length=10, max_length=600)
     recommended_baseline_strategy: ApprovedStrategyName
+    supporting_observations: list[str] = Field(default_factory=list)
+    explicit_assumptions: list[str] = Field(default_factory=list)
+    reason_for_testing: str | None = Field(default=None, max_length=400)
     evidence_references: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(..., min_length=1)
     summary: str = Field(..., min_length=10, max_length=800)
@@ -233,6 +237,7 @@ class ResearchMemoryEntry(BaseModel):
     training_period: dict[str, str] | None = None
     validation_period: dict[str, str] | None = None
     holdout_period: dict[str, str] | None = None
+    evaluation_mode: EvaluationMode = "regression_70_30"
     evaluation_stage: EvaluationStage = "legacy_unclassified"
     evidence_origin: EvidenceOrigin = "legacy_unknown"
     evidence_classification: EvidenceClassification = "quarantined_legacy"

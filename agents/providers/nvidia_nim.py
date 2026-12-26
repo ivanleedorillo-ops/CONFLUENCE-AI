@@ -715,6 +715,19 @@ class NvidiaNimProvider:
             raise ProviderBudgetExhaustedError(
                 "Subsequent NVIDIA NIM calls halted after prior provider usage exceeded reserved token budget."
             )
+        if self._storage is not None:
+            ledger_path = self._storage.resolve_safe_path(Path("checkpoints/shared_budget_ledger.json"))
+            if ledger_path.is_file():
+                try:
+                    ledger_doc = json.loads(ledger_path.read_text(encoding="utf-8"))
+                    if bool(ledger_doc.get("emergency_stop", False)):
+                        raise ProviderBudgetExhaustedError(
+                            f"Emergency stop is active: {ledger_doc.get('emergency_stop_reason') or 'operator halt'}."
+                        )
+                except ProviderBudgetExhaustedError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    pass
         if self.budget.requests_used >= self.budget.max_requests_per_cycle:
             raise ProviderBudgetExhaustedError(
                 f"Cycle API request budget exhausted ({self.budget.requests_used}/{self.budget.max_requests_per_cycle})."

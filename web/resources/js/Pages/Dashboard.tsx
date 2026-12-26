@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Head, router, usePage } from '@inertiajs/react';
 import { BacktestDetailPayload, BacktestVisualizerPanel } from '../Components/BacktestCharts';
+import { BackgroundResearchControlCenter } from '../Components/BackgroundResearchControlCenter';
 import { ExperimentationLab, LabAndWorkerState } from '../Components/ExperimentationLab';
 
 interface FlashMessage {
@@ -190,6 +191,7 @@ interface DashboardProps {
 type TabKey =
     | 'overview'
     | 'lab'
+    | 'background'
     | 'datasets'
     | 'strategies'
     | 'experiments'
@@ -202,6 +204,7 @@ type TabKey =
 const TABS: { key: TabKey; label: string }[] = [
     { key: 'overview', label: 'Overview' },
     { key: 'lab', label: 'AI Experimentation Lab' },
+    { key: 'background', label: 'Background Research' },
     { key: 'datasets', label: 'Market Datasets' },
     { key: 'strategies', label: 'Strategies' },
     { key: 'experiments', label: 'Experiments' },
@@ -572,6 +575,14 @@ export default function Dashboard({
                             experiments={experiments}
                             labState={labState}
                             onInspectBacktest={handleInspectBacktest}
+                        />
+                    )}
+
+                    {/* BACKGROUND RESEARCH CONTROL CENTER TAB (V1.4) */}
+                    {activeTab === 'background' && (
+                        <BackgroundResearchControlCenter
+                            datasets={datasets}
+                            labState={labState}
                         />
                     )}
 

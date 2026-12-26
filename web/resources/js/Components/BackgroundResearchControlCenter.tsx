@@ -1,0 +1,574 @@
+import React, { useState } from 'react';
+import { router } from '@inertiajs/react';
+import { LabAndWorkerState, LabDatasetOption } from './ExperimentationLab';
+
+function formatUtc(iso: string | null | undefined): string {
+    if (!iso) return 'None recorded';
+    return iso.replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+function jobStatusBadge(status: string): string {
+    switch (status) {
+        case 'completed':
+            return 'border-emerald-700 bg-emerald-950 text-emerald-200';
+        case 'completed_degraded':
+            return 'border-amber-700 bg-amber-950 text-amber-200';
+        case 'running':
+        case 'validating':
+            return 'border-cyan-700 bg-cyan-950 text-cyan-200';
+        case 'queued':
+        case 'recoverable':
+            return 'border-slate-700 bg-slate-900 text-slate-200';
+        case 'paused':
+            return 'border-amber-800 bg-amber-950/60 text-amber-300';
+        case 'budget_exhausted':
+        case 'interrupted':
+        case 'failed':
+            return 'border-rose-700 bg-rose-950 text-rose-200';
+        case 'cancelled':
+            return 'border-slate-700 bg-slate-950 text-slate-400';
+        default:
+            return 'border-slate-700 bg-slate-950 text-slate-300';
+    }
+}
+
+export function BackgroundResearchControlCenter({
+    datasets,
+    labState,
+}: {
+    datasets: LabDatasetOption[];
+    labState: LabAndWorkerState;
+}) {
+    const validDatasets = datasets.filter((d) => d.status !== 'invalid');
+    const [busy, setBusy] = useState<string | null>(null);
+    const [dsUuid, setDsUuid] = useState(validDatasets[0]?.uuid ?? '');
+    const [strategyName, setStrategyName] = useState('ma_crossover');
+    const [evalMode, setEvalMode] = useState<'research_60_20_20' | 'regression_70_30'>('research_60_20_20');
+    const [seed, setSeed] = useState('42');
+    const [reconsiderationReason, setReconsiderationReason] = useState('');
+
+    const worker = labState.worker;
+    const wState = worker.state;
+    const lock = worker.lock;
+    const budget = worker.budget;
+    const memGrowth = worker.memory_growth;
+    const failureCats = worker.failure_categories ?? {};
+    const recentFindings = worker.recent_findings ?? [];
+    const recentProposals = worker.recent_proposals ?? [];
+    const holdoutWarnings = worker.holdout_integrity_warnings ?? [];
+    const emergencyActive = Boolean(wState.emergency_stop || budget?.emergency_stop);
+
+    const runAction = (
+        action:
+            | 'enable'
+            | 'pause'
+            | 'resume'
+            | 'stop'
+            | 'shutdown'
+            | 'emergency_stop'
+            | 'clear_emergency_stop'
+            | 'tick'
+            | 'recover'
+    ) => {
+        setBusy(action);
+        router.post(
+            '/research/worker/control',
+            {
+                action,
+                reason: action === 'emergency_stop' ? 'Operator emergency stop via Background Research Control Center.' : undefined,
+            },
+            { preserveScroll: true, onFinish: () => setBusy(null) }
+        );
+    };
+
+    const handleCancelJob = (jobId: string) => {
+        setBusy(`cancel-${jobId}`);
+        router.post(
+            '/research/worker/cancel',
+            { job_id: jobId },
+            { preserveScroll: true, onFinish: () => setBusy(null) }
+        );
+    };
+
+    const handleEnqueue = (e: React.FormEvent) => {
+        e.preventDefault();
+        const chosenDs = dsUuid || validDatasets[0]?.uuid;
+        if (!chosenDs) return;
+        setBusy('enqueue');
+        router.post(
+            '/research/worker/enqueue',
+            {
+                dataset_uuid: chosenDs,
+                strategy_name: strategyName,
+                provider: 'local_deterministic',
+                random_seed: Number(seed),
+                max_rounds: 1,
+                evaluation_mode: evalMode,
+                reconsideration_reason: reconsiderationReason.trim() || undefined,
+            },
+            {
+                preserveScroll: true,
+                onFinish: () => {
+                    setBusy(null);
+                    setReconsiderationReason('');
+                },
+            }
+        );
+    };
+
+    const completedAgents = wState.completed_agents ?? [];
+    const failureEntries = Object.entries(failureCats);
+
+    return (
+        <div className="space-y-6">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                    <p className="text-xs font-semibold uppercase tracking-widest text-cyan-400">
+                        V1.4 Bounded Autonomous Research Foundation
+                    </p>
+                    <h1 className="text-2xl font-bold">Background Research Control Center</h1>
+                    <p className="mt-1 text-sm text-slate-400 max-w-3xl">
+                        Bounded, crash-recoverable local research orchestration. Disabled by default; external NVIDIA background execution requires separate explicit authorization. Broker order execution is permanently prohibited.
+                    </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <span
+                        className={`rounded-full border px-3 py-1 text-xs font-semibold uppercase ${
+                            emergencyActive
+                                ? 'border-rose-700 bg-rose-950 text-rose-200'
+                                : wState.enabled && wState.status === 'running'
+                                ? 'border-emerald-700 bg-emerald-950 text-emerald-200'
+                                : wState.status === 'paused'
+                                ? 'border-amber-700 bg-amber-950 text-amber-200'
+                                : 'border-slate-700 bg-slate-900 text-slate-300'
+                        }`}
+                    >
+                        Worker: {emergencyActive ? 'EMERGENCY STOPPED' : wState.status}
+                    </span>
+                    <span className="rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-xs font-mono text-slate-300">
+                        External NVIDIA BG: {wState.allow_external_provider ? 'OPTED IN' : 'DISABLED (DEFAULT)'}
+                    </span>
+                </div>
+            </div>
+
+            {emergencyActive && (
+                <div className="rounded-xl border border-rose-700 bg-rose-950/60 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-200">
+                    <div>
+                        <div className="font-semibold uppercase tracking-wide">Emergency Stop Active</div>
+                        <p className="mt-1">
+                            {wState.emergency_stop_reason || budget?.emergency_stop_reason || 'All background and manual research scheduling is halted.'}
+                        </p>
+                    </div>
+                    <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => runAction('clear_emergency_stop')}
+                        className="rounded-lg border border-rose-600 bg-rose-900 px-3 py-1.5 font-semibold text-rose-100 hover:bg-rose-800 disabled:opacity-50"
+                    >
+                        Clear Emergency Stop
+                    </button>
+                </div>
+            )}
+
+            {/* 1. Primary Operator Controls + Live Heartbeat / Stage Inspector */}
+            <div className="grid gap-4 lg:grid-cols-3">
+                <section className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-base font-semibold text-slate-100">Operator Controls &amp; Safety Gates</h2>
+                        <span className="text-[11px] font-mono text-slate-400">
+                            Lock: {lock?.locked ? 'HELD (Active Job)' : 'Free'} · Concurrency: 1
+                        </span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                        <button
+                            type="button"
+                            disabled={busy !== null || emergencyActive}
+                            onClick={() => runAction('enable')}
+                            className="rounded-lg border border-emerald-700 bg-emerald-950 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-900 disabled:opacity-50"
+                        >
+                            Start Local Deterministic Research
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null || emergencyActive}
+                            onClick={() => runAction('pause')}
+                            className="rounded-lg border border-amber-700 bg-amber-950 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-900 disabled:opacity-50"
+                        >
+                            Pause Scheduling
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null || emergencyActive}
+                            onClick={() => runAction('resume')}
+                            className="rounded-lg border border-cyan-700 bg-cyan-950 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                        >
+                            Resume Scheduling
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null || !wState.enabled || emergencyActive}
+                            onClick={() => runAction('tick')}
+                            className="rounded-lg border border-cyan-800 bg-slate-950 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-slate-800 disabled:opacity-50"
+                        >
+                            Process 1 Queued Job
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => runAction('recover')}
+                            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                        >
+                            Crash-Recovery Audit
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => runAction('shutdown')}
+                            className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                        >
+                            Graceful Worker Shutdown
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => runAction('emergency_stop')}
+                            className="rounded-lg border border-rose-700 bg-rose-950 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-900 disabled:opacity-50"
+                        >
+                            Emergency Stop
+                        </button>
+                    </div>
+
+                    {/* Real Stage, Agent & Heartbeat Telemetry (ZERO fabricated progress percentages!) */}
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs font-mono pt-2 border-t border-slate-800">
+                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+                            <div className="text-slate-500">Worker Heartbeat</div>
+                            <div className="mt-0.5 text-slate-200">{formatUtc(wState.worker_heartbeat_utc)}</div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+                            <div className="text-slate-500">Current Job</div>
+                            <div className="mt-0.5 text-cyan-300">{wState.current_job_id ?? 'Idle (None)'}</div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+                            <div className="text-slate-500">Current Stage</div>
+                            <div className="mt-0.5 text-slate-200">{wState.current_stage ?? 'idle'}</div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+                            <div className="text-slate-500">Current Agent</div>
+                            <div className="mt-0.5 text-slate-200">{wState.current_agent ?? 'None'}</div>
+                        </div>
+                    </div>
+
+                    <div className="text-xs">
+                        <span className="text-slate-400">Completed Agents (Current Job): </span>
+                        {completedAgents.length === 0 ? (
+                            <span className="font-mono text-slate-500">None yet (no fabricated progress bars)</span>
+                        ) : (
+                            <span className="inline-flex flex-wrap gap-1 ml-1">
+                                {completedAgents.map((role) => (
+                                    <span
+                                        key={role}
+                                        className="rounded border border-emerald-800 bg-emerald-950/60 px-2 py-0.5 font-mono text-[10px] text-emerald-300"
+                                    >
+                                        {role}
+                                    </span>
+                                ))}
+                            </span>
+                        )}
+                    </div>
+                </section>
+
+                {/* 2. Centralized Budgets, Storage & Memory Growth */}
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3 text-xs font-mono">
+                    <h2 className="text-base font-sans font-semibold text-slate-100">Shared Budgets, Storage &amp; Memory</h2>
+                    <div className="space-y-1.5">
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Daily Jobs (Started / Cap)</span>
+                            <span className="text-slate-100">
+                                {budget?.today?.jobs_started ?? 0} / {budget?.policy?.daily_job_limit ?? 20}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Jobs Done / Failed Today</span>
+                            <span className="text-slate-100">
+                                {budget?.today?.jobs_completed ?? 0} / {budget?.today?.jobs_failed ?? 0}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Daily API Requests</span>
+                            <span className="text-slate-100">
+                                {labState.today_api_usage.requests} / {budget?.policy?.daily_api_request_limit ?? 50}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Daily API Tokens</span>
+                            <span className="text-slate-100">
+                                {labState.today_api_usage.tokens.toLocaleString()} /{' '}
+                                {(budget?.policy?.daily_token_limit ?? 60000).toLocaleString()}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Consecutive Failures</span>
+                            <span
+                                className={
+                                    (budget?.consecutive_failures ?? 0) > 0 ? 'text-amber-300' : 'text-emerald-300'
+                                }
+                            >
+                                {budget?.consecutive_failures ?? 0} / {budget?.policy?.max_consecutive_failures ?? 3}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">E: Drive Storage Usage</span>
+                            <span className={budget?.storage?.within_quota === false ? 'text-rose-300' : 'text-slate-100'}>
+                                {budget?.storage?.used_mb ?? 0} MB / {budget?.storage?.quota_mb ?? 2048} MB
+                            </span>
+                        </div>
+                        <div className="flex justify-between pt-2 border-t border-slate-800">
+                            <span className="text-slate-400">Memory Entries / Registry</span>
+                            <span className="text-cyan-300">
+                                {memGrowth?.total_memory_entries ?? 0} / {memGrowth?.registry_records ?? 0}
+                            </span>
+                        </div>
+                        <div className="flex justify-between">
+                            <span className="text-slate-400">Pending Follow-Up Proposals</span>
+                            <span className="text-slate-200">{memGrowth?.pending_proposals ?? 0}</span>
+                        </div>
+                    </div>
+                </section>
+            </div>
+
+            {/* 3. Enqueue Bounded Local Job + Queue & Job Lifecycle Table */}
+            <div className="grid gap-6 lg:grid-cols-3">
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+                    <h2 className="text-base font-semibold text-slate-100">Enqueue Local Deterministic Job</h2>
+                    <p className="text-[11px] text-slate-400">
+                        Defaults to strict 60/20/20 evaluation with protected holdout locked. Duplicate evaluated experiments require a documented reconsideration reason.
+                    </p>
+                    {validDatasets.length === 0 ? (
+                        <p className="text-xs text-amber-300">No validated datasets available.</p>
+                    ) : (
+                        <form onSubmit={handleEnqueue} className="space-y-3 text-xs">
+                            <div>
+                                <label className="block text-slate-400">Dataset</label>
+                                <select
+                                    value={dsUuid || validDatasets[0]?.uuid}
+                                    onChange={(e) => setDsUuid(e.target.value)}
+                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+                                >
+                                    {validDatasets.map((d) => (
+                                        <option key={d.uuid} value={d.uuid}>
+                                            {d.symbol} {d.timeframe} ({d.bar_count} bars)
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label className="block text-slate-400">Baseline Strategy</label>
+                                    <select
+                                        value={strategyName}
+                                        onChange={(e) => setStrategyName(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    >
+                                        <option value="ma_crossover">ma_crossover</option>
+                                        <option value="rsi_signal">rsi_signal</option>
+                                        <option value="breakout">breakout</option>
+                                        <option value="buy_and_hold">buy_and_hold</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="block text-slate-400">Seed</label>
+                                    <input
+                                        type="number"
+                                        value={seed}
+                                        onChange={(e) => setSeed(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                    />
+                                </div>
+                            </div>
+                            <div>
+                                <label className="block text-slate-400">Evaluation Protocol</label>
+                                <select
+                                    value={evalMode}
+                                    onChange={(e) => setEvalMode(e.target.value as 'research_60_20_20' | 'regression_70_30')}
+                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                                >
+                                    <option value="research_60_20_20">Strict 60/20/20 (Holdout Locked)</option>
+                                    <option value="regression_70_30">Legacy 70/30 Regression</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label className="block text-slate-400">Reconsideration Reason (Optional)</label>
+                                <input
+                                    type="text"
+                                    placeholder="Required only if re-running an already evaluated fingerprint"
+                                    value={reconsiderationReason}
+                                    onChange={(e) => setReconsiderationReason(e.target.value)}
+                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+                                />
+                            </div>
+                            <button
+                                type="submit"
+                                disabled={busy !== null || emergencyActive}
+                                className="w-full rounded-lg border border-cyan-700 bg-cyan-950 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
+                            >
+                                Enqueue Local Research Job
+                            </button>
+                        </form>
+                    )}
+                </section>
+
+                <section className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-base font-semibold text-slate-100">
+                            Persistent Job Queue ({worker.queue_depth} queued / {wState.max_queue_depth} max)
+                        </h2>
+                        <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                            <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-slate-300">
+                                Session Done: {wState.session_completed_count}/{wState.max_experiments_per_session}
+                            </span>
+                            <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-slate-300">
+                                Recovered: {wState.recovered_job_count}
+                            </span>
+                            <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-slate-300">
+                                Failed: {wState.failed_job_count}
+                            </span>
+                        </div>
+                    </div>
+
+                    {worker.recent_jobs.length === 0 ? (
+                        <p className="text-xs text-slate-400">No background research jobs queued or executed yet.</p>
+                    ) : (
+                        <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                            {worker.recent_jobs.map((j) => (
+                                <div
+                                    key={j.job_id}
+                                    className="rounded-lg border border-slate-800 bg-slate-950 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                                >
+                                    <div className="space-y-0.5">
+                                        <div className="font-mono font-semibold text-slate-100">
+                                            {j.job_id} · {j.symbol} {j.timeframe} · {j.strategy_override ?? 'auto'}
+                                        </div>
+                                        <div className="text-[11px] text-slate-400">
+                                            provider={j.requested_provider} · mode={j.evaluation_mode ?? 'research_60_20_20'} ·{' '}
+                                            {j.current_stage ? `stage=${j.current_stage}` : formatUtc(j.created_at_utc)}
+                                        </div>
+                                        {j.error_message && (
+                                            <div className="text-[11px] text-amber-300">{j.error_message}</div>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <span
+                                            className={`rounded-full border px-2 py-0.5 text-[10px] font-mono uppercase ${jobStatusBadge(
+                                                j.status
+                                            )}`}
+                                        >
+                                            {j.status}
+                                        </span>
+                                        {(j.status === 'queued' || j.status === 'paused' || j.status === 'recoverable') && (
+                                            <button
+                                                type="button"
+                                                disabled={busy !== null}
+                                                onClick={() => handleCancelJob(j.job_id)}
+                                                className="rounded border border-rose-800 bg-rose-950/70 px-2 py-0.5 text-[10px] text-rose-200 hover:bg-rose-900"
+                                            >
+                                                Cancel
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </section>
+            </div>
+
+            {/* 4. Failure Taxonomy, Holdout Warnings, Recent Registry Findings & Pending Follow-Up Proposals */}
+            <div className="grid gap-6 lg:grid-cols-2">
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                    <h2 className="text-base font-semibold text-slate-100">Failure Taxonomy &amp; Holdout Integrity Warnings</h2>
+                    <div>
+                        <div className="text-xs font-semibold text-slate-400 mb-2">
+                            Failure Categories (Infrastructure failures never falsify hypotheses)
+                        </div>
+                        {failureEntries.length === 0 ? (
+                            <p className="text-xs text-slate-500">No structured registry failure categories recorded yet.</p>
+                        ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                                {failureEntries.map(([cat, count]) => (
+                                    <span
+                                        key={cat}
+                                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200"
+                                    >
+                                        {cat}: <span className="text-cyan-300">{count}</span>
+                                    </span>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                    <div className="pt-3 border-t border-slate-800">
+                        <div className="text-xs font-semibold text-amber-300 mb-1.5">
+                            Holdout &amp; Data Coverage Warnings ({holdoutWarnings.length})
+                        </div>
+                        {holdoutWarnings.length === 0 ? (
+                            <p className="text-xs text-slate-500">No holdout or data-window warnings.</p>
+                        ) : (
+                            <ul className="list-disc pl-4 space-y-1 text-xs text-amber-200/90">
+                                {holdoutWarnings.map((w, idx) => (
+                                    <li key={idx}>{w}</li>
+                                ))}
+                            </ul>
+                        )}
+                    </div>
+                </section>
+
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                    <h2 className="text-base font-semibold text-slate-100">
+                        Recent Structured Findings &amp; Follow-Up Proposals
+                    </h2>
+                    <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+                        {recentFindings.length === 0 ? (
+                            <p className="text-xs text-slate-500">No structured registry findings recorded yet.</p>
+                        ) : (
+                            recentFindings.map((f) => (
+                                <div key={f.record_id} className="rounded border border-slate-800 bg-slate-950 p-2.5 text-xs">
+                                    <div className="flex flex-wrap justify-between gap-1">
+                                        <span className="font-semibold text-slate-100">
+                                            {f.symbol} {f.timeframe} · {f.strategy_family}
+                                        </span>
+                                        <span className="font-mono text-[10px] text-cyan-300">{f.research_status}</span>
+                                    </div>
+                                    <div className="mt-1 text-[11px] text-slate-400">
+                                        mode={f.evaluation_mode} · categories={(f.failure_categories ?? []).join(', ') || 'none'}
+                                    </div>
+                                </div>
+                            ))
+                        )}
+                    </div>
+                    <div className="pt-3 border-t border-slate-800 space-y-2">
+                        <div className="text-xs font-semibold text-slate-300">
+                            Bounded Follow-Up Proposals (Pending Approval — Never Auto-Executed)
+                        </div>
+                        {recentProposals.length === 0 ? (
+                            <p className="text-xs text-slate-500">No follow-up research proposals queued for review.</p>
+                        ) : (
+                            recentProposals.map((p) => (
+                                <div key={p.proposal_id} className="rounded border border-cyan-900/70 bg-slate-950 p-2.5 text-xs">
+                                    <div className="flex justify-between gap-2">
+                                        <span className="font-mono font-semibold text-cyan-300">
+                                            {p.symbol} {p.timeframe} · {p.proposed_strategy_family}
+                                        </span>
+                                        <span className="rounded border border-amber-800 bg-amber-950 px-1.5 py-0.5 text-[10px] font-mono text-amber-200">
+                                            PENDING APPROVAL
+                                        </span>
+                                    </div>
+                                    <p className="mt-1 text-[11px] text-slate-300">{p.reason_for_testing}</p>
+                                </div>
+                            ))
+                        )}
+                    </div>
+                </section>
+            </div>
+        </div>
+    );
+}

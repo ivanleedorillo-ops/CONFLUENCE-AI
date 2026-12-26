@@ -691,4 +691,70 @@ class ResearchLabAndWorkerTest extends TestCase
                 ],
             ]);
     }
+
+    public function test_v14_background_control_center_controls_cancel_emergency_stop_and_status_api(): void
+    {
+        [$dataset] = $this->makeDatasetAndStrategy();
+
+        Process::fake([
+            '*' => Process::result(output: json_encode([
+                'ok' => true,
+                'state' => [
+                    'enabled' => false,
+                    'status' => 'emergency_stopped',
+                    'emergency_stop' => true,
+                    'allow_external_provider' => false,
+                ],
+                'job' => ['job_id' => 'job-v14-001', 'status' => 'cancelled'],
+                'recovery' => ['total_recovered' => 1, 'reclaimed_stale_lock' => true],
+                'queue_depth' => 0,
+            ], JSON_THROW_ON_ERROR)),
+        ]);
+
+        // External NVIDIA background enqueue is blocked by default safety gate
+        $this->post('/research/worker/enqueue', [
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_name' => 'breakout',
+            'provider' => 'nvidia_nim',
+            'evaluation_mode' => 'research_60_20_20',
+        ])->assertRedirect()->assertSessionHas('flash.type', 'warning');
+
+        // Local deterministic enqueue forwards 60/20/20 mode and reconsideration reason
+        $this->post('/research/worker/enqueue', [
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_name' => 'ma_crossover',
+            'provider' => 'local_deterministic',
+            'evaluation_mode' => 'research_60_20_20',
+            'reconsideration_reason' => 'Testing fresh 60/20/20 partition methodology',
+        ])->assertRedirect()->assertSessionHas('flash.type', 'success');
+
+        Process::assertRan(function ($process) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, 'worker-enqueue')
+                && str_contains($cmd, '--evaluation-mode research_60_20_20')
+                && str_contains($cmd, '--reconsideration-reason');
+        });
+
+        // Control Center lifecycle actions: resume, shutdown, emergency_stop, clear_emergency_stop, recover, cancel
+        $this->post('/research/worker/control', ['action' => 'resume'])->assertRedirect();
+        $this->post('/research/worker/control', ['action' => 'shutdown'])->assertRedirect();
+        $this->post('/research/worker/control', ['action' => 'emergency_stop', 'reason' => 'Test drill'])
+            ->assertRedirect()
+            ->assertSessionHas('flash.type', 'warning');
+        $this->post('/research/worker/control', ['action' => 'clear_emergency_stop'])->assertRedirect();
+        $this->post('/research/worker/control', ['action' => 'recover'])->assertRedirect();
+        $this->post('/research/worker/cancel', ['job_id' => 'job-v14-001'])->assertRedirect();
+
+        $this->getJson('/api/research/worker/status')
+            ->assertOk()
+            ->assertJson(['ok' => true]);
+
+        $this->assertDatabaseHas('audit_events', [
+            'event_type' => 'worker.control',
+            'severity' => 'warning',
+        ]);
+        $this->assertDatabaseHas('audit_events', ['event_type' => 'worker.cancelled']);
+        $this->assertDatabaseHas('audit_events', ['event_type' => 'worker.recover']);
+    }
 }

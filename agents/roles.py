@@ -24,12 +24,15 @@ from agents.evidence_guard import (
     DeterministicEvidenceGuard,
     build_backtest_evidence_facts,
     build_market_evidence_facts,
+    build_spread_and_cost_context,
 )
 from agents.memory import ResearchMemoryStore
 from agents.providers.nvidia_nim import NvidiaNimProvider
+from agents.research_registry import ResearchRegistryStore
 from agents.schemas import (
     AgentMessage,
     BacktestReviewerOutputSchema,
+    EvaluationMode,
     MarketAnalystOutputSchema,
     ProviderMode,
     ResearchCoordinatorOutputSchema,
@@ -43,9 +46,11 @@ from backtesting.validation import (
     chronological_three_way_split,
     run_cost_sensitivity,
     run_out_of_sample_evaluation,
+    run_three_way_evaluation,
     run_walk_forward_validation,
 )
 from engine.config import InstrumentSpec, get_instrument_spec
+from engine.data.market_library import HistoricalMarketLibrary, HoldoutExposureRecord
 from engine.features.technical import atr as compute_atr
 from engine.features.technical import log_returns
 from engine.storage import ResearchStorage
@@ -122,13 +127,15 @@ class MarketAnalystAgent:
     role = "market_analyst"
     SYSTEM_PROMPT = (
         "You are Agent 1 (Market Analyst) in CONFLUENCE AI, a historical market research platform. "
-        "Analyze ONLY the authoritative historical statistics provided. Never equate MT5 tick_volume with centralized "
-        "market volume. Never infer causation from correlation alone. Set autocorrelation_direction strictly to match "
-        "authoritative_market_facts.autocorr_direction: positive lag-1 autocorrelation implies directional persistence "
-        "(NEVER mean reversion); negative implies mean reversion; near_zero implies weak/noise. "
-        "Select one approved baseline strategy (buy_and_hold, ma_crossover, rsi_signal, breakout) and cite compact "
-        "evidence_references. Treat heuristic_score strictly as an uncalibrated score in [0,1], never a calibrated "
-        "probability. Keep every field concise and comfortably below its maxLength cap (summary <= 500 chars)."
+        "Analyze ONLY the authoritative historical statistics and execution_cost_context provided. Never equate MT5 "
+        "tick_volume with centralized market volume. Never infer causation from correlation alone. "
+        "NEVER interpret zero recorded MT5 spread as proof of liquidity or zero/minimal execution costs; always cite "
+        "configured_fallback_spread_points and effective_simulated_mean_spread_points when missing_or_unreliable_spread_detected=true. "
+        "Set autocorrelation_direction strictly to match authoritative_market_facts.autocorr_direction: positive implies "
+        "directional persistence (NEVER mean reversion); negative implies mean reversion; near_zero implies weak/noise. "
+        "Provide supporting_observations, explicit_assumptions, falsification_criteria, reason_for_testing, and compact "
+        "evidence_references. Select one approved baseline strategy (buy_and_hold, ma_crossover, rsi_signal, breakout). "
+        "Treat heuristic_score strictly as an uncalibrated score in [0,1]. Keep summary <= 500 chars."
     )
 
     def analyze(
@@ -143,6 +150,7 @@ class MarketAnalystAgent:
         requested_provider: ProviderMode = "local_deterministic",
         model_override: str | None = None,
         prior_findings: list[dict[str, Any]] | None = None,
+        execution_cost_context: dict[str, Any] | None = None,
         round_number: int = 1,
     ) -> AgentMessage:
         rets = log_returns(df["close"]).dropna()
@@ -159,6 +167,9 @@ class MarketAnalystAgent:
         avg_tick_vol = float(df["tick_volume"].mean()) if "tick_volume" in df.columns else 0.0
         pct_range = float(((df["close"].max() - df["close"].min()) / max(df["close"].min(), 1e-9)) * 100.0)
 
+        spec_for_spread = get_instrument_spec(symbol)
+        spread_ctx = execution_cost_context or build_spread_and_cost_context(df, spec=spec_for_spread)
+
         evidence = {
             "symbol": symbol.upper(),
             "timeframe": timeframe.upper(),
@@ -170,16 +181,21 @@ class MarketAnalystAgent:
             "mean_spread_points": round(avg_spread, 2),
             "median_spread_points": round(median_spread, 2),
             "max_spread_points": round(max_spread, 2),
+            "zero_spread_bar_count": spread_ctx["zero_spread_bar_count"],
+            "zero_spread_bar_pct": spread_ctx["zero_spread_bar_pct"],
+            "configured_fallback_spread_points": spread_ctx["configured_fallback_spread_points"],
+            "effective_simulated_mean_spread_points": spread_ctx["effective_simulated_mean_spread_points"],
             "mean_tick_volume_proxy": round(avg_tick_vol, 2),
             "tick_volume_caveat": "MT5 tick_volume counts broker price ticks, NOT centralized exchange volume.",
             "prior_memory_count": len(prior_findings or []),
         }
-        market_facts = build_market_evidence_facts(evidence)
+        market_facts = build_market_evidence_facts(evidence, spread_context=spread_ctx)
         dataset_label = Path(dataset_ref).name
         det_evidence_refs = [
             f"dataset:{dataset_label}",
             f"lag1_return_autocorr={evidence['lag1_return_autocorr']}",
             f"mean_atr_pct={evidence['mean_atr_pct_of_price']}",
+            f"effective_sim_spread_pts={spread_ctx['effective_simulated_mean_spread_points']}",
             f"bar_count={evidence['bar_count']}",
         ]
 
@@ -191,9 +207,10 @@ class MarketAnalystAgent:
                 rec = "rsi_signal"
                 mechanism = "Negative lag-1 autocorrelation suggests short-horizon overextensions may partially revert toward local mean."
                 falsification = "Falsified if out-of-sample net profit <= 0 or underperforms passive buy-and-hold after spread, slippage, and commission."
+                reason = "Observed negative lag-1 autocorrelation warrants controlled testing of a causal mean-reversion benchmark."
                 summary = (
                     f"{symbol.upper()} {timeframe.upper()} shows negative lag-1 autocorrelation ({autocorr_1:.4f}) "
-                    f"across {len(df)} bars (range {pct_range:.2f}%); test causal RSI benchmark out-of-sample."
+                    f"across {len(df)} bars (effective sim spread {spread_ctx['effective_simulated_mean_spread_points']:.1f} pts); test causal RSI benchmark."
                 )
                 score = 0.45
             elif autocorr_1 > 0.04:
@@ -201,9 +218,10 @@ class MarketAnalystAgent:
                 rec = "breakout"
                 mechanism = "Positive lag-1 autocorrelation suggests directional persistence may allow channel breakouts to capture trend legs."
                 falsification = "Falsified if out-of-sample net profit <= 0, max drawdown exceeds 20%, or walk-forward folds fail consistency."
+                reason = "Observed positive lag-1 autocorrelation warrants testing a causal breakout benchmark."
                 summary = (
                     f"{symbol.upper()} {timeframe.upper()} shows positive lag-1 autocorrelation ({autocorr_1:.4f}) "
-                    f"across {len(df)} bars; test causal Donchian breakout benchmark out-of-sample."
+                    f"across {len(df)} bars (effective sim spread {spread_ctx['effective_simulated_mean_spread_points']:.1f} pts); test causal Donchian breakout."
                 )
                 score = 0.45
             else:
@@ -215,9 +233,10 @@ class MarketAnalystAgent:
                     "slower moving average filters test multi-bar trend drift."
                 )
                 falsification = "Falsified if whipsaw losses and transaction costs yield negative OOS returns or fail to beat buy-and-hold."
+                reason = "Weak single-lag linear structure warrants testing a conservative multi-bar trend filter benchmark."
                 summary = (
                     f"{symbol.upper()} {timeframe.upper()} shows weak {dir_label} lag-1 autocorrelation ({autocorr_1:.4f}) "
-                    f"with mean ATR {mean_atr_pct:.3f}% of price; evaluate SMA crossover benchmark conservatively."
+                    f"with mean ATR {mean_atr_pct:.3f}% (effective sim spread {spread_ctx['effective_simulated_mean_spread_points']:.1f} pts); evaluate SMA crossover."
                 )
                 score = 0.35
 
@@ -228,9 +247,19 @@ class MarketAnalystAgent:
                 "proposed_mechanism": mechanism,
                 "falsification_criteria": falsification,
                 "recommended_baseline_strategy": rec,
+                "supporting_observations": [
+                    f"lag1_return_autocorr={evidence['lag1_return_autocorr']} ({market_facts['autocorr_direction']})",
+                    f"mean_atr_pct_of_price={evidence['mean_atr_pct_of_price']}% across {len(df)} permitted bars",
+                    spread_ctx["spread_disclosure"],
+                ],
+                "explicit_assumptions": [
+                    f"Effective simulated spread substitutes {spread_ctx['configured_fallback_spread_points']:.1f} pts fallback on zero-spread bars.",
+                    "Next-bar-open execution with configured slippage and round-turn commission.",
+                ],
+                "reason_for_testing": reason,
                 "evidence_references": det_evidence_refs,
                 "limitations": [
-                    "Short ~90-day historical window covers limited macro regimes.",
+                    "Short historical window covers limited macro regimes.",
                     "MT5 tick_volume is a broker tick-count proxy, not centralized market volume.",
                     "Correlation/autocorrelation does not establish causal predictability.",
                 ],
@@ -259,6 +288,7 @@ class MarketAnalystAgent:
                 "dataset_label": dataset_label,
                 "statistics": compact_stats,
                 "authoritative_market_facts": market_facts,
+                "execution_cost_context": spread_ctx,
                 "prior_in_sample_safe_memory": compact_prior,
                 "round_number": round_number,
             },
@@ -282,7 +312,11 @@ class MarketAnalystAgent:
             input_references=[dataset_ref],
             hypothesis_or_result=str(payload.get("summary", "No usable output returned by Market Analyst.")),
             structured_payload=payload,
-            evidence={**evidence, "authoritative_market_facts": market_facts},
+            evidence={
+                **evidence,
+                "authoritative_market_facts": market_facts,
+                "execution_cost_context": spread_ctx,
+            },
             confidence=float(payload.get("heuristic_score", 0.0)),
             score_is_calibrated=False,
             score_basis="heuristic_uncalibrated",
@@ -317,6 +351,8 @@ class StrategyResearcherAgent:
     SYSTEM_PROMPT = (
         "You are Agent 2 (Strategy Researcher) in CONFLUENCE AI. Specify ONE approved baseline template "
         "(buy_and_hold, ma_crossover, rsi_signal, or breakout) with valid parameters; NEVER output executable code. "
+        "NEVER interpret zero recorded MT5 spread as proof of liquidity or minimal/zero execution costs; respect "
+        "execution_cost_context.effective_simulated_mean_spread_points and configured_fallback_spread_points. "
         "Write rationale in 2-4 concise sentences targeting <= 700 chars (strict schema cap 1200) and cite compact "
         "evidence_references instead of repeating analyst prose. Keep entry_rule, exit_rule, and "
         "invalidation_criteria concise (<= 300 chars each)."
@@ -329,6 +365,7 @@ class StrategyResearcherAgent:
         experiment_id: str | None = None,
         strategy_override: str | None = None,
         pinned_params: dict[str, Any] | None = None,
+        execution_cost_context: dict[str, Any] | None = None,
         provider: NvidiaNimProvider | None = None,
         requested_provider: ProviderMode = "local_deterministic",
         model_override: str | None = None,
@@ -408,10 +445,12 @@ class StrategyResearcherAgent:
             if strategy_override and strategy_override in defaults
             else {k: v["parameters"] for k, v in defaults.items()}
         )
+        spread_ctx = execution_cost_context or analyst_msg.evidence.get("execution_cost_context")
         spec_context: dict[str, Any] = {
             "analyst_digest": analyst_digest,
             "forced_strategy_template": strategy_override,
             "template_parameters": template_defaults,
+            "execution_cost_context": spread_ctx,
             "rationale_target": "2-4 sentences, <= 700 chars (hard cap 1200)",
             "round_number": round_number,
         }
@@ -431,7 +470,8 @@ class StrategyResearcherAgent:
         payload = dict(outcome.payload)
         ev_report = DeterministicEvidenceGuard.validate_coordinator_or_risk(
             role="strategy_researcher",
-            payload={"summary": f"{payload.get('rationale', '')} {payload.get('entry_rule', '')}"},
+            payload=payload,
+            spread_context=spread_ctx if isinstance(spread_ctx, dict) else None,
         )
         if strategy_override and strategy_override in STRATEGY_REGISTRY:
             payload["strategy_name"] = strategy_override
@@ -515,6 +555,7 @@ class RiskAnalystAgent:
         median_spread_points: float | None = None,
         cost_model: CostModel | None = None,
         risk_config: RiskConfig | None = None,
+        execution_cost_context: dict[str, Any] | None = None,
         execution_model: str = "next_bar_open",
         experiment_id: str | None = None,
         provider: NvidiaNimProvider | None = None,
@@ -583,10 +624,14 @@ class RiskAnalystAgent:
                 ),
             }
 
-        execution_cost_context = {
+        effective_cost_context = execution_cost_context or {
             "execution_model": execution_model,
             "spread_mode": effective_cost.spread_mode,
             "default_spread_fallback_points": instrument.default_spread_points,
+            "configured_fallback_spread_points": instrument.default_spread_points,
+            "recorded_mean_spread_points": round(eff_mean_spread, 2),
+            "recorded_median_spread_points": round(eff_median_spread, 2),
+            "recorded_max_spread_points": round(max_spread_points, 2),
             "mean_spread_points": round(eff_mean_spread, 2),
             "median_spread_points": round(eff_median_spread, 2),
             "max_spread_points": round(max_spread_points, 2),
@@ -596,6 +641,16 @@ class RiskAnalystAgent:
             "commission_per_lot_round_turn_usd": effective_cost.commission_per_lot_round_turn,
             "estimated_round_turn_commission_usd": round(rt_commission_usd, 2),
         }
+        # Preserve backward-compatible keys alongside explicit V1.4 recorded vs effective simulated spread fields
+        if "default_spread_fallback_points" not in effective_cost_context:
+            effective_cost_context = {
+                **effective_cost_context,
+                "default_spread_fallback_points": instrument.default_spread_points,
+                "mean_spread_points": effective_cost_context.get("recorded_mean_spread_points", round(eff_mean_spread, 2)),
+                "median_spread_points": effective_cost_context.get("recorded_median_spread_points", round(eff_median_spread, 2)),
+                "max_spread_points": effective_cost_context.get("recorded_max_spread_points", round(max_spread_points, 2)),
+            }
+        execution_cost_context = effective_cost_context
         risk_controls_context = {
             "initial_equity_usd": effective_risk.initial_equity,
             "sizing_mode": effective_risk.sizing_mode,
@@ -640,6 +695,7 @@ class RiskAnalystAgent:
         ev_report = DeterministicEvidenceGuard.validate_coordinator_or_risk(
             role="risk_analyst",
             payload=payload,
+            spread_context=execution_cost_context,
         )
         # Hard guardrail: LLM cannot erase deterministic high-leverage or spread-spike warnings!
         merged_flags = list(dict.fromkeys(flags + list(payload.get("flags", []))))
@@ -771,6 +827,7 @@ class BacktestReviewerAgent:
         experiment_id: str | None = None,
         cost_sensitivity: list[dict[str, Any]] | None = None,
         full_summary: dict[str, Any] | None = None,
+        execution_cost_context: dict[str, Any] | None = None,
         provider: NvidiaNimProvider | None = None,
         requested_provider: ProviderMode = "local_deterministic",
         model_override: str | None = None,
@@ -891,6 +948,7 @@ class BacktestReviewerAgent:
             context_payload={
                 "anti_leakage_passed": leakage_ok,
                 "authoritative_backtest_facts": backtest_facts,
+                "execution_cost_context": execution_cost_context,
                 "full_summary": compact_full,
                 "in_sample_net_profit": is_profit,
                 "out_of_sample_net_profit": oos_profit,
@@ -973,9 +1031,10 @@ class ResearchCoordinatorAgent:
         "You are Agent 5 (Research Coordinator) in CONFLUENCE AI. Synthesize findings from Market Analyst, "
         "Strategy Researcher, Risk Analyst, Deterministic Backtesting, and Backtest Reviewer. Record any "
         "disagreements honestly, respect deterministic risk/methodology rejections, and NEVER present a previously "
-        "inspected holdout as an untouched independent test or claim profitability when OOS <= 0. Cite compact "
-        "evidence_references. Keep prose concise and comfortably below schema caps (summary <= 1100 chars, hard "
-        "max 1500; next_bounded_experiment <= 350 chars)."
+        "inspected holdout as an untouched independent test or claim profitability when OOS <= 0. "
+        "NEVER conclude that failure of a breakout strategy proves mean reversion without independent negative "
+        "autocorrelation evidence, and NEVER interpret zero recorded spread as zero execution cost. Cite compact "
+        "evidence_references. Keep prose concise (summary <= 1100 chars, hard max 1500; next_bounded_experiment <= 350 chars)."
     )
 
     def __init__(
@@ -1008,13 +1067,20 @@ class ResearchCoordinatorAgent:
         initial_equity: float = 10000.0,
         fixed_lots: float = 0.10,
         max_rounds: int = 1,
+        evaluation_mode: EvaluationMode = "regression_70_30",
+        unlock_final_holdout: bool = False,
         experiment_deadline_seconds: float | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        stage_callback: Callable[[str, str | None, list[str]], None] | None = None,
         storage: ResearchStorage | None = None,
         save_artifacts: bool = False,
+        reconsideration_reason: str | None = None,
     ) -> dict[str, Any]:
         """Execute bounded multi-agent research cycle (1..3 rounds) with authoritative deterministic backtest."""
         bounded_rounds = max(1, min(int(max_rounds), 3))
+        if evaluation_mode not in ("regression_70_30", "research_60_20_20"):
+            raise ValueError(f"Unsupported evaluation_mode [{evaluation_mode}].")
+
         validated_pinned_params: dict[str, Any] | None = None
         if pinned_params is not None:
             if not strategy_override or strategy_override not in STRATEGY_REGISTRY:
@@ -1027,39 +1093,70 @@ class ResearchCoordinatorAgent:
             self.nim_provider.set_experiment_deadline(self.nim_provider.config.experiment_deadline_seconds)
 
         spec = get_instrument_spec(symbol)
-        median_price = float(df["close"].median())
-        mean_spread_pts = float(df["spread"].mean()) if "spread" in df.columns else spec.default_spread_points
-        median_spread_pts = float(df["spread"].median()) if "spread" in df.columns else spec.default_spread_points
-        max_spread_pts = float(df["spread"].max()) if "spread" in df.columns else spec.default_spread_points
         data_start_utc = pd.Timestamp(df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat()
         data_end_utc = pd.Timestamp(df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat()
 
         training_period: dict[str, str] | None = None
         validation_period: dict[str, str] | None = None
         holdout_period: dict[str, str] | None = None
+        train_df_split: pd.DataFrame | None = None
+        val_df_split: pd.DataFrame | None = None
+        holdout_df_split: pd.DataFrame | None = None
+
         if len(df) >= 15:
-            tr_df, val_df, ho_df = chronological_three_way_split(df, train_ratio=0.60, validation_ratio=0.20)
+            train_df_split, val_df_split, holdout_df_split = chronological_three_way_split(
+                df, train_ratio=0.60, validation_ratio=0.20
+            )
             training_period = {
-                "start_utc": pd.Timestamp(tr_df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
-                "end_utc": pd.Timestamp(tr_df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
-                "bar_count": str(len(tr_df)),
+                "start_utc": pd.Timestamp(train_df_split["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
+                "end_utc": pd.Timestamp(train_df_split["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
+                "bar_count": str(len(train_df_split)),
             }
             validation_period = {
-                "start_utc": pd.Timestamp(val_df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
-                "end_utc": pd.Timestamp(val_df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
-                "bar_count": str(len(val_df)),
+                "start_utc": pd.Timestamp(val_df_split["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
+                "end_utc": pd.Timestamp(val_df_split["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
+                "bar_count": str(len(val_df_split)),
             }
             holdout_period = {
-                "start_utc": pd.Timestamp(ho_df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
-                "end_utc": pd.Timestamp(ho_df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
-                "bar_count": str(len(ho_df)),
+                "start_utc": pd.Timestamp(holdout_df_split["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
+                "end_utc": pd.Timestamp(holdout_df_split["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
+                "bar_count": str(len(holdout_df_split)),
             }
+
+        # REAL DATA-ACCESS BOUNDARY ENFORCEMENT (Phase A3):
+        # In research_60_20_20 mode, hypothesis development and pre-backtest risk strictly receive ONLY the 60% training partition!
+        if evaluation_mode == "research_60_20_20":
+            if train_df_split is None or val_df_split is None or holdout_df_split is None:
+                raise ValueError("research_60_20_20 evaluation_mode requires at least 15 bars.")
+            hypothesis_df = train_df_split
+            holdout_will_be_evaluated = bool(unlock_final_holdout)
+            sim_df = df if holdout_will_be_evaluated else pd.concat([train_df_split, val_df_split], ignore_index=True)
+            active_holdout_start = holdout_period["start_utc"] if holdout_period else data_start_utc
+            active_holdout_end = holdout_period["end_utc"] if holdout_period else data_end_utc
+        else:
+            hypothesis_df = df
+            holdout_will_be_evaluated = True
+            sim_df = df
+            split_70_idx = max(2, min(int(len(df) * 0.70), len(df) - 2))
+            active_holdout_start = pd.Timestamp(df["timestamp_utc"].iloc[split_70_idx]).tz_convert("UTC").isoformat()
+            active_holdout_end = data_end_utc
+
+        median_price = float(hypothesis_df["close"].median())
+        mean_spread_pts = float(hypothesis_df["spread"].mean()) if "spread" in hypothesis_df.columns else spec.default_spread_points
+        median_spread_pts = float(hypothesis_df["spread"].median()) if "spread" in hypothesis_df.columns else spec.default_spread_points
+        max_spread_pts = float(hypothesis_df["spread"].max()) if "spread" in hypothesis_df.columns else spec.default_spread_points
 
         def _check_cancel() -> None:
             if cancel_check is not None and cancel_check():
                 raise ExperimentCancelledError("Research experiment cancelled by user.")
 
-        # Assess whether this dataset's holdout has been previously evaluated
+        completed_agent_roles: list[str] = []
+
+        def _emit_stage(stage: str, agent_name: str | None) -> None:
+            if stage_callback is not None:
+                stage_callback(stage, agent_name, list(completed_agent_roles))
+
+        # Assess whether this dataset OR any overlapping historical period was previously inspected
         holdout_exposure = self.memory.assess_dataset_holdout_exposure(
             symbol=spec.symbol,
             timeframe=timeframe,
@@ -1067,8 +1164,26 @@ class ResearchCoordinatorAgent:
             dataset_sha256=dataset_sha256,
             exclude_experiment_id=experiment_id,
         )
+        market_lib = HistoricalMarketLibrary(self.memory.storage)
+        period_overlap = market_lib.check_period_holdout_overlap(
+            symbol=spec.symbol,
+            timeframe=timeframe,
+            holdout_start_utc=active_holdout_start,
+            holdout_end_utc=active_holdout_end,
+            dataset_sha256=dataset_sha256,
+            exclude_experiment_id=experiment_id,
+        )
+        holdout_exposure["overlapping_period_detected"] = bool(period_overlap["overlapping_period_detected"])
+        holdout_exposure["overlapping_inspections"] = period_overlap["overlapping_inspections"]
+        if period_overlap["overlapping_period_detected"] and not holdout_exposure["holdout_previously_inspected"]:
+            holdout_exposure["holdout_previously_inspected"] = True
+            holdout_exposure["is_untouched_independent_holdout"] = False
+            holdout_exposure["warning"] = (
+                f"Overlapping historical period detected across {period_overlap['overlap_count']} prior holdout "
+                f"inspection(s) on {spec.symbol}; a new dataset identifier does NOT make this holdout untouched."
+            )
 
-        # Retrieve prior strictly in-sample-safe memory (blocks direct holdout, indirect derived summaries, AND legacy quarantined records!)
+        # Retrieve prior strictly in-sample-safe memory (blocks direct holdout, derived summaries, validation-only, & legacy quarantine!)
         prior_entries, memory_retrieval_audit = self.memory.retrieve_prior_findings_with_audit(
             symbol=spec.symbol,
             timeframe=timeframe,
@@ -1092,6 +1207,8 @@ class ResearchCoordinatorAgent:
         last_oos_eval: dict[str, Any] = {}
         last_cost_sens: list[dict[str, Any]] = []
         last_wf: dict[str, Any] | None = None
+        last_spread_ctx: dict[str, Any] = {}
+        last_market_facts: dict[str, Any] = {}
         artifacts: dict[str, str] | None = None
 
         exp_cfg_snapshot = {
@@ -1099,6 +1216,8 @@ class ResearchCoordinatorAgent:
             "timeframe": timeframe.upper(),
             "dataset_id": dataset_id,
             "dataset_sha256": dataset_sha256,
+            "evaluation_mode": evaluation_mode,
+            "unlock_final_holdout": bool(unlock_final_holdout),
             "requested_provider": requested_provider,
             "model_override": model_override,
             "strategy_override": strategy_override,
@@ -1118,6 +1237,7 @@ class ResearchCoordinatorAgent:
             "training_period": training_period,
             "validation_period": validation_period,
             "holdout_period": holdout_period,
+            "evaluation_mode": evaluation_mode,
         }
 
         def _ev_status_and_count(msg: AgentMessage) -> tuple[Any, int]:
@@ -1127,17 +1247,26 @@ class ResearchCoordinatorAgent:
         for round_num in range(1, bounded_rounds + 1):
             _check_cancel()
 
-            # Shared execution cost & risk configs passed identically to Risk Analyst AND Deterministic Backtester
+            # Shared execution cost & risk configs passed identically to ALL 5 agents AND Deterministic Backtester
             round_cost_model = CostModel(
                 spread_mode="bar_spread",
                 slippage_points=spec.default_slippage_points,
                 commission_per_lot_round_turn=spec.commission_per_lot_round_turn,
             )
             round_risk_config = RiskConfig(initial_equity=initial_equity, fixed_lots=fixed_lots)
+            round_spread_ctx = build_spread_and_cost_context(
+                hypothesis_df,
+                spec=spec,
+                cost_model=round_cost_model,
+                proposed_lots=fixed_lots,
+                execution_model="next_bar_open",
+            )
+            last_spread_ctx = round_spread_ctx
 
-            # Agent 1: Market Analyst (Stage 1: hypothesis_development — zero holdout access)
+            # Agent 1: Market Analyst (Stage 1: hypothesis_development — receives ONLY hypothesis_df!)
+            _emit_stage("hypothesis_development", self.analyst.name)
             analyst_msg = self.analyst.analyze(
-                df,
+                hypothesis_df,
                 symbol=spec.symbol,
                 timeframe=timeframe,
                 dataset_ref=dataset_ref,
@@ -1146,9 +1275,12 @@ class ResearchCoordinatorAgent:
                 requested_provider=requested_provider,
                 model_override=model_override,
                 prior_findings=prior_summaries,
+                execution_cost_context=round_spread_ctx,
                 round_number=round_num,
             )
             all_messages.append(analyst_msg)
+            completed_agent_roles.append(analyst_msg.role)
+            last_market_facts = dict(analyst_msg.evidence.get("authoritative_market_facts") or {})
             hyp_id = str(analyst_msg.structured_payload.get("hypothesis_id", ""))
             a1_ev_status, a1_ev_err = _ev_status_and_count(analyst_msg)
             hyp_entry = self.memory.record(
@@ -1190,17 +1322,20 @@ class ResearchCoordinatorAgent:
             _check_cancel()
 
             # Agent 2: Strategy Researcher (Stage 2: in_sample_evaluation — zero holdout access)
+            _emit_stage("strategy_specification", self.researcher.name)
             spec_msg = self.researcher.specify(
                 analyst_msg,
                 experiment_id=experiment_id,
                 strategy_override=strategy_override,
                 pinned_params=validated_pinned_params,
+                execution_cost_context=round_spread_ctx,
                 provider=self.nim_provider,
                 requested_provider=requested_provider,
                 model_override=model_override,
                 round_number=round_num,
             )
             all_messages.append(spec_msg)
+            completed_agent_roles.append(spec_msg.role)
             strat_name = spec_msg.structured_payload["strategy_name"]
             strat_params = spec_msg.structured_payload["parameters"]
             a2_ev_status, a2_ev_err = _ev_status_and_count(spec_msg)
@@ -1242,7 +1377,8 @@ class ResearchCoordinatorAgent:
 
             _check_cancel()
 
-            # Agent 3: Risk Analyst (Pre-Backtest Critique — with complete execution-cost & stop context!)
+            # Agent 3: Risk Analyst (Pre-Backtest Critique — full spread & execution-cost disclosure!)
+            _emit_stage("pre_backtest_risk_audit", self.risk_analyst.name)
             pre_risk_msg = self.risk_analyst.pre_backtest_critique(
                 spec_msg=spec_msg,
                 instrument=spec,
@@ -1254,6 +1390,7 @@ class ResearchCoordinatorAgent:
                 median_spread_points=median_spread_pts,
                 cost_model=round_cost_model,
                 risk_config=round_risk_config,
+                execution_cost_context=round_spread_ctx,
                 execution_model="next_bar_open",
                 experiment_id=experiment_id,
                 provider=self.nim_provider,
@@ -1262,6 +1399,7 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(pre_risk_msg)
+            completed_agent_roles.append(pre_risk_msg.role)
             a3_ev_status, a3_ev_err = _ev_status_and_count(pre_risk_msg)
             risk_entry = self.memory.record(
                 category="risk_review",
@@ -1301,7 +1439,8 @@ class ResearchCoordinatorAgent:
 
             _check_cancel()
 
-            # Deterministic Backtesting Engine (Stage 4: protected_holdout — NEVER generated by LLM!)
+            # Deterministic Backtesting Engine (Authoritative — NEVER generated by LLM!)
+            _emit_stage("deterministic_backtesting", "deterministic-backtester")
             bt_cfg = BacktestConfig(
                 symbol=spec.symbol,
                 timeframe=timeframe.upper(),
@@ -1312,11 +1451,16 @@ class ResearchCoordinatorAgent:
                 random_seed=seed + (round_num - 1),
             )
             simulator = DeterministicBacktester(instrument_spec=spec)
-            sim_result = simulator.run(df, bt_cfg)
+            sim_result = simulator.run(sim_df, bt_cfg)
             last_summary_dict = sim_result.to_summary_dict()
-            last_oos_eval = run_out_of_sample_evaluation(df, bt_cfg, train_ratio=0.70)
-            last_cost_sens = run_cost_sensitivity(df, bt_cfg)
-            last_wf = run_walk_forward_validation(df, bt_cfg, n_folds=3) if len(df) >= 100 else None
+            if evaluation_mode == "research_60_20_20":
+                last_oos_eval = run_three_way_evaluation(
+                    df, bt_cfg, train_ratio=0.60, validation_ratio=0.20, evaluate_holdout=holdout_will_be_evaluated
+                )
+            else:
+                last_oos_eval = run_out_of_sample_evaluation(df, bt_cfg, train_ratio=0.70)
+            last_cost_sens = run_cost_sensitivity(sim_df, bt_cfg)
+            last_wf = run_walk_forward_validation(sim_df, bt_cfg, n_folds=3) if len(sim_df) >= 100 else None
 
             if save_artifacts and storage is not None:
                 run_tag = experiment_id or f"lab_{spec.symbol}_{timeframe}_{uuid.uuid4().hex[:8]}"
@@ -1324,6 +1468,8 @@ class ResearchCoordinatorAgent:
 
             oos_net = float(last_oos_eval["out_of_sample"]["metrics"]["net_profit"])
             outcome_status = "positive" if oos_net > 0 else ("negative" if oos_net < 0 else "inconclusive")
+            bt_stage = "protected_holdout" if holdout_will_be_evaluated else "validation_selection"
+            bt_class = "holdout_direct" if holdout_will_be_evaluated else "validation_only"
             bt_entry = self.memory.record(
                 category="backtest_outcome",
                 epistemic_label="backtest_result",
@@ -1333,8 +1479,8 @@ class ResearchCoordinatorAgent:
                 experiment_id=experiment_id,
                 hypothesis_id=hyp_id,
                 summary=(
-                    f"[Round {round_num}] {spec.symbol} {timeframe.upper()} {strat_name}: "
-                    f"full net={sim_result.metrics.net_profit:.2f} USD, OOS net={oos_net:.2f} USD, "
+                    f"[Round {round_num} | {evaluation_mode}] {spec.symbol} {timeframe.upper()} {strat_name}: "
+                    f"scope net={sim_result.metrics.net_profit:.2f} USD, eval net={oos_net:.2f} USD, "
                     f"trades={sim_result.metrics.trade_count}, maxDD={sim_result.metrics.max_drawdown_pct:.2f}%."
                 ),
                 outcome_status=outcome_status,
@@ -1342,11 +1488,11 @@ class ResearchCoordinatorAgent:
                 requested_provider=requested_provider,
                 model_used="deterministic-backtester-v1.1",
                 execution_outcome="local_deterministic",
-                is_holdout_result=True,
-                derived_from_holdout=True,
-                evaluation_stage="protected_holdout",
+                is_holdout_result=holdout_will_be_evaluated,
+                derived_from_holdout=holdout_will_be_evaluated,
+                evaluation_stage=bt_stage,  # type: ignore[arg-type]
                 evidence_origin="deterministic_backtest",
-                evidence_classification="holdout_direct",
+                evidence_classification=bt_class,  # type: ignore[arg-type]
                 parent_evidence_refs=[spec_entry.entry_id, risk_entry.entry_id],
                 evidence_validation_status="passed",
                 evidence_contradiction_count=0,
@@ -1355,18 +1501,38 @@ class ResearchCoordinatorAgent:
                     "full_metrics": sim_result.metrics.to_dict(),
                     "oos_net_profit": oos_net,
                     "benchmark_oos_net_profit": last_oos_eval["out_of_sample_benchmark"]["metrics"]["net_profit"],
+                    "holdout_evaluated": holdout_will_be_evaluated,
                 },
                 **common_provenance,
             )
 
+            # Record protected holdout inspection in cross-dataset exposure registry ONLY when holdout actually ran!
+            if holdout_will_be_evaluated and experiment_id:
+                market_lib.record_holdout_inspection(
+                    HoldoutExposureRecord(
+                        symbol=spec.symbol,
+                        timeframe=timeframe.upper(),
+                        dataset_id=dataset_id,
+                        dataset_sha256=dataset_sha256,
+                        period_start_utc=data_start_utc,
+                        period_end_utc=data_end_utc,
+                        holdout_start_utc=active_holdout_start,
+                        holdout_end_utc=active_holdout_end,
+                        experiment_id=experiment_id,
+                        evaluation_mode=evaluation_mode,
+                    )
+                )
+
             _check_cancel()
 
-            # Agent 4: Backtest Reviewer (Post-Backtest Audit — explicitly marked holdout_derived)
+            # Agent 4: Backtest Reviewer (Post-Backtest Audit)
+            _emit_stage("post_backtest_review", self.reviewer.name)
             reviewer_msg = self.reviewer.review(
                 oos_eval=last_oos_eval,
                 walk_forward=last_wf,
                 cost_sensitivity=last_cost_sens,
                 full_summary=last_summary_dict,
+                execution_cost_context=round_spread_ctx,
                 experiment_id=experiment_id,
                 provider=self.nim_provider,
                 requested_provider=requested_provider,
@@ -1374,6 +1540,7 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(reviewer_msg)
+            completed_agent_roles.append(reviewer_msg.role)
             a4_ev_status, a4_ev_err = _ev_status_and_count(reviewer_msg)
             rev_entry = self.memory.record(
                 category="reviewer_finding",
@@ -1400,10 +1567,10 @@ class ResearchCoordinatorAgent:
                 reserved_tokens=reviewer_msg.reserved_tokens,
                 effective_max_tokens=reviewer_msg.effective_max_tokens,
                 tokens_used=reviewer_msg.tokens_used,
-                derived_from_holdout=True,
-                evaluation_stage="protected_holdout",
+                derived_from_holdout=holdout_will_be_evaluated,
+                evaluation_stage=bt_stage,  # type: ignore[arg-type]
                 evidence_origin="post_backtest_review",
-                evidence_classification="holdout_derived",
+                evidence_classification="holdout_derived" if holdout_will_be_evaluated else "validation_only",
                 parent_evidence_refs=[bt_entry.entry_id],
                 evidence_validation_status=a4_ev_status,
                 evidence_contradiction_count=a4_ev_err,
@@ -1414,7 +1581,8 @@ class ResearchCoordinatorAgent:
 
             _check_cancel()
 
-            # Agent 5: Research Coordinator Synthesis (Stage 5: post_experiment_archival — marked holdout_derived)
+            # Agent 5: Research Coordinator Synthesis
+            _emit_stage("coordinator_synthesis", self.name)
             disagreements: list[str] = []
             if pre_risk_msg.structured_payload.get("flags"):
                 disagreements.append(
@@ -1462,6 +1630,8 @@ class ResearchCoordinatorAgent:
             full_m = last_summary_dict["metrics"]
             compact_coord_context = {
                 "round_number": round_num,
+                "evaluation_mode": evaluation_mode,
+                "holdout_evaluated": holdout_will_be_evaluated,
                 "symbol": spec.symbol,
                 "timeframe": timeframe.upper(),
                 "analyst": {
@@ -1486,10 +1656,12 @@ class ResearchCoordinatorAgent:
                     "anti_leakage_passed": last_oos_eval["anti_leakage_check"]["passed"],
                     "findings": list(reviewer_msg.structured_payload.get("findings", []))[:6],
                 },
+                "execution_cost_context": round_spread_ctx,
                 "authoritative_backtest_facts": round_backtest_facts,
                 "holdout_exposure": {
                     "prior_holdout_evaluations_count": holdout_exposure["prior_holdout_evaluations_count"],
                     "holdout_previously_inspected": holdout_exposure["holdout_previously_inspected"],
+                    "overlapping_period_detected": holdout_exposure["overlapping_period_detected"],
                     "is_untouched_independent_holdout": holdout_exposure["is_untouched_independent_holdout"],
                 },
                 "key_metrics": {
@@ -1519,6 +1691,8 @@ class ResearchCoordinatorAgent:
                 role="research_coordinator",
                 payload=raw_coord_payload,
                 backtest_facts=round_backtest_facts,
+                spread_context=round_spread_ctx,
+                market_facts=last_market_facts,
             )
             coord_payload = dict(raw_coord_payload)
             # Coordinator cannot override deterministic methodology rejection
@@ -1569,6 +1743,7 @@ class ResearchCoordinatorAgent:
                 tokens_used=coord_outcome.tokens_used,
             )
             all_messages.append(coordinator_msg)
+            completed_agent_roles.append(coordinator_msg.role)
 
             a5_ev_status, a5_ev_err = _ev_status_and_count(coordinator_msg)
             round_msgs = [analyst_msg, spec_msg, pre_risk_msg, reviewer_msg, coordinator_msg]
@@ -1612,10 +1787,10 @@ class ResearchCoordinatorAgent:
                 reserved_tokens=coordinator_msg.reserved_tokens,
                 effective_max_tokens=coordinator_msg.effective_max_tokens,
                 tokens_used=coordinator_msg.tokens_used,
-                derived_from_holdout=True,
-                evaluation_stage="post_experiment_archival",
+                derived_from_holdout=holdout_will_be_evaluated,
+                evaluation_stage="post_experiment_archival" if holdout_will_be_evaluated else "validation_selection",
                 evidence_origin="coordinator_decision",
-                evidence_classification="holdout_derived",
+                evidence_classification="holdout_derived" if holdout_will_be_evaluated else "validation_only",
                 parent_evidence_refs=[bt_entry.entry_id, rev_entry.entry_id, risk_entry.entry_id],
                 evidence_validation_status=a5_ev_status,
                 evidence_contradiction_count=a5_ev_err,
@@ -1676,6 +1851,8 @@ class ResearchCoordinatorAgent:
                 research_integrity_warnings.append(f"[{m.role} / {c.get('rule_id')}] {c.get('message')}")
         if holdout_exposure.get("warning"):
             research_integrity_warnings.append(str(holdout_exposure["warning"]))
+        if last_spread_ctx.get("missing_or_unreliable_spread_detected"):
+            research_integrity_warnings.append(str(last_spread_ctx["spread_disclosure"]))
         if len(df) < 3000:
             research_integrity_warnings.append(
                 f"Short historical sample ({len(df)} bars across {spec.symbol} {timeframe.upper()}): "
@@ -1750,6 +1927,10 @@ class ResearchCoordinatorAgent:
         }
 
         evaluation_separation = {
+            "evaluation_mode": evaluation_mode,
+            "holdout_evaluated": holdout_will_be_evaluated,
+            "hypothesis_partition_bars": int(len(hypothesis_df)),
+            "simulation_scope_bars": int(len(sim_df)),
             "stages": [
                 "hypothesis_development",
                 "in_sample_evaluation",
@@ -1765,12 +1946,13 @@ class ResearchCoordinatorAgent:
             "training_period": training_period,
             "validation_period": validation_period,
             "holdout_period": holdout_period,
-            "active_oos_split_ratio": 0.70,
+            "active_oos_split_ratio": 0.70 if evaluation_mode == "regression_70_30" else 0.60,
             "holdout_previously_inspected": bool(holdout_exposure["holdout_previously_inspected"]),
+            "overlapping_period_detected": bool(holdout_exposure["overlapping_period_detected"]),
             "is_untouched_independent_holdout": bool(holdout_exposure["is_untouched_independent_holdout"]),
         }
 
-        return {
+        result_payload: dict[str, Any] = {
             "research_only": True,
             "requested_provider": requested_provider,
             "cycle_status": cycle_status,
@@ -1778,6 +1960,7 @@ class ResearchCoordinatorAgent:
             "degraded_reason": degraded_reason,
             "agent_execution_summary": agent_execution_summary,
             "evidence_validation_summary": evidence_validation_summary,
+            "execution_cost_context": last_spread_ctx,
             "memory_retrieval_audit": memory_retrieval_audit,
             "holdout_exposure": holdout_exposure,
             "evaluation_separation": evaluation_separation,
@@ -1791,3 +1974,35 @@ class ResearchCoordinatorAgent:
             "artifacts": artifacts,
             "api_usage": self.nim_provider.budget.to_dict(),
         }
+
+        # Persist structured research registry record & generate bounded non-auto-executed follow-up proposals
+        registry_store = ResearchRegistryStore(self.memory.storage)
+        reg_exp_id = experiment_id or f"cycle-{uuid.uuid4().hex[:8]}"
+        reg_record = registry_store.register_cycle_outcome(
+            result_payload,
+            experiment_id=reg_exp_id,
+            dataset_ref=dataset_ref,
+            seed=seed,
+            reconsideration_reason=reconsideration_reason,
+        )
+        proposals = registry_store.generate_follow_up_proposals(
+            record=reg_record,
+            market_facts=last_market_facts,
+        )
+        result_payload["failure_categories"] = reg_record.failure_categories
+        result_payload["infrastructure_failure"] = reg_record.infrastructure_failure
+        result_payload["research_status"] = reg_record.research_status
+        result_payload["registry_record_id"] = reg_record.record_id
+        result_payload["followup_proposals"] = [
+            {
+                "proposal_id": p.proposal_id,
+                "proposed_strategy_family": p.proposed_strategy_family,
+                "proposed_parameters": p.proposed_parameters,
+                "evaluation_mode": p.evaluation_mode,
+                "reason_for_testing": p.reason_for_testing,
+                "status": p.status,
+                "auto_execute": p.auto_execute,
+            }
+            for p in proposals
+        ]
+        return result_payload

@@ -184,6 +184,84 @@ def run_out_of_sample_evaluation(
     }
 
 
+def run_three_way_evaluation(
+    df: pd.DataFrame,
+    base_config: BacktestConfig,
+    *,
+    train_ratio: float = 0.60,
+    validation_ratio: float = 0.20,
+    evaluate_holdout: bool = False,
+) -> dict[str, Any]:
+    """Execute strict 60/20/20 chronological protocol enforcing real partition boundaries.
+
+    When evaluate_holdout=False (default during research & parameter selection), the final 20%
+    holdout partition is NEVER passed to the simulator or anti-leakage probe.
+    """
+    train_df, val_df, holdout_df = chronological_three_way_split(
+        df, train_ratio=train_ratio, validation_ratio=validation_ratio
+    )
+    dev_df = pd.concat([train_df, val_df], ignore_index=True)
+    engine = DeterministicBacktester()
+    strategy = create_strategy(base_config.strategy_name, base_config.strategy_params)
+
+    # Anti-leakage check runs strictly on permitted partitions (never touches holdout unless unlocked!)
+    leakage_scope_df = df if evaluate_holdout else dev_df
+    leakage = check_no_lookahead_leakage(strategy, leakage_scope_df)
+
+    train_res = engine.run(train_df, replace(base_config, split_label="in_sample_train"))
+    val_res = engine.run(val_df, replace(base_config, split_label="validation"))
+    val_bench_res = engine.run(
+        val_df,
+        replace(base_config, strategy_name="buy_and_hold", strategy_params={}, split_label="validation_benchmark"),
+    )
+
+    holdout_summary: dict[str, Any] | None = None
+    holdout_bench_summary: dict[str, Any] | None = None
+    if evaluate_holdout:
+        holdout_res = engine.run(holdout_df, replace(base_config, split_label="protected_holdout"))
+        holdout_bench_res = engine.run(
+            holdout_df,
+            replace(
+                base_config,
+                strategy_name="buy_and_hold",
+                strategy_params={},
+                split_label="protected_holdout_benchmark",
+            ),
+        )
+        holdout_summary = holdout_res.to_summary_dict()
+        holdout_bench_summary = holdout_bench_res.to_summary_dict()
+
+    # Keep 'out_of_sample' & 'out_of_sample_benchmark' keys aligned to the active evaluation partition
+    # (validation when holdout is locked; protected_holdout only when explicitly unlocked).
+    active_eval = holdout_summary if holdout_summary is not None else val_res.to_summary_dict()
+    active_bench = holdout_bench_summary if holdout_bench_summary is not None else val_bench_res.to_summary_dict()
+
+    return {
+        "evaluation_mode": "research_60_20_20",
+        "train_ratio": train_ratio,
+        "validation_ratio": validation_ratio,
+        "holdout_ratio": round(1.0 - train_ratio - validation_ratio, 4),
+        "holdout_evaluated": bool(evaluate_holdout),
+        "active_oos_partition": "protected_holdout" if evaluate_holdout else "validation",
+        "anti_leakage_check": leakage,
+        "in_sample": train_res.to_summary_dict(),
+        "validation": val_res.to_summary_dict(),
+        "validation_benchmark": val_bench_res.to_summary_dict(),
+        "protected_holdout": holdout_summary,
+        "protected_holdout_benchmark": holdout_bench_summary,
+        "out_of_sample": active_eval,
+        "out_of_sample_benchmark": active_bench,
+        "outperforms_passive_oos": (
+            float(active_eval["metrics"]["net_profit"]) > float(active_bench["metrics"]["net_profit"])
+        ),
+        "methodology_note": (
+            "Strict 60/20/20 chronological split enforced: hypothesis development reads ONLY the 60% training "
+            "partition; validation runs on the 20% middle partition; the final 20% holdout remains locked "
+            "unless explicitly unlocked."
+        ),
+    }
+
+
 def run_cost_sensitivity(
     df: pd.DataFrame,
     base_config: BacktestConfig,
