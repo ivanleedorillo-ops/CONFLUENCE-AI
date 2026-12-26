@@ -69,7 +69,10 @@ class ResearchLabController extends Controller
             'max_rounds' => ['sometimes', 'integer', 'min:1', 'max:3'],
             'max_api_requests' => ['sometimes', 'integer', 'min:1', 'max:20'],
             'token_budget' => ['sometimes', 'integer', 'min:500', 'max:100000'],
+            'max_completion_tokens' => ['sometimes', 'integer', 'min:256', 'max:4096'],
+            'reasoning_mode' => ['sometimes', 'string', 'in:auto,default,disable_thinking,reasoning_budget'],
             'pin_strategy' => ['sometimes', 'boolean'],
+            'pin_params' => ['sometimes', 'boolean'],
             'approve_external' => ['sometimes', 'boolean'],
             'execution_mode' => ['sometimes', 'string', 'in:sync,async'],
         ]);
@@ -119,7 +122,10 @@ class ResearchLabController extends Controller
                 'max_rounds' => (int) ($validated['max_rounds'] ?? 1),
                 'max_api_requests' => (int) ($validated['max_api_requests'] ?? 8),
                 'token_budget' => (int) ($validated['token_budget'] ?? 16000),
+                'max_completion_tokens' => isset($validated['max_completion_tokens']) ? (int) $validated['max_completion_tokens'] : null,
+                'reasoning_mode' => $validated['reasoning_mode'] ?? null,
                 'pin_strategy' => (bool) ($validated['pin_strategy'] ?? true),
+                'pin_params' => (bool) ($validated['pin_params'] ?? false),
                 'approve_external' => $approveExternal,
             ];
 
@@ -136,6 +142,7 @@ class ResearchLabController extends Controller
                     'max_api_requests' => $options['max_api_requests'],
                     'token_budget' => $options['token_budget'],
                     'pin_strategy' => $options['pin_strategy'],
+                    'pin_params' => $options['pin_params'],
                 ],
             ]);
 
@@ -214,13 +221,22 @@ class ResearchLabController extends Controller
             ? $labReport['degraded_reason']
             : ($degraded ? "{$fallbackMsgs}/".count($messages).' agent step(s) fell back to local deterministic.' : null);
 
+        $budgetViolation = is_array($labReport['api_usage'] ?? null)
+            ? (bool) ($labReport['api_usage']['budget_violation_detected'] ?? false)
+            : false;
+        $hardBudgetMaintained = is_array($labReport['api_usage'] ?? null)
+            ? (bool) ($labReport['api_usage']['hard_budget_maintained'] ?? (! $budgetViolation))
+            : true;
+
         return response()->json([
             'uuid' => $experiment->uuid,
             'name' => $experiment->name,
             'status' => $experiment->status,
             'cycle_status' => $labReport ? $cycleStatus : null,
-            'degraded' => $labReport ? $degraded : false,
+            'degraded' => $labReport ? ($degraded || $budgetViolation) : false,
             'degraded_reason' => $labReport ? $degradedReason : null,
+            'budget_violation_detected' => $budgetViolation,
+            'hard_budget_maintained' => $hardBudgetMaintained,
             'random_seed' => $experiment->random_seed,
             'configuration' => $experiment->configuration,
             'started_at' => $experiment->started_at?->toIso8601String(),

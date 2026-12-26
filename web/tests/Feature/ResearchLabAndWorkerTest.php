@@ -402,4 +402,124 @@ class ResearchLabAndWorkerTest extends TestCase
                 'degraded' => true,
             ]);
     }
+
+    public function test_lab_forwards_pinned_params_reasoning_mode_and_surfaces_budget_violation_status(): void
+    {
+        [$dataset, $strategy] = $this->makeDatasetAndStrategy();
+        config([
+            'confluence.nvidia_nim.enabled' => true,
+            'confluence.nvidia_nim.api_key' => 'nvapi-offline-v131-test-key-444',
+            'confluence.nvidia_nim.max_completion_tokens' => 2048,
+            'confluence.nvidia_nim.reasoning_mode' => 'auto',
+        ]);
+
+        $tradesPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'v131_trades.json';
+        $reportPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'v131_report.json';
+        file_put_contents($tradesPath, json_encode([['trade_id' => 1, 'net_pnl_usd' => -20.0]]));
+        file_put_contents($reportPath, json_encode(['ok' => true]));
+
+        Process::fake([
+            '*' => Process::result(output: json_encode([
+                'ok' => true,
+                'engine_version' => '0.1.0',
+                'research_only' => true,
+                'requested_provider' => 'nvidia_nim',
+                'cycle_status' => 'completed_degraded',
+                'degraded' => true,
+                'degraded_reason' => '1/5 requested nvidia_nim agent call(s) degraded (1 output_truncated_max_tokens, provider_budget_violation_detected).',
+                'agent_execution_summary' => [
+                    'total_agents' => 5,
+                    'real_nvidia_count' => 4,
+                    'deterministic_fallback_count' => 1,
+                    'truncated_count' => 1,
+                    'budget_violation_detected' => true,
+                    'hard_budget_maintained' => false,
+                    'parameters_pinned' => true,
+                ],
+                'rounds_completed' => 1,
+                'messages' => [
+                    [
+                        'agent' => 'risk-analyst-agent',
+                        'role' => 'risk_analyst',
+                        'provider_mode' => 'local_deterministic',
+                        'execution_outcome' => 'deterministic_fallback',
+                        'finish_reason' => 'length',
+                        'used_fallback' => true,
+                        'fallback_category' => 'output_truncated_max_tokens',
+                        'latency_ms' => 12345.0,
+                        'hypothesis_or_result' => 'Fallback risk audit',
+                    ],
+                ],
+                'backtest_summary' => [
+                    'execution_model' => 'next_bar_open',
+                    'risk_halted' => false,
+                    'cost_assumptions' => ['spread_mode' => 'bar_spread'],
+                    'disclaimer' => 'Simulation only.',
+                    'metrics' => [
+                        'initial_equity' => 10000.0,
+                        'final_equity' => 9980.0,
+                        'net_profit' => -20.0,
+                        'trade_count' => 1,
+                        'max_drawdown_pct' => 0.2,
+                        'win_rate_pct' => 0.0,
+                        'profit_factor' => 0.0,
+                    ],
+                ],
+                'out_of_sample_evaluation' => ['anti_leakage_check' => ['passed' => true]],
+                'cost_sensitivity' => [],
+                'walk_forward' => null,
+                'artifacts' => ['trades_path' => $tradesPath, 'report_path' => $reportPath],
+                'api_usage' => [
+                    'requests_used' => 5,
+                    'tokens_used' => 12500,
+                    'truncated_output_count' => 1,
+                    'budget_violation_detected' => true,
+                    'hard_budget_maintained' => false,
+                    'fallback_count' => 1,
+                ],
+            ], JSON_THROW_ON_ERROR)),
+        ]);
+
+        $expectedPinnedB64 = base64_encode(json_encode(['fast_window' => 10, 'slow_window' => 30], JSON_THROW_ON_ERROR));
+
+        $this->post('/research/lab/experiments', [
+            'name' => 'V1.3.1 Pinned Params Lab Test',
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_uuid' => $strategy->uuid,
+            'provider' => 'nvidia_nim',
+            'model' => 'qwen/qwen4-35b-a3b',
+            'max_rounds' => 1,
+            'max_api_requests' => 5,
+            'token_budget' => 12000,
+            'max_completion_tokens' => 1536,
+            'reasoning_mode' => 'disable_thinking',
+            'pin_strategy' => true,
+            'pin_params' => true,
+            'approve_external' => true,
+            'execution_mode' => 'sync',
+        ])->assertRedirect()->assertSessionHas('flash.type', 'warning');
+
+        Process::assertRan(function ($process) use ($expectedPinnedB64) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, "--pin-params-b64 {$expectedPinnedB64}")
+                && str_contains($cmd, '--max-completion-tokens 1536')
+                && str_contains($cmd, '--reasoning-mode disable_thinking');
+        });
+
+        $exp = Experiment::query()->where('name', 'V1.3.1 Pinned Params Lab Test')->firstOrFail();
+        $run = BacktestRun::query()->where('experiment_id', $exp->id)->firstOrFail();
+        $this->assertTrue($run->metrics['ai_lab']['parameters_pinned']);
+        $this->assertTrue($run->metrics['ai_lab']['budget_violation_detected']);
+        $this->assertFalse($run->metrics['ai_lab']['hard_budget_maintained']);
+
+        $this->getJson("/api/research/lab/experiments/{$exp->uuid}")
+            ->assertOk()
+            ->assertJson([
+                'cycle_status' => 'completed_degraded',
+                'degraded' => true,
+                'budget_violation_detected' => true,
+                'hard_budget_maintained' => false,
+            ]);
+    }
 }

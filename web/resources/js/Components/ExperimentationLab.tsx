@@ -131,6 +131,7 @@ interface AgentMessageRecord {
     requested_model?: string;
     model_used: string;
     execution_outcome?: 'real_nvidia' | 'local_deterministic' | 'deterministic_fallback' | 'no_usable_output';
+    finish_reason?: string | null;
     schema_validation_passed?: boolean;
     used_fallback: boolean;
     fallback_category?: string | null;
@@ -151,6 +152,8 @@ interface LabReportDetail {
     cycle_status?: string | null;
     degraded?: boolean;
     degraded_reason?: string | null;
+    budget_violation_detected?: boolean;
+    hard_budget_maintained?: boolean;
     latest_run_uuid: string | null;
     lab_report: {
         requested_provider?: string;
@@ -254,6 +257,7 @@ export function ExperimentationLab({
     const [maxApiRequests, setMaxApiRequests] = useState('8');
     const [tokenBudget, setTokenBudget] = useState('16000');
     const [executionMode, setExecutionMode] = useState<'sync' | 'async'>('sync');
+    const [pinParams, setPinParams] = useState(false);
     const [approveExternalRun, setApproveExternalRun] = useState(false);
     const [busy, setBusy] = useState<string | null>(null);
 
@@ -314,6 +318,7 @@ export function ExperimentationLab({
                 max_api_requests: Number(maxApiRequests),
                 token_budget: Number(tokenBudget),
                 pin_strategy: true,
+                pin_params: pinParams,
                 approve_external: provider === 'nvidia_nim' ? approveExternalRun : false,
                 execution_mode: executionMode,
             },
@@ -664,6 +669,15 @@ export function ExperimentationLab({
                                     <option value="async">Queue Asynchronous Laravel Job</option>
                                 </select>
                             </div>
+                            <label className="flex items-center gap-2 text-[11px] text-slate-300">
+                                <input
+                                    type="checkbox"
+                                    checked={pinParams}
+                                    onChange={(e) => setPinParams(e.target.checked)}
+                                    className="rounded border-slate-600 bg-slate-950"
+                                />
+                                Lock exact strategy parameters (controlled comparison mode)
+                            </label>
                             {provider === 'nvidia_nim' && (
                                 <label className="flex items-start gap-2 rounded-lg border border-amber-800 bg-amber-950/40 p-2.5 text-[11px] text-amber-200">
                                     <input
@@ -778,6 +792,11 @@ export function ExperimentationLab({
                                     Degraded cycle notice: {inspectedLab.degraded_reason}
                                 </div>
                             )}
+                            {inspectedLab.budget_violation_detected && (
+                                <div className="rounded-lg border border-rose-800 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+                                    Hard token budget violation recorded: provider-reported usage exceeded reserved allowance; subsequent NVIDIA calls were halted.
+                                </div>
+                            )}
                             {!inspectedLab.lab_report?.messages?.length ? (
                                 <p className="text-xs text-slate-400">
                                     This experiment ran in standalone backtest mode (no 5-agent lab timeline attached). Launch via AI Experimentation Lab above to record all 5 agents.
@@ -794,6 +813,11 @@ export function ExperimentationLab({
                                                     <span className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${providerBadge(m.provider_mode, m.used_fallback, m.execution_outcome)}`}>
                                                         {outcomeBadgeLabel(m)}
                                                     </span>
+                                                    {m.finish_reason === 'length' && (
+                                                        <span className="rounded border border-rose-800 bg-rose-950/70 px-1.5 py-0.5 text-[10px] font-mono text-rose-200">
+                                                            TRUNCATED (length)
+                                                        </span>
+                                                    )}
                                                     {m.schema_validation_passed !== undefined && (
                                                         <span
                                                             className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${

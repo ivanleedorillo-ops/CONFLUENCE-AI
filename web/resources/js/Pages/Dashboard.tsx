@@ -124,6 +124,7 @@ interface MemoryEntry {
     requested_provider?: string;
     model_used?: string;
     execution_outcome?: string;
+    finish_reason?: string | null;
     used_fallback?: boolean;
     fallback_category?: string | null;
     fallback_reason?: string | null;
@@ -1116,6 +1117,11 @@ export default function Dashboard({
                                                             ? `REAL NVIDIA (${m.model_used ?? 'nim'})`
                                                             : (m.provider_mode ?? 'local_deterministic')}
                                                     </span>
+                                                    {m.finish_reason === 'length' && (
+                                                        <span className="rounded border border-rose-800 bg-rose-950/70 px-1.5 py-0.5 text-[10px] font-mono text-rose-200">
+                                                            TRUNCATED
+                                                        </span>
+                                                    )}
                                                     {m.degraded && (
                                                         <span className="rounded border border-amber-800 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-mono text-amber-300">
                                                             DEGRADED CYCLE

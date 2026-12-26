@@ -15,11 +15,12 @@ from agents.memory import ResearchMemoryStore
 from agents.providers.nvidia_nim import (
     DEFAULT_EXPERIMENT_DEADLINE_SECONDS,
     SUPPORTED_NVIDIA_MODELS,
+    VALID_REASONING_MODES,
     NvidiaNimConfig,
     NvidiaNimProvider,
     default_research_timeout_seconds,
 )
-from agents.roles import ResearchCoordinatorAgent
+from agents.roles import ResearchCoordinatorAgent, decode_pinned_params_b64
 from agents.worker import BackgroundResearchWorker
 from backtesting import ENGINE_VERSION
 from backtesting.models import BacktestConfig, CostModel, RiskConfig
@@ -93,11 +94,15 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--provider", choices=["local_deterministic", "nvidia_nim"], default="local_deterministic")
     rc.add_argument("--model", default=None)
     rc.add_argument("--strategy-override", default=None)
+    rc.add_argument("--pin-params-b64", default=None)
     rc.add_argument("--initial-equity", type=float, default=10000.0)
     rc.add_argument("--fixed-lots", type=float, default=0.10)
     rc.add_argument("--max-rounds", type=int, default=1)
     rc.add_argument("--max-api-requests", type=int, default=8)
     rc.add_argument("--token-budget", type=int, default=16000)
+    rc.add_argument("--max-completion-tokens", type=int, default=None)
+    rc.add_argument("--reasoning-mode", choices=list(VALID_REASONING_MODES), default=None)
+    rc.add_argument("--reasoning-budget", type=int, default=None)
     rc.add_argument("--no-retries", action="store_true")
     rc.add_argument("--timeout-seconds", type=float, default=None)
     rc.add_argument("--experiment-deadline-seconds", type=float, default=DEFAULT_EXPERIMENT_DEADLINE_SECONDS)
@@ -268,6 +273,13 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(res, exit_code=0)
 
     if args.command == "run-research-cycle":
+        pinned_params: dict[str, Any] | None = None
+        if args.pin_params_b64 is not None:
+            try:
+                pinned_params = decode_pinned_params_b64(args.pin_params_b64)
+            except ValueError as exc:
+                return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
         df = storage.read_parquet(Path(args.dataset_path))
         memory = ResearchMemoryStore(storage)
         nim_cfg = NvidiaNimConfig.from_env(
@@ -275,6 +287,9 @@ def main(argv: list[str] | None = None) -> int:
             model_override=args.model,
             max_requests_per_cycle=args.max_api_requests,
             token_budget_per_cycle=args.token_budget,
+            max_completion_tokens=args.max_completion_tokens,
+            reasoning_mode=args.reasoning_mode,
+            reasoning_budget_tokens=args.reasoning_budget,
         )
         effective_req_timeout = (
             float(args.timeout_seconds)
@@ -293,23 +308,27 @@ def main(argv: list[str] | None = None) -> int:
             nim_cfg.enabled = True
         nim = NvidiaNimProvider(config=nim_cfg, storage=storage, rng_seed=args.seed)
         coordinator = ResearchCoordinatorAgent(memory=memory, nim_provider=nim)
-        output = coordinator.run_cycle(
-            df,
-            symbol=args.symbol,
-            timeframe=args.timeframe,
-            dataset_ref=str(args.dataset_path),
-            experiment_id=args.experiment_id,
-            seed=args.seed,
-            requested_provider=args.provider,
-            model_override=args.model,
-            strategy_override=args.strategy_override,
-            initial_equity=args.initial_equity,
-            fixed_lots=args.fixed_lots,
-            max_rounds=args.max_rounds,
-            experiment_deadline_seconds=bounded_deadline,
-            storage=storage,
-            save_artifacts=bool(args.save_artifacts),
-        )
+        try:
+            output = coordinator.run_cycle(
+                df,
+                symbol=args.symbol,
+                timeframe=args.timeframe,
+                dataset_ref=str(args.dataset_path),
+                experiment_id=args.experiment_id,
+                seed=args.seed,
+                requested_provider=args.provider,
+                model_override=args.model,
+                strategy_override=args.strategy_override,
+                pinned_params=pinned_params,
+                initial_equity=args.initial_equity,
+                fixed_lots=args.fixed_lots,
+                max_rounds=args.max_rounds,
+                experiment_deadline_seconds=bounded_deadline,
+                storage=storage,
+                save_artifacts=bool(args.save_artifacts),
+            )
+        except ValueError as exc:
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
         return _emit({"ok": True, "engine_version": ENGINE_VERSION, **output})
 
     if args.command == "worker-status":

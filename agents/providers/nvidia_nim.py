@@ -11,6 +11,7 @@ NON-NEGOTIABLE SAFETY INVARIANTS:
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
@@ -47,6 +48,102 @@ DEFAULT_NVIDIA_MODEL = "qwen/qwen4-35b-a3b"
 QWEN_RESEARCH_TIMEOUT_SECONDS = 120.0
 DEFAULT_RESEARCH_TIMEOUT_SECONDS = 120.0
 DEFAULT_EXPERIMENT_DEADLINE_SECONDS = 660.0
+DEFAULT_MAX_COMPLETION_TOKENS = 2048
+MIN_STRUCTURED_COMPLETION_TOKENS = 256
+
+# Models with NVIDIA build.nvidia.com / docs.nvidia.com documented reasoning-control parameters.
+# Unsupported models preserve the standard OpenAI chat-completions payload untouched.
+DOCUMENTED_DISABLE_THINKING_MODELS: tuple[str, ...] = ("qwen/qwen4-35b-a3b",)
+DOCUMENTED_REASONING_BUDGET_MODELS: tuple[str, ...] = ("nvidia/nemotron-3.5-lightning-30b-a3b",)
+VALID_REASONING_MODES: tuple[str, ...] = ("auto", "default", "disable_thinking", "reasoning_budget")
+
+
+def estimate_prompt_tokens(system_prompt: str | None, user_prompt: str) -> int:
+    """Conservative prompt token reservation (accounts for dense JSON tokenization + chat template overhead)."""
+    combined = (system_prompt or "") + "\n" + user_prompt
+    base = math.ceil(len(combined) / 3.0) + 64
+    return math.ceil(base * 1.15)
+
+
+def resolve_reasoning_control(
+    *,
+    model: str,
+    mode: str,
+    reasoning_budget_tokens: int | None,
+    effective_max_tokens: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve documented NVIDIA NIM reasoning-control payload fields safely without sending unsupported options."""
+    norm_model = model.strip().lower()
+    norm_mode = (mode or "default").strip().lower()
+
+    if norm_mode not in VALID_REASONING_MODES:
+        return {}, {
+            "requested_mode": norm_mode,
+            "applied": False,
+            "supported": False,
+            "fallback_to_default": True,
+            "parameter_sent": None,
+            "note": f"Unrecognized reasoning_mode [{norm_mode}]; preserved standard OpenAI request payload.",
+        }
+
+    if norm_mode == "default":
+        return {}, {
+            "requested_mode": "default",
+            "applied": False,
+            "supported": True,
+            "fallback_to_default": False,
+            "parameter_sent": None,
+            "note": "Standard OpenAI request payload (no reasoning-control override).",
+        }
+
+    if norm_mode in ("auto", "disable_thinking"):
+        if norm_model in DOCUMENTED_DISABLE_THINKING_MODELS:
+            return {"chat_template_kwargs": {"enable_thinking": False}}, {
+                "requested_mode": norm_mode,
+                "applied": True,
+                "supported": True,
+                "fallback_to_default": False,
+                "parameter_sent": "chat_template_kwargs.enable_thinking=false",
+                "note": "Documented NVIDIA NIM build.nvidia.com parameter applied to disable private thinking trace for direct JSON output.",
+            }
+        return {}, {
+            "requested_mode": norm_mode,
+            "applied": False,
+            "supported": False if norm_mode == "disable_thinking" else True,
+            "fallback_to_default": norm_mode == "disable_thinking",
+            "parameter_sent": None,
+            "note": f"Model [{model}] is not in documented disable_thinking allowlist; preserved standard OpenAI payload.",
+        }
+
+    # norm_mode == "reasoning_budget"
+    if norm_model in DOCUMENTED_REASONING_BUDGET_MODELS:
+        if reasoning_budget_tokens is None or int(reasoning_budget_tokens) < 64:
+            return {}, {
+                "requested_mode": "reasoning_budget",
+                "applied": False,
+                "supported": False,
+                "fallback_to_default": True,
+                "parameter_sent": None,
+                "note": "reasoning_budget requires an integer >= 64; preserved standard OpenAI payload.",
+            }
+        bounded = min(int(reasoning_budget_tokens), max(64, effective_max_tokens - 64))
+        return {"reasoning_budget": bounded}, {
+            "requested_mode": "reasoning_budget",
+            "applied": True,
+            "supported": True,
+            "fallback_to_default": False,
+            "parameter_sent": f"reasoning_budget={bounded}",
+            "note": "Documented NVIDIA NIM reasoning_budget parameter applied within effective_max_tokens.",
+        }
+
+    return {}, {
+        "requested_mode": "reasoning_budget",
+        "applied": False,
+        "supported": False,
+        "fallback_to_default": True,
+        "parameter_sent": None,
+        "note": f"Model [{model}] does not have verified reasoning_budget support; preserved standard OpenAI payload.",
+    }
 
 
 def default_research_timeout_seconds(model: str | None = None) -> float:
@@ -154,6 +251,7 @@ class NimRequestDiagnosticsError(RuntimeError):
         http_status: int | None = None,
         latency_ms: float | None = None,
         provider_error: dict[str, Any] | None = None,
+        usage_record: "NimUsageRecord | None" = None,
     ) -> None:
         super().__init__(message)
         self.hostname = hostname
@@ -162,6 +260,7 @@ class NimRequestDiagnosticsError(RuntimeError):
         self.http_status = http_status
         self.latency_ms = latency_ms
         self.provider_error = provider_error
+        self.usage_record = usage_record
 
 
 def sanitize_error_text(text: str) -> str:
@@ -288,6 +387,10 @@ class NimUsageRecord:
     tokens_estimated: bool
     latency_ms: float
     status_code: int
+    finish_reason: str | None = None
+    reserved_tokens: int = 0
+    effective_max_tokens: int = 0
+    budget_exceeded_reservation: bool = False
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
@@ -306,9 +409,15 @@ class ApiBudgetState:
     retry_attempts: int = 0
     provider_errors: int = 0
     timeout_count: int = 0
+    truncated_output_count: int = 0
     invalid_output_count: int = 0
     fallback_count: int = 0
     no_usable_output_count: int = 0
+    reserved_tokens_last_call: int = 0
+    effective_max_tokens_last_call: int = 0
+    budget_violation_detected: bool = False
+    budget_violations: list[str] = field(default_factory=list)
+    reasoning_control_last_call: dict[str, Any] | None = None
 
     def remaining_cycle_requests(self) -> int:
         return max(0, self.max_requests_per_cycle - self.requests_used)
@@ -316,11 +425,15 @@ class ApiBudgetState:
     def remaining_cycle_tokens(self) -> int:
         return max(0, self.token_budget_per_cycle - self.tokens_used)
 
+    def hard_budget_maintained(self) -> bool:
+        return (not self.budget_violation_detected) and (self.tokens_used <= self.token_budget_per_cycle)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             **asdict(self),
             "remaining_cycle_requests": self.remaining_cycle_requests(),
             "remaining_cycle_tokens": self.remaining_cycle_tokens(),
+            "hard_budget_maintained": self.hard_budget_maintained(),
             "usage_note": "Token usage is verified from provider response when available, or estimated locally otherwise; not an invoice.",
         }
 
@@ -340,6 +453,10 @@ class NvidiaNimConfig:
     token_budget_per_cycle: int = 16000
     daily_request_budget: int = 200
     daily_token_budget: int = 250000
+    max_completion_tokens: int = DEFAULT_MAX_COMPLETION_TOKENS
+    min_completion_tokens: int = MIN_STRUCTURED_COMPLETION_TOKENS
+    reasoning_mode: str = "auto"
+    reasoning_budget_tokens: int | None = None
     allow_custom_models: bool = True
 
     @classmethod
@@ -350,12 +467,23 @@ class NvidiaNimConfig:
         model_override: str | None = None,
         max_requests_per_cycle: int | None = None,
         token_budget_per_cycle: int | None = None,
+        max_completion_tokens: int | None = None,
+        reasoning_mode: str | None = None,
+        reasoning_budget_tokens: int | None = None,
     ) -> "NvidiaNimConfig":
         enabled_env = os.environ.get("NVIDIA_NIM_ENABLED", "false").strip().lower() in ("1", "true", "yes")
         provider_env = os.environ.get("CONFLUENCE_AI_PROVIDER", "local").strip().lower()
         effective_enabled = enabled_env or provider_env == "nvidia_nim"
 
         raw_model = (model_override or os.environ.get("NVIDIA_NIM_MODEL") or DEFAULT_NVIDIA_MODEL).strip()
+        raw_max_comp = (
+            max_completion_tokens
+            if max_completion_tokens is not None
+            else int(os.environ.get("NVIDIA_NIM_MAX_COMPLETION_TOKENS", str(DEFAULT_MAX_COMPLETION_TOKENS)))
+        )
+        raw_reasoning_mode = (reasoning_mode or os.environ.get("NVIDIA_NIM_REASONING_MODE") or "auto").strip().lower()
+        env_rb = os.environ.get("NVIDIA_NIM_REASONING_BUDGET_TOKENS", "").strip()
+        resolved_rb = reasoning_budget_tokens if reasoning_budget_tokens is not None else (int(env_rb) if env_rb.isdigit() else None)
         return cls(
             enabled=effective_enabled,
             base_url=normalize_nim_base_url(
@@ -369,6 +497,9 @@ class NvidiaNimConfig:
             token_budget_per_cycle=token_budget_per_cycle or int(os.environ.get("NVIDIA_NIM_TOKEN_BUDGET_CYCLE", "16000")),
             daily_request_budget=int(os.environ.get("NVIDIA_NIM_DAILY_REQUEST_BUDGET", "200")),
             daily_token_budget=int(os.environ.get("NVIDIA_NIM_DAILY_TOKEN_BUDGET", "250000")),
+            max_completion_tokens=max(MIN_STRUCTURED_COMPLETION_TOKENS, min(int(raw_max_comp), 4096)),
+            reasoning_mode=raw_reasoning_mode,
+            reasoning_budget_tokens=resolved_rb,
         )
 
 
@@ -380,6 +511,7 @@ class StructuredCompletionOutcome:
     requested_model: str
     model_used: str
     execution_outcome: AgentExecutionOutcome
+    finish_reason: str | None
     schema_validation_passed: bool
     used_fallback: bool
     fallback_category: str | None
@@ -564,7 +696,23 @@ class NvidiaNimProvider:
         doc["days"][today] = day
         self._storage.atomic_write_json(self.TELEMETRY_REL_PATH, doc, overwrite=True)
 
-    def _enforce_budgets(self) -> None:
+    def _reserve_token_budget(
+        self,
+        *,
+        system_prompt: str | None,
+        user_prompt: str,
+        requested_max_tokens: int,
+        min_completion_tokens: int | None = None,
+    ) -> tuple[int, int, int]:
+        """Hard pre-call token-budget reservation.
+
+        Returns (est_prompt_tokens, effective_max_tokens, reserved_total_tokens) guaranteed <= remaining budget.
+        Raises ProviderBudgetExhaustedError before making any HTTP call when insufficient budget remains.
+        """
+        if self.budget.budget_violation_detected:
+            raise ProviderBudgetExhaustedError(
+                "Subsequent NVIDIA NIM calls halted after prior provider usage exceeded reserved token budget."
+            )
         if self.budget.requests_used >= self.budget.max_requests_per_cycle:
             raise ProviderBudgetExhaustedError(
                 f"Cycle API request budget exhausted ({self.budget.requests_used}/{self.budget.max_requests_per_cycle})."
@@ -573,6 +721,7 @@ class NvidiaNimProvider:
             raise ProviderBudgetExhaustedError(
                 f"Cycle token budget exhausted ({self.budget.tokens_used}/{self.budget.token_budget_per_cycle})."
             )
+
         daily_reqs, daily_tokens = self._read_daily_totals()
         if daily_reqs >= self.budget.daily_request_budget:
             raise ProviderBudgetExhaustedError(
@@ -583,6 +732,28 @@ class NvidiaNimProvider:
                 f"Daily token budget exhausted ({daily_tokens}/{self.budget.daily_token_budget})."
             )
 
+        remaining_cycle = self.budget.token_budget_per_cycle - self.budget.tokens_used
+        remaining_daily = self.budget.daily_token_budget - daily_tokens
+        remaining = min(remaining_cycle, remaining_daily)
+
+        est_prompt = estimate_prompt_tokens(system_prompt, user_prompt)
+        min_comp = min(
+            requested_max_tokens,
+            min_completion_tokens if min_completion_tokens is not None else self.config.min_completion_tokens,
+        )
+        available_for_completion = remaining - est_prompt
+        if available_for_completion < min_comp:
+            raise ProviderBudgetExhaustedError(
+                f"Insufficient remaining token budget ({remaining} remaining; need >= {est_prompt} est. prompt + "
+                f"{min_comp} min completion tokens = {est_prompt + min_comp})."
+            )
+
+        effective_max_tokens = min(int(requested_max_tokens), int(available_for_completion))
+        reserved_total = est_prompt + effective_max_tokens
+        self.budget.reserved_tokens_last_call = reserved_total
+        self.budget.effective_max_tokens_last_call = effective_max_tokens
+        return est_prompt, effective_max_tokens, reserved_total
+
     def _post_chat_completion(
         self,
         *,
@@ -591,12 +762,19 @@ class NvidiaNimProvider:
         model: str,
         max_tokens: int = 800,
         max_attempts_override: int | None = None,
+        apply_reasoning_control: bool = False,
+        min_completion_tokens: int | None = None,
     ) -> tuple[str, NimUsageRecord]:
         api_key = self._api_key()
         if api_key is None:
             raise RuntimeError("NVIDIA_NIM_API_KEY is not configured.")
 
-        self._enforce_budgets()
+        _, effective_max_tokens, reserved_total = self._reserve_token_budget(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            requested_max_tokens=max_tokens,
+            min_completion_tokens=min_completion_tokens,
+        )
 
         remaining_deadline = self.remaining_deadline_seconds()
         if remaining_deadline is not None and remaining_deadline <= 1.0:
@@ -633,13 +811,22 @@ class NvidiaNimProvider:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_prompt})
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "temperature": 0.1,
-            "max_tokens": max_tokens,
+            "max_tokens": effective_max_tokens,
             "stream": False,
             "messages": messages,
         }
+        if apply_reasoning_control:
+            extra_reasoning, reasoning_meta = resolve_reasoning_control(
+                model=model,
+                mode=self.config.reasoning_mode,
+                reasoning_budget_tokens=self.config.reasoning_budget_tokens,
+                effective_max_tokens=effective_max_tokens,
+            )
+            payload.update(extra_reasoning)
+            self.budget.reasoning_control_last_call = reasoning_meta
 
         own_client = self._client is None
         client = self._client or httpx.Client(timeout=effective_timeout, verify=True)
@@ -764,7 +951,11 @@ class NvidiaNimProvider:
                     if 400 <= resp.status_code < 500:
                         provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
-                        category = "bad_request" if resp.status_code == 400 else "http_client_error"
+                        err_blob = json.dumps(provider_err or {}).lower()
+                        if any(tok in err_blob for tok in ("chat_template_kwargs", "enable_thinking", "reasoning_budget")):
+                            category = "unsupported_reasoning_parameter"
+                        else:
+                            category = "bad_request" if resp.status_code == 400 else "http_client_error"
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
@@ -775,7 +966,7 @@ class NvidiaNimProvider:
                             latency_ms=latency_ms,
                         )
                         raise NimRequestDiagnosticsError(
-                            f"NVIDIA NIM rejected request for model [{model}] (HTTP {resp.status_code}).",
+                            f"NVIDIA NIM rejected request for model [{model}] (HTTP {resp.status_code}, category={category}).",
                             hostname=parsed.hostname,
                             request_stage="http_request",
                             error_category=category,
@@ -834,31 +1025,13 @@ class NvidiaNimProvider:
                             http_status=resp.status_code,
                             latency_ms=latency_ms,
                         )
-                    message_obj = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
-                    content = message_obj.get("content")
-                    reasoning_content = message_obj.get("reasoning_content")
-                    if not isinstance(content, str) or not content.strip():
-                        if isinstance(reasoning_content, str) and reasoning_content.strip():
-                            content = reasoning_content
-                        else:
-                            self.budget.provider_errors += 1
-                            self._record_daily_telemetry(
-                                requests_delta=1,
-                                tokens_delta=0,
-                                rate_limited=False,
-                                error=True,
-                                http_status=resp.status_code,
-                                error_category="malformed_response",
-                                latency_ms=latency_ms,
-                            )
-                            raise NimRequestDiagnosticsError(
-                                "NVIDIA NIM response missing assistant message content.",
-                                hostname=parsed.hostname,
-                                request_stage="response_parsing",
-                                error_category="malformed_response",
-                                http_status=resp.status_code,
-                                latency_ms=latency_ms,
-                            )
+                    choice0 = choices[0] if isinstance(choices[0], dict) else {}
+                    finish_reason_raw = choice0.get("finish_reason")
+                    finish_reason = str(finish_reason_raw).strip() if finish_reason_raw is not None else None
+                    message_obj = choice0.get("message", {}) if isinstance(choice0.get("message"), dict) else {}
+                    # NEVER read, expose, or persist private chain-of-thought (`reasoning_content`).
+                    content_raw = message_obj.get("content")
+                    content = content_raw if isinstance(content_raw, str) else ""
 
                     actual_model = str(body.get("model") or model)
                     usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
@@ -869,21 +1042,36 @@ class NvidiaNimProvider:
                     if t_tok <= 0:
                         # Conservative fallback token estimate (~4 chars/token) marked explicitly as estimated
                         p_tok = max(1, len(((system_prompt or "") + user_prompt)) // 4)
-                        c_tok = max(1, len(content) // 4)
+                        c_tok = max(1, len(content) // 4) if content else 1
                         t_tok = p_tok + c_tok
                         estimated = True
                         self.budget.estimated_tokens_used = True
 
+                    # Always record authoritative provider-reported token usage BEFORE finish_reason/content checks.
                     self.budget.prompt_tokens_used += p_tok
                     self.budget.completion_tokens_used += c_tok
                     self.budget.tokens_used += t_tok
+
+                    exceeded_res = (t_tok > reserved_total) or (self.budget.tokens_used > self.budget.token_budget_per_cycle)
+                    if exceeded_res:
+                        self.budget.budget_violation_detected = True
+                        self.budget.budget_violations.append(
+                            f"Provider reported {t_tok} tokens (prompt={p_tok}, completion={c_tok}) "
+                            f"exceeding reserved allowance {reserved_total} (cycle total "
+                            f"{self.budget.tokens_used}/{self.budget.token_budget_per_cycle}); subsequent NVIDIA calls halted."
+                        )
+
                     self._record_daily_telemetry(
                         requests_delta=1,
                         tokens_delta=t_tok,
                         rate_limited=False,
-                        error=False,
+                        error=(finish_reason == "length" or not content.strip()),
                         http_status=resp.status_code,
-                        error_category="none",
+                        error_category=(
+                            "output_truncated_max_tokens"
+                            if finish_reason == "length"
+                            else ("malformed_response" if not content.strip() else "none")
+                        ),
                         latency_ms=latency_ms,
                     )
 
@@ -895,8 +1083,29 @@ class NvidiaNimProvider:
                         tokens_estimated=estimated,
                         latency_ms=latency_ms,
                         status_code=resp.status_code,
+                        finish_reason=finish_reason,
+                        reserved_tokens=reserved_total,
+                        effective_max_tokens=effective_max_tokens,
+                        budget_exceeded_reservation=exceeded_res,
                     )
                     self.usage_log.append(rec)
+
+                    # Inspect finish_reason BEFORE attempting to validate or parse assistant content!
+                    if finish_reason == "length":
+                        return "", rec
+
+                    if not content.strip():
+                        self.budget.provider_errors += 1
+                        raise NimRequestDiagnosticsError(
+                            "NVIDIA NIM response missing assistant message content (private reasoning traces are never exposed).",
+                            hostname=parsed.hostname,
+                            request_stage="response_parsing",
+                            error_category="malformed_response",
+                            http_status=resp.status_code,
+                            latency_ms=latency_ms,
+                            usage_record=rec,
+                        )
+
                     return content, rec
 
                 except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
@@ -1136,6 +1345,8 @@ class NvidiaNimProvider:
                 model=target_model,
                 max_tokens=64,
                 max_attempts_override=None if allow_retries else 1,
+                apply_reasoning_control=False,
+                min_completion_tokens=64,
             )
             cleaned_response = sanitize_error_text(raw_content.strip())[:400]
 
@@ -1210,6 +1421,7 @@ class NvidiaNimProvider:
         fallback_category: str,
         fallback_reason: str,
         actual_latency_ms: float,
+        finish_reason: str | None = None,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         tokens_used: int = 0,
@@ -1226,6 +1438,7 @@ class NvidiaNimProvider:
                     requested_model=target_model,
                     model_used=model_used_on_failure,
                     execution_outcome="deterministic_fallback",
+                    finish_reason=finish_reason,
                     schema_validation_passed=False,
                     used_fallback=True,
                     fallback_category=fallback_category,
@@ -1248,6 +1461,7 @@ class NvidiaNimProvider:
             requested_model=target_model,
             model_used=model_used_on_failure,
             execution_outcome="no_usable_output",
+            finish_reason=finish_reason,
             schema_validation_passed=False,
             used_fallback=False,
             fallback_category=fallback_category,
@@ -1284,6 +1498,7 @@ class NvidiaNimProvider:
                 requested_model="local-deterministic-v1",
                 model_used="local-deterministic-v1",
                 execution_outcome="local_deterministic",
+                finish_reason="stop",
                 schema_validation_passed=True,
                 used_fallback=False,
                 fallback_category=None,
@@ -1336,9 +1551,8 @@ class NvidiaNimProvider:
             else ""
         )
         user_prompt = (
-            "Return ONLY a single flat JSON object (NOT the schema itself, no markdown commentary) "
-            "matching every required key, type, enum value, and length bound in SCHEMA. "
-            "Keep reasoning brief and prose concise so every string stays comfortably under its maxLength.\n"
+            "Output ONLY a compact, valid flat JSON object (NOT the schema, no markdown fences, no preamble). "
+            "Satisfy every required key, type, exact enum, and length bound in SCHEMA concisely.\n"
             f"{bounds_line}"
             f"SCHEMA:{schema_json}\n"
             f"CONTEXT:{json.dumps(minimized, sort_keys=True, separators=(',', ':'), default=str)}"
@@ -1351,8 +1565,34 @@ class NvidiaNimProvider:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 model=target_model,
-                max_tokens=2048,
+                max_tokens=self.config.max_completion_tokens,
+                apply_reasoning_control=True,
+                min_completion_tokens=self.config.min_completion_tokens,
             )
+
+            # Phase 2: Inspect finish_reason BEFORE attempting JSON parsing! Never repair truncated JSON.
+            if rec.finish_reason == "length":
+                self.budget.truncated_output_count += 1
+                self.budget.invalid_output_count += 1
+                return self._run_fallback_or_no_output(
+                    schema_cls=schema_cls,
+                    fallback_fn=fallback_fn,
+                    allow_fallback=allow_fallback,
+                    target_model=target_model,
+                    model_used_on_failure=rec.model,
+                    fallback_category="output_truncated_max_tokens",
+                    fallback_reason=(
+                        f"NVIDIA output truncated at max_tokens (finish_reason='length', "
+                        f"completion_tokens={rec.completion_tokens}/{rec.effective_max_tokens}); "
+                        "refused to parse or repair incomplete JSON."
+                    ),
+                    actual_latency_ms=rec.latency_ms,
+                    finish_reason=rec.finish_reason,
+                    prompt_tokens=rec.prompt_tokens,
+                    completion_tokens=rec.completion_tokens,
+                    tokens_used=rec.total_tokens,
+                )
+
             parsed = _extract_json_object(raw_content)
             # Strict validation — NEVER silently truncate fields or fabricate missing keys!
             validated = schema_cls(**parsed).model_dump()
@@ -1363,6 +1603,7 @@ class NvidiaNimProvider:
                 requested_model=target_model,
                 model_used=rec.model,
                 execution_outcome="real_nvidia",
+                finish_reason=rec.finish_reason,
                 schema_validation_passed=True,
                 used_fallback=False,
                 fallback_category=None,
@@ -1388,6 +1629,7 @@ class NvidiaNimProvider:
                 fallback_category="schema_validation_failed",
                 fallback_reason=f"Invalid NVIDIA structured output rejected by schema guard: {sanitize_error_text(str(exc))}",
                 actual_latency_ms=actual_latency,
+                finish_reason=rec.finish_reason if rec is not None else None,
                 prompt_tokens=rec.prompt_tokens if rec is not None else 0,
                 completion_tokens=rec.completion_tokens if rec is not None else 0,
                 tokens_used=rec.total_tokens if rec is not None else 0,
@@ -1418,6 +1660,7 @@ class NvidiaNimProvider:
             )
         except NimRequestDiagnosticsError as exc:
             # Propagate actual measured HTTP / transport timeout latency (never mask with 0ms fallback time!)
+            u_rec = exc.usage_record
             actual_latency = (
                 float(exc.latency_ms)
                 if exc.latency_ms is not None
@@ -1428,10 +1671,14 @@ class NvidiaNimProvider:
                 fallback_fn=fallback_fn,
                 allow_fallback=allow_fallback,
                 target_model=target_model,
-                model_used_on_failure="local-deterministic-v1",
+                model_used_on_failure=u_rec.model if u_rec is not None else "local-deterministic-v1",
                 fallback_category=exc.error_category or "provider_error",
                 fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
                 actual_latency_ms=actual_latency,
+                finish_reason=u_rec.finish_reason if u_rec is not None else None,
+                prompt_tokens=u_rec.prompt_tokens if u_rec is not None else 0,
+                completion_tokens=u_rec.completion_tokens if u_rec is not None else 0,
+                tokens_used=u_rec.total_tokens if u_rec is not None else 0,
             )
         except (PermissionError, RuntimeError, httpx.HTTPError) as exc:
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)

@@ -120,6 +120,7 @@ class AgentMessage(BaseModel):
     requested_model: str = "local-deterministic-v1"
     model_used: str = "local-deterministic-v1"
     execution_outcome: AgentExecutionOutcome = "local_deterministic"
+    finish_reason: str | None = None
     schema_validation_passed: bool = True
     used_fallback: bool = False
     fallback_category: str | None = None
@@ -168,6 +169,7 @@ class ResearchMemoryEntry(BaseModel):
     requested_provider: ProviderMode = "local_deterministic"
     model_used: str = "local-deterministic-v1"
     execution_outcome: AgentExecutionOutcome = "local_deterministic"
+    finish_reason: str | None = None
     used_fallback: bool = False
     fallback_category: str | None = None
     fallback_reason: str | None = None

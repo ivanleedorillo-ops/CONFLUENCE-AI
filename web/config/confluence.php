@@ -51,6 +51,8 @@ return [
         'timeout_seconds' => (int) env('NVIDIA_NIM_TIMEOUT_SECONDS', 30),
         'research_timeout_seconds' => (int) env('NVIDIA_NIM_RESEARCH_TIMEOUT_SECONDS', 120),
         'experiment_deadline_seconds' => (int) env('CONFLUENCE_EXPERIMENT_DEADLINE_SECONDS', 660),
+        'max_completion_tokens' => (int) env('NVIDIA_NIM_MAX_COMPLETION_TOKENS', 2048),
+        'reasoning_mode' => env('NVIDIA_NIM_REASONING_MODE', 'auto'),
         'max_retries' => (int) env('NVIDIA_NIM_MAX_RETRIES', 3),
         'daily_request_budget' => (int) env('NVIDIA_NIM_DAILY_REQUEST_BUDGET', 200),
         'daily_token_budget' => (int) env('NVIDIA_NIM_DAILY_TOKEN_BUDGET', 250000),

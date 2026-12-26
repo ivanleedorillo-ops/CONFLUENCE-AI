@@ -327,6 +327,13 @@ class PythonEngineBridge
         $fixedLots = (float) ($options['fixed_lots'] ?? $cfg['fixed_lots'] ?? 0.10);
         $seed = (int) ($experiment->random_seed ?? 42);
         $useStrategyOverride = (bool) ($options['pin_strategy'] ?? $cfg['pin_strategy'] ?? true);
+        $pinParamsOption = $options['pin_params'] ?? $cfg['pin_params'] ?? false;
+        $maxCompletionTokens = isset($options['max_completion_tokens'])
+            ? max(256, min((int) $options['max_completion_tokens'], 4096))
+            : (isset($cfg['max_completion_tokens']) ? max(256, min((int) $cfg['max_completion_tokens'], 4096)) : null);
+        $reasoningMode = isset($options['reasoning_mode'])
+            ? trim((string) $options['reasoning_mode'])
+            : (isset($cfg['reasoning_mode']) ? trim((string) $cfg['reasoning_mode']) : null);
         $noRetries = (bool) ($options['no_retries'] ?? $cfg['no_retries'] ?? false);
         $timeouts = $this->resolveLabTimeouts($requestedProvider, $model, $maxRounds, $maxApiRequests, $options);
 
@@ -365,6 +372,21 @@ class PythonEngineBridge
             if ($useStrategyOverride && $strategy?->name) {
                 $args[] = '--strategy-override';
                 $args[] = $strategy->name;
+
+                if ($pinParamsOption === true || is_array($pinParamsOption)) {
+                    $paramsToPin = is_array($pinParamsOption) ? $pinParamsOption : ($strategy->parameters ?? []);
+                    $pinnedJson = $paramsToPin === [] ? '{}' : json_encode($paramsToPin, JSON_THROW_ON_ERROR);
+                    $args[] = '--pin-params-b64';
+                    $args[] = base64_encode($pinnedJson);
+                }
+            }
+            if ($maxCompletionTokens !== null) {
+                $args[] = '--max-completion-tokens';
+                $args[] = (string) $maxCompletionTokens;
+            }
+            if ($reasoningMode !== null && $reasoningMode !== '') {
+                $args[] = '--reasoning-mode';
+                $args[] = $reasoningMode;
             }
             if ($model !== null && trim($model) !== '') {
                 $args[] = '--model';
@@ -401,7 +423,9 @@ class PythonEngineBridge
             $metrics = $summary['metrics'] ?? [];
             $artifacts = $payload['artifacts'] ?? [];
             $degraded = (bool) ($payload['degraded'] ?? false);
-            $cycleStatus = (string) ($payload['cycle_status'] ?? ($degraded ? 'completed_degraded' : 'completed'));
+            $budgetViolation = (bool) ($payload['api_usage']['budget_violation_detected'] ?? false);
+            $hardBudgetMaintained = (bool) ($payload['api_usage']['hard_budget_maintained'] ?? (! $budgetViolation));
+            $cycleStatus = (string) ($payload['cycle_status'] ?? (($degraded || $budgetViolation) ? 'completed_degraded' : 'completed'));
             $degradedReason = $payload['degraded_reason'] ?? null;
             $agentExecSummary = $payload['agent_execution_summary'] ?? null;
 
@@ -426,8 +450,11 @@ class PythonEngineBridge
                     'ai_lab' => [
                         'requested_provider' => $payload['requested_provider'] ?? $requestedProvider,
                         'cycle_status' => $cycleStatus,
-                        'degraded' => $degraded,
+                        'degraded' => $degraded || $budgetViolation,
                         'degraded_reason' => $degradedReason,
+                        'budget_violation_detected' => $budgetViolation,
+                        'hard_budget_maintained' => $hardBudgetMaintained,
+                        'parameters_pinned' => ($pinParamsOption === true || is_array($pinParamsOption)),
                         'agent_execution_summary' => $agentExecSummary,
                         'rounds_completed' => $payload['rounds_completed'] ?? 1,
                         'api_usage' => $payload['api_usage'] ?? null,
@@ -453,14 +480,17 @@ class PythonEngineBridge
                     'experiment_uuid' => $runningExp->uuid,
                     'requested_provider' => $requestedProvider,
                     'cycle_status' => $cycleStatus,
-                    'degraded' => $degraded,
+                    'degraded' => $degraded || $budgetViolation,
                     'degraded_reason' => $degradedReason,
+                    'budget_violation_detected' => $budgetViolation,
+                    'hard_budget_maintained' => $hardBudgetMaintained,
                     'rounds_completed' => $payload['rounds_completed'] ?? 1,
                     'requests_used' => $payload['api_usage']['requests_used'] ?? 0,
                     'tokens_used' => $payload['api_usage']['tokens_used'] ?? 0,
                     'fallback_count' => $payload['api_usage']['fallback_count'] ?? 0,
+                    'truncated_output_count' => $payload['api_usage']['truncated_output_count'] ?? 0,
                 ],
-                severity: $degraded ? AuditEvent::SEVERITY_WARNING : AuditEvent::SEVERITY_INFO,
+                severity: ($degraded || $budgetViolation) ? AuditEvent::SEVERITY_WARNING : AuditEvent::SEVERITY_INFO,
                 subjectType: Experiment::class,
                 subjectIdentifier: $runningExp->uuid,
                 correlationId: $correlationId,
@@ -697,6 +727,8 @@ class PythonEngineBridge
         $env['NVIDIA_NIM_ENABLED'] = ($forwardNimEnv && config('confluence.nvidia_nim.enabled')) ? 'true' : 'false';
         $env['NVIDIA_NIM_TIMEOUT_SECONDS'] = (string) config('confluence.nvidia_nim.timeout_seconds', 30);
         $env['NVIDIA_NIM_RESEARCH_TIMEOUT_SECONDS'] = (string) config('confluence.nvidia_nim.research_timeout_seconds', 120);
+        $env['NVIDIA_NIM_MAX_COMPLETION_TOKENS'] = (string) config('confluence.nvidia_nim.max_completion_tokens', 2048);
+        $env['NVIDIA_NIM_REASONING_MODE'] = (string) config('confluence.nvidia_nim.reasoning_mode', 'auto');
         $env['NVIDIA_NIM_MAX_RETRIES'] = (string) config('confluence.nvidia_nim.max_retries', 3);
         $env['NVIDIA_NIM_DAILY_REQUEST_BUDGET'] = (string) config('confluence.nvidia_nim.daily_request_budget', 200);
         $env['NVIDIA_NIM_DAILY_TOKEN_BUDGET'] = (string) config('confluence.nvidia_nim.daily_token_budget', 250000);

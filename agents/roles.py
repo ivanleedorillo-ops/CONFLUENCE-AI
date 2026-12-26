@@ -10,6 +10,9 @@ Workflow order (Phase B3):
 
 from __future__ import annotations
 
+import base64
+import json
+import math
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -44,6 +47,55 @@ from engine.storage import ResearchStorage
 
 class ExperimentCancelledError(RuntimeError):
     """Raised when a collaborative research experiment is cancelled mid-cycle."""
+
+
+APPROVED_STRATEGY_PARAM_KEYS: dict[str, set[str]] = {
+    "buy_and_hold": set(),
+    "ma_crossover": {"fast_window", "slow_window", "allow_short"},
+    "rsi_signal": {"window", "oversold", "overbought", "exit_mid", "allow_short"},
+    "breakout": {"entry_window", "exit_window", "allow_short"},
+}
+
+
+def decode_pinned_params_b64(encoded: str) -> dict[str, Any]:
+    """Strictly decode a Base64-encoded JSON object of pinned strategy parameters."""
+    cleaned = str(encoded or "").strip()
+    if not cleaned:
+        raise ValueError("Pinned parameter payload (--pin-params-b64) cannot be empty.")
+    try:
+        raw_bytes = base64.b64decode(cleaned, validate=True)
+        decoded = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"Invalid --pin-params-b64 payload: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError("Decoded --pin-params-b64 payload must be a JSON object.")
+    return decoded
+
+
+def validate_pinned_strategy_params(strategy_name: str, raw_params: Any) -> dict[str, Any]:
+    """Strictly validate pinned strategy parameters against the approved baseline schema (zero silent coercion)."""
+    key = str(strategy_name or "").strip().lower()
+    if key not in STRATEGY_REGISTRY or key not in APPROVED_STRATEGY_PARAM_KEYS:
+        raise ValueError(f"Cannot pin parameters for unapproved strategy [{strategy_name}].")
+    if not isinstance(raw_params, dict):
+        raise ValueError("Pinned strategy parameters must be a JSON object.")
+
+    allowed_keys = APPROVED_STRATEGY_PARAM_KEYS[key]
+    unknown_keys = sorted(set(raw_params.keys()) - allowed_keys)
+    if unknown_keys:
+        raise ValueError(
+            f"Unsupported pinned parameter key(s) for [{key}]: {', '.join(unknown_keys)}. "
+            f"Allowed keys: {', '.join(sorted(allowed_keys)) or '(none)'}."
+        )
+
+    for param_name, param_val in raw_params.items():
+        if not isinstance(param_val, (bool, int, float)):
+            raise ValueError(f"Pinned parameter [{param_name}] must be a bool, int, or float.")
+        if isinstance(param_val, float) and not math.isfinite(param_val):
+            raise ValueError(f"Pinned parameter [{param_name}] must be a finite number.")
+
+    strat = create_strategy(key, dict(raw_params))
+    return dict(strat.params)
 
 
 def _sanitize_strategy_params(strategy_name: str, proposed: dict[str, Any]) -> dict[str, Any]:
@@ -218,6 +270,7 @@ class MarketAnalystAgent:
             requested_model=outcome.requested_model,
             model_used=outcome.model_used,
             execution_outcome=outcome.execution_outcome,
+            finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
             used_fallback=outcome.used_fallback,
             fallback_category=outcome.fallback_category,
@@ -248,6 +301,7 @@ class StrategyResearcherAgent:
         *,
         experiment_id: str | None = None,
         strategy_override: str | None = None,
+        pinned_params: dict[str, Any] | None = None,
         provider: NvidiaNimProvider | None = None,
         requested_provider: ProviderMode = "local_deterministic",
         model_override: str | None = None,
@@ -256,6 +310,12 @@ class StrategyResearcherAgent:
         rec = strategy_override or str(analyst_msg.structured_payload.get("recommended_baseline_strategy", "ma_crossover"))
         if rec not in STRATEGY_REGISTRY:
             rec = "ma_crossover"
+
+        validated_pinned_params: dict[str, Any] | None = None
+        if pinned_params is not None:
+            if not strategy_override or strategy_override not in STRATEGY_REGISTRY:
+                raise ValueError("Parameter pinning requires an explicit approved strategy_override.")
+            validated_pinned_params = validate_pinned_strategy_params(strategy_override, pinned_params)
 
         defaults: dict[str, dict[str, Any]] = {
             "buy_and_hold": {
@@ -293,7 +353,10 @@ class StrategyResearcherAgent:
         }
 
         def _deterministic() -> dict[str, Any]:
-            return dict(defaults[rec])
+            base = dict(defaults[rec])
+            if validated_pinned_params is not None:
+                base["parameters"] = dict(validated_pinned_params)
+            return base
 
         nim = provider or NvidiaNimProvider()
         compact_hypothesis = {
@@ -305,15 +368,22 @@ class StrategyResearcherAgent:
             "falsification_criteria": analyst_msg.structured_payload.get("falsification_criteria"),
             "recommended_baseline_strategy": analyst_msg.structured_payload.get("recommended_baseline_strategy"),
         }
+        spec_context: dict[str, Any] = {
+            "analyst_hypothesis": compact_hypothesis,
+            "forced_strategy_template": strategy_override,
+            "approved_template_default_parameters": {k: v["parameters"] for k, v in defaults.items()},
+            "round_number": round_number,
+        }
+        if validated_pinned_params is not None:
+            spec_context["pinned_strategy_parameters"] = dict(validated_pinned_params)
+            spec_context["parameter_lock_note"] = (
+                "Parameters are strictly pinned for controlled experimentation; use these exact parameters."
+            )
+
         outcome = nim.complete_structured(
             requested_provider=requested_provider,
             system_prompt=self.SYSTEM_PROMPT,
-            context_payload={
-                "analyst_hypothesis": compact_hypothesis,
-                "forced_strategy_template": strategy_override,
-                "approved_template_default_parameters": {k: v["parameters"] for k, v in defaults.items()},
-                "round_number": round_number,
-            },
+            context_payload=spec_context,
             schema_cls=StrategyResearcherOutputSchema,
             fallback_fn=_deterministic,
             model_override=model_override,
@@ -324,7 +394,16 @@ class StrategyResearcherAgent:
             payload["strategy_name"] = strategy_override
         strat_name_clean = str(payload.get("strategy_name", rec))
         payload["strategy_name"] = strat_name_clean if strat_name_clean in STRATEGY_REGISTRY else rec
-        payload["parameters"] = _sanitize_strategy_params(payload["strategy_name"], payload.get("parameters", {}))
+
+        if validated_pinned_params is not None:
+            proposed_raw = dict(payload.get("parameters", {})) if isinstance(payload.get("parameters"), dict) else {}
+            if proposed_raw != validated_pinned_params:
+                payload["llm_proposed_parameters_overridden"] = proposed_raw
+            payload["parameters"] = dict(validated_pinned_params)
+            payload["parameters_pinned"] = True
+        else:
+            payload["parameters"] = _sanitize_strategy_params(payload["strategy_name"], payload.get("parameters", {}))
+            payload["parameters_pinned"] = False
 
         return AgentMessage(
             agent=self.name,
@@ -352,6 +431,7 @@ class StrategyResearcherAgent:
             requested_model=outcome.requested_model,
             model_used=outcome.model_used,
             execution_outcome=outcome.execution_outcome,
+            finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
             used_fallback=outcome.used_fallback,
             fallback_category=outcome.fallback_category,
@@ -537,6 +617,7 @@ class RiskAnalystAgent:
             requested_model=outcome.requested_model,
             model_used=outcome.model_used,
             execution_outcome=outcome.execution_outcome,
+            finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
             used_fallback=outcome.used_fallback,
             fallback_category=outcome.fallback_category,
@@ -772,6 +853,7 @@ class BacktestReviewerAgent:
             requested_model=outcome.requested_model,
             model_used=outcome.model_used,
             execution_outcome=outcome.execution_outcome,
+            finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
             used_fallback=outcome.used_fallback,
             fallback_category=outcome.fallback_category,
@@ -819,6 +901,7 @@ class ResearchCoordinatorAgent:
         requested_provider: ProviderMode = "local_deterministic",
         model_override: str | None = None,
         strategy_override: str | None = None,
+        pinned_params: dict[str, Any] | None = None,
         initial_equity: float = 10000.0,
         fixed_lots: float = 0.10,
         max_rounds: int = 1,
@@ -829,6 +912,12 @@ class ResearchCoordinatorAgent:
     ) -> dict[str, Any]:
         """Execute bounded multi-agent research cycle (1..3 rounds) with authoritative deterministic backtest."""
         bounded_rounds = max(1, min(int(max_rounds), 3))
+        validated_pinned_params: dict[str, Any] | None = None
+        if pinned_params is not None:
+            if not strategy_override or strategy_override not in STRATEGY_REGISTRY:
+                raise ValueError("Parameter pinning (--pin-params-b64) requires an explicit approved --strategy-override.")
+            validated_pinned_params = validate_pinned_strategy_params(strategy_override, pinned_params)
+
         if experiment_deadline_seconds is not None:
             self.nim_provider.set_experiment_deadline(experiment_deadline_seconds)
         elif requested_provider == "nvidia_nim" and self.nim_provider.config.experiment_deadline_seconds is not None:
@@ -876,6 +965,8 @@ class ResearchCoordinatorAgent:
             "requested_provider": requested_provider,
             "model_override": model_override,
             "strategy_override": strategy_override,
+            "pinned_params": validated_pinned_params,
+            "parameters_pinned": validated_pinned_params is not None,
             "initial_equity": initial_equity,
             "fixed_lots": fixed_lots,
             "seed": seed,
@@ -923,6 +1014,7 @@ class ResearchCoordinatorAgent:
                 requested_provider=analyst_msg.requested_provider,
                 model_used=analyst_msg.model_used,
                 execution_outcome=analyst_msg.execution_outcome,
+                finish_reason=analyst_msg.finish_reason,
                 used_fallback=analyst_msg.used_fallback,
                 fallback_category=analyst_msg.fallback_category,
                 fallback_reason=analyst_msg.fallback_reason,
@@ -942,6 +1034,7 @@ class ResearchCoordinatorAgent:
                 analyst_msg,
                 experiment_id=experiment_id,
                 strategy_override=strategy_override,
+                pinned_params=validated_pinned_params,
                 provider=self.nim_provider,
                 requested_provider=requested_provider,
                 model_override=model_override,
@@ -965,6 +1058,7 @@ class ResearchCoordinatorAgent:
                 requested_provider=spec_msg.requested_provider,
                 model_used=spec_msg.model_used,
                 execution_outcome=spec_msg.execution_outcome,
+                finish_reason=spec_msg.finish_reason,
                 used_fallback=spec_msg.used_fallback,
                 fallback_category=spec_msg.fallback_category,
                 fallback_reason=spec_msg.fallback_reason,
@@ -1014,6 +1108,7 @@ class ResearchCoordinatorAgent:
                 requested_provider=pre_risk_msg.requested_provider,
                 model_used=pre_risk_msg.model_used,
                 execution_outcome=pre_risk_msg.execution_outcome,
+                finish_reason=pre_risk_msg.finish_reason,
                 used_fallback=pre_risk_msg.used_fallback,
                 fallback_category=pre_risk_msg.fallback_category,
                 fallback_reason=pre_risk_msg.fallback_reason,
@@ -1109,6 +1204,7 @@ class ResearchCoordinatorAgent:
                 requested_provider=reviewer_msg.requested_provider,
                 model_used=reviewer_msg.model_used,
                 execution_outcome=reviewer_msg.execution_outcome,
+                finish_reason=reviewer_msg.finish_reason,
                 used_fallback=reviewer_msg.used_fallback,
                 fallback_category=reviewer_msg.fallback_category,
                 fallback_reason=reviewer_msg.fallback_reason,
@@ -1236,6 +1332,7 @@ class ResearchCoordinatorAgent:
                 requested_model=coord_outcome.requested_model,
                 model_used=coord_outcome.model_used,
                 execution_outcome=coord_outcome.execution_outcome,
+                finish_reason=coord_outcome.finish_reason,
                 schema_validation_passed=coord_outcome.schema_validation_passed,
                 used_fallback=coord_outcome.used_fallback,
                 fallback_category=coord_outcome.fallback_category,
@@ -1272,6 +1369,7 @@ class ResearchCoordinatorAgent:
                 requested_provider=coordinator_msg.requested_provider,
                 model_used=coordinator_msg.model_used,
                 execution_outcome=coordinator_msg.execution_outcome,
+                finish_reason=coordinator_msg.finish_reason,
                 used_fallback=coordinator_msg.used_fallback,
                 fallback_category=coordinator_msg.fallback_category,
                 fallback_reason=coordinator_msg.fallback_reason,
@@ -1293,28 +1391,37 @@ class ResearchCoordinatorAgent:
         fallback_count = sum(1 for m in all_messages if m.execution_outcome == "deterministic_fallback")
         no_usable_count = sum(1 for m in all_messages if m.execution_outcome == "no_usable_output")
         timeout_count = sum(1 for m in all_messages if m.fallback_category == "timeout")
+        truncated_count = sum(1 for m in all_messages if m.fallback_category == "output_truncated_max_tokens")
         schema_fail_count = sum(1 for m in all_messages if m.fallback_category == "schema_validation_failed")
+        budget_exhausted_count = sum(1 for m in all_messages if m.fallback_category == "budget_exhausted")
+        budget_violation = bool(self.nim_provider.budget.budget_violation_detected)
         fallback_roles = [
             m.role for m in all_messages if m.execution_outcome in ("deterministic_fallback", "no_usable_output")
         ]
 
-        degraded = (fallback_count > 0) or (no_usable_count > 0)
+        degraded = (fallback_count > 0) or (no_usable_count > 0) or budget_violation
         if no_usable_count > 0:
             cycle_status = "failed"
             degraded_reason = (
                 f"{no_usable_count}/{len(all_messages)} agent step(s) produced no usable output "
                 f"and {fallback_count} fell back to local deterministic."
             )
-        elif fallback_count > 0:
+        elif fallback_count > 0 or budget_violation:
             cycle_status = "completed_degraded"
             detail_parts: list[str] = []
             if timeout_count > 0:
                 detail_parts.append(f"{timeout_count} timeout")
+            if truncated_count > 0:
+                detail_parts.append(f"{truncated_count} output_truncated_max_tokens")
             if schema_fail_count > 0:
                 detail_parts.append(f"{schema_fail_count} schema_validation_failed")
-            other_fb = fallback_count - timeout_count - schema_fail_count
+            if budget_exhausted_count > 0:
+                detail_parts.append(f"{budget_exhausted_count} budget_exhausted")
+            other_fb = fallback_count - timeout_count - truncated_count - schema_fail_count - budget_exhausted_count
             if other_fb > 0:
                 detail_parts.append(f"{other_fb} other_fallback")
+            if budget_violation:
+                detail_parts.append("provider_budget_violation_detected")
             degraded_reason = (
                 f"{fallback_count}/{len(all_messages)} requested {requested_provider} agent call(s) "
                 f"degraded to local deterministic fallback ({', '.join(detail_parts)})."
@@ -1330,7 +1437,12 @@ class ResearchCoordinatorAgent:
             "deterministic_fallback_count": fallback_count,
             "no_usable_output_count": no_usable_count,
             "timeout_count": timeout_count,
+            "truncated_count": truncated_count,
             "schema_failure_count": schema_fail_count,
+            "budget_exhausted_count": budget_exhausted_count,
+            "budget_violation_detected": budget_violation,
+            "hard_budget_maintained": self.nim_provider.budget.hard_budget_maintained(),
+            "parameters_pinned": validated_pinned_params is not None,
             "fallback_roles": fallback_roles,
         }
 
