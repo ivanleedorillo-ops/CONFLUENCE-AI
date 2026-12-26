@@ -8,7 +8,7 @@ class SafePathValidator
 {
     public function dataRoot(): string
     {
-        $root = (string) config('confluence.data_root', 'E:\\CONFLUENCE-DATA');
+        $root = (string) config('confluence.data_root', base_path('../data'));
         if (trim($root) === '') {
             throw new InvalidArgumentException('Research data_root configuration cannot be empty.');
         }

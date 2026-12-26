@@ -503,4 +503,21 @@ class ResearchLabController extends Controller
             ]);
         }
     }
+
+    /**
+     * V1.6 Adaptive Research overview JSON API (strictly read-only; never forwards NVIDIA API key).
+     */
+    public function adaptiveOverviewApi(): JsonResponse
+    {
+        try {
+            return response()->json($this->engineBridge->adaptiveOverview());
+        } catch (Throwable $e) {
+            return response()->json([
+                'ok' => false,
+                'research_only' => true,
+                'broker_orders_prohibited' => true,
+                'error' => 'Adaptive research overview unavailable: '.$e->getMessage(),
+            ], 503);
+        }
+    }
 }

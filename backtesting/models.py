@@ -40,6 +40,8 @@ class RiskConfig:
     take_profit_atr_mult: float | None = None
     max_drawdown_halt_pct: float | None = 30.0
     max_position_lots: float = 1.0
+    atr_period: int = 14
+    same_bar_ambiguity_policy: Literal["conservative_stop_first"] = "conservative_stop_first"
 
     def validate(self) -> None:
         if self.initial_equity <= 0:
@@ -50,6 +52,10 @@ class RiskConfig:
             raise ValueError("max_position_lots must be > 0.")
         if self.max_risk_per_trade_pct <= 0 or self.max_risk_per_trade_pct > 100:
             raise ValueError("max_risk_per_trade_pct must be in (0, 100].")
+        if self.atr_period < 2:
+            raise ValueError("atr_period must be >= 2.")
+        if self.same_bar_ambiguity_policy != "conservative_stop_first":
+            raise ValueError("Only 'conservative_stop_first' same-bar ambiguity policy is permitted.")
         if self.stop_loss_atr_mult is not None and self.stop_loss_atr_mult <= 0:
             raise ValueError("stop_loss_atr_mult must be > 0.")
         if self.take_profit_atr_mult is not None and self.take_profit_atr_mult <= 0:

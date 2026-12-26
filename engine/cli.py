@@ -255,6 +255,12 @@ def main(argv: list[str] | None = None) -> int:
     mcf.add_argument("--reason", required=True)
     mcf.add_argument("--source", action="append", default=[])
     sub.add_parser("research-proposals", help="Inspect structured research registry summary and pending follow-up proposals.")
+    sub.add_parser("adaptive-overview", help="Inspect V1.6 Adaptive Research overview (verified memory, taxonomy, ledger, lineage, trials).")
+    dr = sub.add_parser("demo-run", help="Run a zero-credential synthetic deterministic demonstration cycle.")
+    dr.add_argument("--bars", type=int, default=1200)
+    dr.add_argument("--seed", type=int, default=42)
+    ma = sub.add_parser("memory-audit-v153", help="Idempotently apply V1.6 Phase A append-only correction overlays to V1.5.3 records.")
+    ma.add_argument("--experiment-id", default="job-19ad1ece6e")
 
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
@@ -814,6 +820,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "research-proposals":
         reg = ResearchRegistryStore(storage)
         return _emit({"ok": True, "registry": reg.summarize()})
+
+    if args.command == "adaptive-overview":
+        from agents.adaptive_overview import build_adaptive_research_overview
+
+        return _emit(build_adaptive_research_overview(storage))
+
+    if args.command == "demo-run":
+        from engine.demo import run_deterministic_demo
+
+        return _emit(run_deterministic_demo(storage.root, bars=args.bars, seed=args.seed))
+
+    if args.command == "memory-audit-v153":
+        mem = ResearchMemoryStore(storage)
+        res = mem.apply_v153_targeted_corrections(experiment_id=args.experiment_id)
+        return _emit({"ok": True, **res})
 
     return 1
 

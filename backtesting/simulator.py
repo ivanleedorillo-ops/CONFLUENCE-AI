@@ -108,7 +108,7 @@ class DeterministicBacktester:
         if len(signals) != len(work):
             raise ValueError("Strategy signal length must match dataset bar count.")
 
-        atr_series = compute_atr(work, 14).to_numpy(dtype=np.float64)
+        atr_series = compute_atr(work, config.risk_config.atr_period).to_numpy(dtype=np.float64)
 
         timestamps = [pd.Timestamp(t).tz_convert("UTC").isoformat() for t in work["timestamp_utc"]]
         opens = work["open"].to_numpy(dtype=np.float64)

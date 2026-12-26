@@ -56,6 +56,7 @@ from agents.external_grants import (
     SingleJobExternalGrant,
     compute_job_config_fingerprint,
 )
+from agents.failure_taxonomy import classify_provider_failure
 from agents.memory import ResearchMemoryStore
 from agents.process_lock import (
     LockHeartbeatThread,
@@ -293,14 +294,39 @@ def derive_completed_agent_outcomes(
         exec_out = str(m.get("execution_outcome") or "")
         schema_ok = bool(m.get("schema_validation_passed", True))
         used_fb = bool(m.get("used_fallback", False))
+        fb_cat = m.get("fallback_category")
+        fail_cat = m.get("failure_category")
+        http_status = m.get("http_status")
+        finish_reason = m.get("finish_reason")
         ev = m.get("evidence_validation") or {}
         ev_contradictions = int(ev.get("contradiction_count", 0)) if isinstance(ev, dict) else 0
 
-        if exec_out == "no_usable_output" or not schema_ok:
-            details[role] = "invalid_model_output"
-        elif used_fb or exec_out == "deterministic_fallback":
-            details[role] = "deterministic_fallback"
+        if used_fb or exec_out == "deterministic_fallback":
+            # Phase A1: Distinguish provider HTTP 5xx/4xx/rate-limit/connection/timeout/truncation/budget
+            # fallbacks from schema rejections — NEVER mislabel an HTTP 502 as invalid_model_output!
+            if fail_cat or fb_cat or http_status is not None or finish_reason == "length":
+                p_class = classify_provider_failure(
+                    http_status=int(http_status) if isinstance(http_status, int) else None,
+                    error_category=str(fail_cat) if fail_cat else None,
+                    fallback_category=str(fb_cat) if fb_cat else None,
+                    finish_reason=str(finish_reason) if finish_reason else None,
+                    evidence_contradiction_count=ev_contradictions,
+                )
+                details[role] = f"{p_class}_fallback"
+            else:
+                details[role] = "deterministic_fallback"
             completed.append(role)
+        elif exec_out == "no_usable_output" or not schema_ok:
+            if fail_cat or fb_cat or http_status is not None:
+                details[role] = classify_provider_failure(
+                    http_status=int(http_status) if isinstance(http_status, int) else None,
+                    error_category=str(fail_cat) if fail_cat else None,
+                    fallback_category=str(fb_cat) if fb_cat else None,
+                    finish_reason=str(finish_reason) if finish_reason else None,
+                    evidence_contradiction_count=ev_contradictions,
+                )
+            else:
+                details[role] = "invalid_model_output"
         elif exec_out == "real_nvidia":
             if ev_contradictions > 0:
                 details[role] = "invalid_model_output"

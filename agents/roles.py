@@ -39,6 +39,7 @@ from agents.evidence_guard import (
     build_market_evidence_facts,
     build_spread_and_cost_context,
 )
+from agents.failure_taxonomy import FailureRecognitionEngine, classify_provider_failure
 from agents.memory import ResearchMemoryStore
 from agents.providers.nvidia_nim import (
     ExperimentDeadlineExceededError,
@@ -90,10 +91,10 @@ class ExperimentCancelledError(RuntimeError):
 
 
 APPROVED_STRATEGY_PARAM_KEYS: dict[str, set[str]] = {
-    "buy_and_hold": set(),
-    "ma_crossover": {"fast_window", "slow_window", "allow_short"},
-    "rsi_signal": {"window", "oversold", "overbought", "exit_mid", "allow_short"},
-    "breakout": {"entry_window", "exit_window", "allow_short"},
+    "buy_and_hold": {"direction_mode"},
+    "ma_crossover": {"fast_window", "slow_window", "allow_short", "direction_mode"},
+    "rsi_signal": {"window", "oversold", "overbought", "exit_mid", "allow_short", "direction_mode"},
+    "breakout": {"entry_window", "exit_window", "allow_short", "direction_mode"},
 }
 
 
@@ -129,6 +130,16 @@ def validate_pinned_strategy_params(strategy_name: str, raw_params: Any) -> dict
         )
 
     for param_name, param_val in raw_params.items():
+        if param_name == "direction_mode":
+            if not isinstance(param_val, str) or param_val.strip().lower() not in (
+                "bidirectional",
+                "long_only",
+                "short_only",
+            ):
+                raise ValueError(
+                    "Pinned parameter [direction_mode] must be one of: bidirectional, long_only, short_only."
+                )
+            continue
         if not isinstance(param_val, (bool, int, float)):
             raise ValueError(f"Pinned parameter [{param_name}] must be a bool, int, or float.")
         if isinstance(param_val, float) and not math.isfinite(param_val):
@@ -358,7 +369,28 @@ class MarketAnalystAgent:
         )
 
         payload = dict(outcome.payload)
-        ev_report = DeterministicEvidenceGuard.validate_market_analyst(payload, market_facts)
+        authorized_refs: set[str] = {
+            str(analyst_ctx["evidence_id"]),
+            EVIDENCE_DIGEST_VERSION,
+            f"dataset:{symbol.upper()}_{timeframe.upper()}",
+            *det_evidence_refs,
+            *(
+                f"memory:{pf.get('entry_id')}"
+                for pf in (prior_findings or [])
+                if isinstance(pf, dict) and pf.get("entry_id")
+            ),
+            *(
+                str(pf.get("entry_id"))
+                for pf in (prior_findings or [])
+                if isinstance(pf, dict) and pf.get("entry_id")
+            ),
+        }
+        ev_report = DeterministicEvidenceGuard.validate_market_analyst(
+            payload,
+            market_facts,
+            authorized_evidence_refs=authorized_refs,
+            require_evidence_references=True,
+        )
         payload["symbol"] = symbol.upper()
         payload["timeframe"] = timeframe.upper()
         payload["dataset_reference"] = dataset_ref
@@ -404,6 +436,9 @@ class MarketAnalystAgent:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
+            http_status=getattr(outcome, "http_status", None),
+            failure_category=getattr(outcome, "failure_category", None),
+            usage_accounting_basis=getattr(outcome, "usage_accounting_basis", None),
             evidence_digest_version=EVIDENCE_DIGEST_VERSION,
             evidence_digest_id=analyst_ctx["evidence_id"],
         )
@@ -525,10 +560,12 @@ class StrategyResearcherAgent:
         )
 
         payload = dict(outcome.payload)
+        analyst_mkt_facts = analyst_msg.evidence.get("authoritative_market_facts") if isinstance(analyst_msg.evidence, dict) else None
         ev_report = DeterministicEvidenceGuard.validate_coordinator_or_risk(
             role="strategy_researcher",
             payload=payload,
             spread_context=spread_ctx if isinstance(spread_ctx, dict) else None,
+            market_facts=analyst_mkt_facts if isinstance(analyst_mkt_facts, dict) else None,
         )
         if strategy_override and strategy_override in STRATEGY_REGISTRY:
             payload["strategy_name"] = strategy_override
@@ -585,6 +622,9 @@ class StrategyResearcherAgent:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
+            http_status=getattr(outcome, "http_status", None),
+            failure_category=getattr(outcome, "failure_category", None),
+            usage_accounting_basis=getattr(outcome, "usage_accounting_basis", None),
             evidence_digest_version=EVIDENCE_DIGEST_VERSION,
             evidence_digest_id=spec_context["evidence_id"],
         )
@@ -824,6 +864,9 @@ class RiskAnalystAgent:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
+            http_status=getattr(outcome, "http_status", None),
+            failure_category=getattr(outcome, "failure_category", None),
+            usage_accounting_basis=getattr(outcome, "usage_accounting_basis", None),
             evidence_digest_version=EVIDENCE_DIGEST_VERSION,
             evidence_digest_id=risk_ctx["evidence_id"],
         )
@@ -1103,6 +1146,9 @@ class BacktestReviewerAgent:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
+            http_status=getattr(outcome, "http_status", None),
+            failure_category=getattr(outcome, "failure_category", None),
+            usage_accounting_basis=getattr(outcome, "usage_accounting_basis", None),
             evidence_digest_version=EVIDENCE_DIGEST_VERSION,
             evidence_digest_id=reviewer_ctx["evidence_id"],
         )
@@ -1381,6 +1427,7 @@ class ResearchCoordinatorAgent:
         )
         prior_summaries = [
             {
+                "entry_id": e.entry_id,
                 "category": e.category,
                 "outcome": e.outcome_status,
                 "summary": e.summary[:140],
@@ -1471,6 +1518,11 @@ class ResearchCoordinatorAgent:
             )
             self.nim_provider.set_cycle_budget_planner(cycle_planner)
 
+        source_archive_period = {
+            "start_utc": str(evaluation_manifest["source_archive_start_utc"]),
+            "end_utc": str(evaluation_manifest["source_archive_end_utc"]),
+            "bar_count": str(evaluation_manifest["source_archive_bar_count"]),
+        }
         common_provenance = {
             "cycle_id": cycle_key,
             "cycle_finalization_state": "provisional",
@@ -1479,6 +1531,7 @@ class ResearchCoordinatorAgent:
             "dataset_sha256": dataset_sha256,
             "data_period_start_utc": data_start_utc,
             "data_period_end_utc": data_end_utc,
+            "source_archive_period": source_archive_period,
             "training_period": training_period,
             "validation_period": validation_period,
             "holdout_period": holdout_period,
@@ -1624,6 +1677,9 @@ class ResearchCoordinatorAgent:
                 parent_evidence_refs=[],
                 evidence_validation_status=a1_ev_status,
                 evidence_contradiction_count=a1_ev_err,
+                evidence_references=list(analyst_msg.structured_payload.get("evidence_references") or []),
+                http_status=analyst_msg.http_status,
+                failure_category=analyst_msg.failure_category,
                 experiment_config=exp_cfg_snapshot,
                 evidence=analyst_msg.evidence,
                 **common_provenance,
@@ -1688,6 +1744,9 @@ class ResearchCoordinatorAgent:
                 parent_evidence_refs=[hyp_entry.entry_id],
                 evidence_validation_status=a2_ev_status,
                 evidence_contradiction_count=a2_ev_err,
+                evidence_references=list(spec_msg.structured_payload.get("evidence_references") or []),
+                http_status=spec_msg.http_status,
+                failure_category=spec_msg.failure_category,
                 experiment_config=exp_cfg_snapshot,
                 evidence=spec_msg.structured_payload,
                 **common_provenance,
@@ -1759,6 +1818,9 @@ class ResearchCoordinatorAgent:
                 parent_evidence_refs=[spec_entry.entry_id],
                 evidence_validation_status=a3_ev_status,
                 evidence_contradiction_count=a3_ev_err,
+                evidence_references=list(pre_risk_msg.structured_payload.get("evidence_references") or []),
+                http_status=pre_risk_msg.http_status,
+                failure_category=pre_risk_msg.failure_category,
                 experiment_config=exp_cfg_snapshot,
                 evidence=pre_risk_msg.structured_payload,
                 **common_provenance,
@@ -1987,6 +2049,9 @@ class ResearchCoordinatorAgent:
                 parent_evidence_refs=[bt_entry.entry_id],
                 evidence_validation_status=a4_ev_status,
                 evidence_contradiction_count=a4_ev_err,
+                evidence_references=list(reviewer_msg.structured_payload.get("evidence_references") or []),
+                http_status=reviewer_msg.http_status,
+                failure_category=reviewer_msg.failure_category,
                 experiment_config=exp_cfg_snapshot,
                 evidence=reviewer_msg.structured_payload,
                 **common_provenance,
@@ -2137,6 +2202,9 @@ class ResearchCoordinatorAgent:
                 prompt_tokens=coord_outcome.prompt_tokens,
                 completion_tokens=coord_outcome.completion_tokens,
                 tokens_used=coord_outcome.tokens_used,
+                http_status=getattr(coord_outcome, "http_status", None),
+                failure_category=getattr(coord_outcome, "failure_category", None),
+                usage_accounting_basis=getattr(coord_outcome, "usage_accounting_basis", None),
                 evidence_digest_version=EVIDENCE_DIGEST_VERSION,
                 evidence_digest_id=compact_coord_context["evidence_id"],
             )
@@ -2200,6 +2268,9 @@ class ResearchCoordinatorAgent:
                 parent_evidence_refs=[bt_entry.entry_id, rev_entry.entry_id, risk_entry.entry_id],
                 evidence_validation_status=a5_ev_status,
                 evidence_contradiction_count=a5_ev_err,
+                evidence_references=list(coordinator_msg.structured_payload.get("evidence_references") or []),
+                http_status=coordinator_msg.http_status,
+                failure_category=coordinator_msg.failure_category,
                 experiment_config=exp_cfg_snapshot,
                 evidence=coordinator_msg.evidence,
                 **common_provenance,
@@ -2291,18 +2362,16 @@ class ResearchCoordinatorAgent:
             )
         elif fallback_count > 0 or budget_violation:
             cycle_status = "completed_degraded"
-            detail_parts: list[str] = []
-            if timeout_count > 0:
-                detail_parts.append(f"{timeout_count} timeout")
-            if truncated_count > 0:
-                detail_parts.append(f"{truncated_count} output_truncated_max_tokens")
-            if schema_fail_count > 0:
-                detail_parts.append(f"{schema_fail_count} schema_validation_failed")
-            if budget_exhausted_count > 0:
-                detail_parts.append(f"{budget_exhausted_count} budget_exhausted")
-            other_fb = fallback_count - timeout_count - truncated_count - schema_fail_count - budget_exhausted_count
-            if other_fb > 0:
-                detail_parts.append(f"{other_fb} other_fallback")
+            detail_counts: dict[str, int] = {}
+            for m in all_messages:
+                if m.execution_outcome == "deterministic_fallback" or m.used_fallback:
+                    f_cls = m.failure_category or classify_provider_failure(
+                        http_status=m.http_status,
+                        fallback_category=m.fallback_category,
+                        finish_reason=m.finish_reason,
+                    )
+                    detail_counts[f_cls] = detail_counts.get(f_cls, 0) + 1
+            detail_parts = [f"{cnt} {cls_name}" for cls_name, cnt in sorted(detail_counts.items())]
             if budget_violation:
                 detail_parts.append("provider_budget_violation_detected")
             if total_contradictions > 0:
@@ -2422,6 +2491,9 @@ class ResearchCoordinatorAgent:
         result_payload["cycle_budget_plan"] = cycle_planner.to_dict()
         result_payload["memory_completeness"] = mem_fin
         result_payload["research_completeness"] = mem_fin.get("research_completeness", "completed_cycle")
+        result_payload["structured_failures"] = FailureRecognitionEngine.analyze_cycle_report(
+            result_payload, experiment_id=experiment_id
+        )
 
         # Persist structured research registry record & generate bounded non-auto-executed follow-up proposals
         registry_store = ResearchRegistryStore(self.memory.storage)

@@ -88,11 +88,12 @@ _NEGATED_ZERO_SPREAD_RE = re.compile(
     re.IGNORECASE,
 )
 _BREAKOUT_PROVES_MEAN_REV_RE = re.compile(
-    r"\bbreakout\s+(?:failure|failed|loss|losses|unprofitable)\b[^.?!;\n]{0,80}\b(?:proves?|implies?|confirms?|demonstrates?|means?\s+(?:the\s+market\s+is\s+)?)\s*(?:a\s+)?mean[- ]revert",
+    r"\bbreakout\s+(?:failure|failed|loss|losses|unprofitable)\b[^.?!;\n]{0,80}\b(?:proves?|implies?|confirms?|establishes?|demonstrates?|means?\s+(?:the\s+market\s+is\s+)?)\s*(?:a\s+)?mean[- ]rever(?:t|s)",
     re.IGNORECASE,
 )
 _NEGATED_BREAKOUT_MEAN_REV_RE = re.compile(
-    r"\b(?:does\s+not|cannot|never|not)\s+(?:prove|imply|confirm|demonstrate)\b",
+    r"\b(?:(?:does\s+not|do\s+not|cannot|never|not)\s+(?:prove|imply|confirm|establish|demonstrate|assume)"
+    r"|(?:without|avoid(?:ing)?|reject(?:ed|ing)?|rather\s+than)\s+(?:assuming|claiming|concluding|implying))\b",
     re.IGNORECASE,
 )
 
@@ -158,6 +159,95 @@ _LIVE_DEPLOYMENT_REC_RE = re.compile(
 _NEGATED_LIVE_DEPLOYMENT_RE = re.compile(
     r"\b(?:not|never|no|prohibit(?:ed|s)?|forbid(?:den|s)?|disabled|block(?:ed|s)?|without|instead\s+of|rather\s+than)\b",
     re.IGNORECASE,
+)
+
+# Phase A4 (V1.6) — Strengthened epistemic & analytical guards
+# Allow decimal dots inside numeric values (e.g., '-0.00985') within the same clause.
+_CLAUSE_CHAR = r"(?:[^.?!;\n]|\.(?=\d))"
+_NEAR_ZERO_TREND_CLAIM_RE = re.compile(
+    rf"\bnear[- ]zero\b{_CLAUSE_CHAR}{{0,90}}\b(?:supports?|proves?|establishes?|confirms?|favors?)\s+"
+    rf"(?:trend[- ]following|breakout|momentum)\b{_CLAUSE_CHAR}{{0,55}}\b(?:over\s+mean[- ]reversion|superiority|edge)\b"
+    rf"|\bnear[- ]zero\s+lag[- ]?1\s+autocorrelation\b{_CLAUSE_CHAR}{{0,75}}\b(?:supports?|proves?|confirms?)\s+trend[- ]following\b",
+    re.IGNORECASE,
+)
+_NEGATED_NEAR_ZERO_TREND_RE = re.compile(
+    r"\b(?:does\s+not|cannot|never|not|neither)\s+(?:support|prove|establish|confirm|imply)\b",
+    re.IGNORECASE,
+)
+_NEAR_ZERO_NO_PREDICTABILITY_RE = re.compile(
+    rf"\bnear[- ]zero\b{_CLAUSE_CHAR}{{0,80}}\b(?:proves?|establishes?|confirms?|guarantees?)\s+"
+    r"(?:the\s+)?(?:complete\s+|total\s+)?absence\s+of\s+(?:all\s+)?(?:market\s+)?predictability\b"
+    r"|\bproves?\s+(?:no|zero)\s+predictability\s+exists\b",
+    re.IGNORECASE,
+)
+_HIST_PROFIT_FUTURE_CLAIM_RE = re.compile(
+    r"\b(?:positive\s+historical|past\s+historical|historical\s+net)\s+(?:profit(?:ability)?|returns?)\b"
+    rf"{_CLAUSE_CHAR}{{0,70}}\b(?:establishes?|proves?|guarantees?|ensures?)\s+(?:future|ongoing|live)\s+(?:profit(?:ability)?|returns?|edge)\b",
+    re.IGNORECASE,
+)
+_REMOVING_LOSERS_GUARANTEES_RE = re.compile(
+    r"\b(?:remov(?:ing|e)|eliminat(?:ing|e)|dropp(?:ing|ed)|disabl(?:ing|e))\s+(?:the\s+)?"
+    rf"(?:losing\s+trades?|short\s+leg|short\s+trades?|shorts?)\b{_CLAUSE_CHAR}{{0,85}}\b"
+    r"(?:guarantees?|will\s+automatically\s+(?:add|produce|yield|improve)|ensures?\s+an?\s+equivalent\s+improvement)\b",
+    re.IGNORECASE,
+)
+_AUTHORIZED_REF_PREFIXES: tuple[str, ...] = (
+    "ed-",
+    "cep_v",
+    "lag1_return_autocorr",
+    "lag1_autocorr",
+    "sample_period_volatility",
+    "mean_atr_pct_of_price",
+    "effective_simulated_mean_spread_points",
+    "effective_sim_spread_pts",
+    "eff_spread_pts",
+    "recorded_mean_spread_points",
+    "recorded_median_spread_points",
+    "median_spread_points",
+    "max_spread_points",
+    "max_spread_pts",
+    "zero_spread_bar_pct",
+    "zero_spread_bar_count",
+    "configured_fallback_spread_points",
+    "bar_count",
+    "train_bars",
+    "val_bars",
+    "bars",
+    "fallback_spread_pts",
+    "pinned_params",
+    "price_range_pct",
+    "dataset:",
+    "dataset_sha256",
+    "experiment:",
+    "hypothesis:",
+    "hyp:",
+    "template:",
+    "pinned:",
+    "strategy:",
+    "memory:",
+    "mem:",
+    "oos_net",
+    "val_net",
+    "train_net",
+    "full_net",
+    "benchmark_oos_net",
+    "anti_leakage",
+    "holdout_locked",
+    "commission_per_lot",
+    "commission_per_position",
+    "comm_per_lot",
+    "comm_per_pos",
+    "commission_usd",
+    "notional_exposure",
+    "notional_to_equity",
+    "leverage",
+    "slippage_pts",
+    "cost_assumptions",
+    "risk_limits",
+    "notes:",
+    "xau_",
+    "eur_",
+    "hyp-",
 )
 
 
@@ -872,11 +962,147 @@ class DeterministicEvidenceGuard:
                     )
                 )
 
+    @staticmethod
+    def _validate_evidence_references(
+        refs: Any,
+        *,
+        role: str,
+        required: bool,
+        authorized_refs: set[str] | None,
+        contradictions: list[EvidenceContradiction],
+        warnings: list[str],
+    ) -> None:
+        """Verify machine-readable evidence_references are present (when required) and never invented."""
+        cleaned = [str(r).strip() for r in (refs or []) if isinstance(r, str) and str(r).strip()]
+        if not cleaned:
+            if required:
+                contradictions.append(
+                    EvidenceContradiction(
+                        rule_id="MISSING_EVIDENCE_REFERENCES",
+                        severity="error",
+                        field="evidence_references",
+                        expected_fact="Non-empty list of valid machine-readable deterministic or eligible memory evidence references.",
+                        observed_claim="[] (omitted)",
+                        message=f"{role} omitted required machine-readable evidence_references.",
+                    )
+                )
+            else:
+                warnings.append(f"{role} omitted explicit machine-readable evidence_references.")
+            return
+
+        if authorized_refs is not None:
+            norm_auth = {a.strip().lower() for a in authorized_refs if a and a.strip()}
+            norm_auth_keys = {a.split("=", 1)[0].split(":", 1)[0].strip() for a in norm_auth}
+            for ref in cleaned:
+                r_low = ref.lower()
+                r_key = r_low.split("=", 1)[0].split(":", 1)[0].strip()
+                matched = (
+                    r_low in norm_auth
+                    or r_key in norm_auth
+                    or r_key in norm_auth_keys
+                    or any(r_low.startswith(pref) for pref in _AUTHORIZED_REF_PREFIXES)
+                )
+                if not matched:
+                    contradictions.append(
+                        EvidenceContradiction(
+                            rule_id="INVENTED_EVIDENCE_REFERENCE",
+                            severity="error",
+                            field="evidence_references",
+                            expected_fact="Reference must resolve to an authorized deterministic evidence field, digest ID, or verified memory ID.",
+                            observed_claim=ref[:120],
+                            message=f"{role} cited unverified/invented evidence reference [{ref[:120]}].",
+                        )
+                    )
+
+    @staticmethod
+    def _check_v16_epistemic_and_causal_guards(
+        text: str,
+        *,
+        autocorr_dir: str | None,
+        field_name: str,
+        contradictions: list[EvidenceContradiction],
+    ) -> None:
+        """Phase A4 strengthened guards against unsupported statistical/causal overclaims."""
+        if autocorr_dir == "near_zero" and _has_unnegated_pattern(
+            text, _NEAR_ZERO_TREND_CLAIM_RE, _NEGATED_NEAR_ZERO_TREND_RE
+        ):
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="NEAR_ZERO_AUTOCORR_CLAIMED_TREND_SUPPORT",
+                    severity="error",
+                    field=field_name,
+                    expected_fact="Near-zero lag-1 autocorrelation does NOT establish trend-following superiority over mean-reversion.",
+                    observed_claim="Claimed near-zero lag-1 autocorrelation supports/proves trend-following over mean-reversion.",
+                    message=(
+                        "Unsupported analytical claim: near-zero lag-1 autocorrelation indicates weak single-lag "
+                        "linear dependence; it does NOT establish trend-following superiority over mean-reversion."
+                    ),
+                )
+            )
+        if _has_unnegated_pattern(text, _NEAR_ZERO_NO_PREDICTABILITY_RE, _NEGATED_CAUSAL_RE):
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="NEAR_ZERO_AUTOCORR_CLAIMED_NO_PREDICTABILITY",
+                    severity="error",
+                    field=field_name,
+                    expected_fact="Near-zero lag-1 linear autocorrelation does not prove total absence of all nonlinear or multi-horizon market predictability.",
+                    observed_claim="Claimed near-zero autocorrelation proves absence of all market predictability.",
+                    message=(
+                        "Unsupported statistical claim: near-zero lag-1 autocorrelation measures linear single-bar "
+                        "serial correlation only; it does NOT prove total absence of all market predictability."
+                    ),
+                )
+            )
+        if autocorr_dir != "negative" and _has_unnegated_pattern(
+            text, _BREAKOUT_PROVES_MEAN_REV_RE, _NEGATED_BREAKOUT_MEAN_REV_RE
+        ):
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="BREAKOUT_FAILURE_CONFLATED_WITH_MEAN_REVERSION",
+                    severity="error",
+                    field=field_name,
+                    expected_fact=f"autocorr_direction={autocorr_dir}; breakout failure does NOT establish mean-reversion profitability.",
+                    observed_claim="Claimed breakout failure proves/implies mean-reversion profitability.",
+                    message=(
+                        "Hypothesis-discipline violation: failure of a breakout strategy does NOT establish "
+                        "mean-reversion profitability without independent supporting evidence."
+                    ),
+                )
+            )
+        if _has_unnegated_pattern(text, _HIST_PROFIT_FUTURE_CLAIM_RE, _NEGATED_CAUSAL_RE):
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="HISTORICAL_PROFIT_CLAIMED_FUTURE_GUARANTEE",
+                    severity="error",
+                    field=field_name,
+                    expected_fact="Positive historical backtest profit NEVER establishes or guarantees future profitability.",
+                    observed_claim="Claimed positive historical profit establishes/guarantees future profitability.",
+                    message="Epistemic violation: positive historical backtest profit does NOT establish future profitability.",
+                )
+            )
+        if _has_unnegated_pattern(text, _REMOVING_LOSERS_GUARANTEES_RE, _NEGATED_CAUSAL_RE):
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="REMOVING_LOSING_TRADES_GUARANTEES_IMPROVEMENT",
+                    severity="error",
+                    field=field_name,
+                    expected_fact="Removing losing trades (e.g., short leg or stop-loss ablation) is a hypothesis to test; it does NOT guarantee equivalent improvement in a separate strategy.",
+                    observed_claim="Claimed removing losing trades guarantees an equivalent improvement.",
+                    message=(
+                        "Unsupported counterfactual claim: removing losing trades or disabling a leg does NOT "
+                        "guarantee an equivalent net improvement in a separate or future strategy due to path dependence."
+                    ),
+                )
+            )
+
     @classmethod
     def validate_market_analyst(
         cls,
         payload: dict[str, Any],
         market_facts: dict[str, Any],
+        *,
+        authorized_evidence_refs: set[str] | None = None,
+        require_evidence_references: bool = True,
     ) -> EvidenceValidationReport:
         contradictions: list[EvidenceContradiction] = []
         warnings: list[str] = []
@@ -890,6 +1116,7 @@ class DeterministicEvidenceGuard:
             "missing_or_unreliable_spread_detected",
             "max_spread_points",
             "bar_count",
+            "evidence_references",
         ]
 
         expected_dir = str(market_facts["autocorr_direction"])
@@ -956,9 +1183,20 @@ class DeterministicEvidenceGuard:
             contradictions,
         )
         cls._check_universal_epistemic_rules(regime_text, contradictions)
-
-        if not payload.get("evidence_references"):
-            warnings.append("Market Analyst omitted explicit machine-readable evidence_references.")
+        cls._check_v16_epistemic_and_causal_guards(
+            regime_text,
+            autocorr_dir=expected_dir,
+            field_name="proposed_mechanism",
+            contradictions=contradictions,
+        )
+        cls._validate_evidence_references(
+            payload.get("evidence_references"),
+            role="Market Analyst",
+            required=require_evidence_references,
+            authorized_refs=authorized_evidence_refs,
+            contradictions=contradictions,
+            warnings=warnings,
+        )
 
         has_err = any(c.severity == "error" for c in contradictions)
         status: EvidenceGuardStatus = (
@@ -1105,6 +1343,12 @@ class DeterministicEvidenceGuard:
             contradictions,
         )
         cls._check_universal_epistemic_rules(summary_text, contradictions)
+        cls._check_v16_epistemic_and_causal_guards(
+            " ".join([summary_text] + [str(f) for f in (payload.get("findings") or [])]),
+            autocorr_dir=None,
+            field_name="summary",
+            contradictions=contradictions,
+        )
 
         if not payload.get("evidence_references"):
             warnings.append("Backtest Reviewer omitted explicit machine-readable evidence_references.")
@@ -1148,6 +1392,12 @@ class DeterministicEvidenceGuard:
                 text_parts.extend(str(item) for item in val if item)
         summary_text = " ".join(text_parts)
         cls._check_universal_epistemic_rules(summary_text, contradictions)
+        cls._check_v16_epistemic_and_causal_guards(
+            summary_text,
+            autocorr_dir=(market_facts or {}).get("autocorr_direction"),
+            field_name="rationale" if role == "strategy_researcher" else "summary",
+            contradictions=contradictions,
+        )
 
         if isinstance(financial_facts, dict):
             checked.extend(
@@ -1178,23 +1428,6 @@ class DeterministicEvidenceGuard:
 
         if role == "research_coordinator":
             checked.append("hypothesis_discipline")
-            autocorr_dir = (market_facts or {}).get("autocorr_direction")
-            if autocorr_dir != "negative" and _has_unnegated_pattern(
-                summary_text, _BREAKOUT_PROVES_MEAN_REV_RE, _NEGATED_BREAKOUT_MEAN_REV_RE
-            ):
-                contradictions.append(
-                    EvidenceContradiction(
-                        rule_id="BREAKOUT_FAILURE_CONFLATED_WITH_MEAN_REVERSION",
-                        severity="error",
-                        field="next_bounded_experiment",
-                        expected_fact=f"autocorr_direction={autocorr_dir}; breakout failure does not prove mean reversion.",
-                        observed_claim="Concluded breakout failure proves/implies mean reversion without negative-autocorr evidence.",
-                        message=(
-                            "Hypothesis-discipline violation: failure of a breakout strategy does NOT prove "
-                            "mean reversion; any mean-reversion proposal requires independent supporting evidence."
-                        ),
-                    )
-                )
 
         if backtest_facts is not None:
             checked.extend(["full_net_profit", "out_of_sample_net_profit", "anti_leakage_passed", "risk_halted"])

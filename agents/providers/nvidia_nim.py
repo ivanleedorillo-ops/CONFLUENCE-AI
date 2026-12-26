@@ -36,6 +36,10 @@ from agents.budget_ledger import (
 )
 from agents.budget_planner import CycleTokenBudgetPlanner
 from agents.external_grants import ExternalGrantError, ExternalGrantStore
+from agents.failure_taxonomy import (
+    classify_provider_failure,
+    classify_usage_accounting_basis,
+)
 from agents.schemas import AgentExecutionOutcome, ExternalRequestState
 from engine.storage import ResearchStorage
 
@@ -615,6 +619,9 @@ class StructuredCompletionOutcome:
     tokens_used: int
     request_id: str | None = None
     external_request_state: ExternalRequestState = "not_attempted"
+    http_status: int | None = None
+    failure_category: str | None = None
+    usage_accounting_basis: str | None = None
 
 
 class NvidiaNimProvider:
@@ -1782,8 +1789,16 @@ class NvidiaNimProvider:
         tokens_used: int = 0,
         request_id: str | None = None,
         external_request_state: ExternalRequestState = "rejected_before_dispatch",
+        http_status: int | None = None,
+        failure_category: str | None = None,
+        usage_accounting_basis: str | None = None,
     ) -> StructuredCompletionOutcome:
         """Execute deterministic fallback when permitted, or honestly report no_usable_output."""
+        resolved_failure = failure_category or classify_provider_failure(
+            http_status=http_status,
+            fallback_category=fallback_category,
+            finish_reason=finish_reason,
+        )
         if allow_fallback:
             try:
                 validated = schema_cls(**fallback_fn()).model_dump()
@@ -1808,6 +1823,9 @@ class NvidiaNimProvider:
                     tokens_used=tokens_used,
                     request_id=request_id,
                     external_request_state=external_request_state,
+                    http_status=http_status,
+                    failure_category=resolved_failure,
+                    usage_accounting_basis=usage_accounting_basis,
                 )
             except Exception as fb_exc:  # noqa: BLE001
                 fallback_reason = (
@@ -1835,6 +1853,9 @@ class NvidiaNimProvider:
             tokens_used=tokens_used,
             request_id=request_id,
             external_request_state=external_request_state,
+            http_status=http_status,
+            failure_category=resolved_failure,
+            usage_accounting_basis=usage_accounting_basis,
         )
 
     def complete_structured(
@@ -1920,6 +1941,21 @@ class NvidiaNimProvider:
 
         if not self.config.enabled or not self.has_api_key():
             t0 = time.monotonic()
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=0,
+                    actual_completion_tokens=0,
+                    actual_total_tokens=0,
+                    tokens_authoritative=True,
+                    current_cycle_tokens_used=self.budget.tokens_used,
+                    status="fallback",
+                    fallback_category="not_configured",
+                    dispatch_status="rejected_pre_dispatch",
+                    failure_category="connection_failure",
+                    usage_accounting_basis="authoritative_zero_not_dispatched",
+                )
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
                 fallback_fn=fallback_fn,
@@ -1929,11 +1965,28 @@ class NvidiaNimProvider:
                 fallback_category="not_configured",
                 fallback_reason="NVIDIA NIM is disabled or NVIDIA_NIM_API_KEY is missing; executed local deterministic fallback.",
                 actual_latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                failure_category="connection_failure",
+                usage_accounting_basis="authoritative_zero_not_dispatched",
             )
 
         model_ok, model_err = self.validate_model_name(target_model)
         if not model_ok:
             t0 = time.monotonic()
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=0,
+                    actual_completion_tokens=0,
+                    actual_total_tokens=0,
+                    tokens_authoritative=True,
+                    current_cycle_tokens_used=self.budget.tokens_used,
+                    status="fallback",
+                    fallback_category="invalid_model",
+                    dispatch_status="rejected_pre_dispatch",
+                    failure_category="provider_http_4xx",
+                    usage_accounting_basis="authoritative_zero_not_dispatched",
+                )
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
                 fallback_fn=fallback_fn,
@@ -1943,6 +1996,8 @@ class NvidiaNimProvider:
                 fallback_category="invalid_model",
                 fallback_reason=model_err or "Invalid NVIDIA model identifier.",
                 actual_latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                failure_category="provider_http_4xx",
+                usage_accounting_basis="authoritative_zero_not_dispatched",
             )
 
         minimized = redact_outbound_payload(context_payload)
@@ -1992,6 +2047,13 @@ class NvidiaNimProvider:
                         current_cycle_tokens_used=self.budget.tokens_used,
                         status="rejected_budget_exhausted",
                         fallback_category="budget_overshoot",
+                        request_id=rec.request_id,
+                        dispatch_status="dispatched_confirmed_response",
+                        http_status=rec.status_code,
+                        failure_category="budget_exhausted",
+                        usage_accounting_basis=(
+                            "authoritative_provider_usage" if not rec.tokens_estimated else "estimated_local_fallback"
+                        ),
                     )
                 raise ExternalGrantRevokedAfterDispatchError(
                     f"Single-job grant [{self._grant_id}] revoked after provider token overshoot on [{rec.request_id}]; terminating cycle immediately.",
@@ -2006,6 +2068,9 @@ class NvidiaNimProvider:
             if rec.finish_reason == "length":
                 self.budget.truncated_output_count += 1
                 self.budget.invalid_output_count += 1
+                trunc_basis = (
+                    "authoritative_provider_usage" if not rec.tokens_estimated else "estimated_local_fallback"
+                )
                 if self._cycle_budget_planner is not None and agent_role is not None:
                     self._cycle_budget_planner.reconcile_agent_outcome(
                         role=agent_role,
@@ -2018,6 +2083,11 @@ class NvidiaNimProvider:
                         status="fallback",
                         schema_rejection_reason="output_truncated_max_tokens (finish_reason='length')",
                         fallback_category="output_truncated_max_tokens",
+                        request_id=rec.request_id,
+                        dispatch_status="dispatched_confirmed_response",
+                        http_status=rec.status_code,
+                        failure_category="truncated_output",
+                        usage_accounting_basis=trunc_basis,
                     )
                 return self._run_fallback_or_no_output(
                     schema_cls=schema_cls,
@@ -2040,11 +2110,15 @@ class NvidiaNimProvider:
                     tokens_used=rec.total_tokens,
                     request_id=rec.request_id,
                     external_request_state="attempted_invalid_output",
+                    http_status=rec.status_code,
+                    failure_category="truncated_output",
+                    usage_accounting_basis=trunc_basis,
                 )
 
             parsed = _extract_json_object(raw_content)
             # Strict validation — NEVER silently truncate fields or fabricate missing keys!
             validated = schema_cls(**parsed).model_dump()
+            ok_basis = "authoritative_provider_usage" if not rec.tokens_estimated else "estimated_local_fallback"
             if self._cycle_budget_planner is not None and agent_role is not None:
                 self._cycle_budget_planner.reconcile_agent_outcome(
                     role=agent_role,
@@ -2055,6 +2129,11 @@ class NvidiaNimProvider:
                     tokens_authoritative=not rec.tokens_estimated,
                     current_cycle_tokens_used=self.budget.tokens_used,
                     status="completed",
+                    request_id=rec.request_id,
+                    dispatch_status="dispatched_confirmed_response",
+                    http_status=rec.status_code,
+                    failure_category=None,
+                    usage_accounting_basis=ok_basis,
                 )
             return StructuredCompletionOutcome(
                 payload=validated,
@@ -2076,6 +2155,9 @@ class NvidiaNimProvider:
                 tokens_used=rec.total_tokens,
                 request_id=rec.request_id,
                 external_request_state="attempted_valid_output",
+                http_status=rec.status_code,
+                failure_category=None,
+                usage_accounting_basis=ok_basis,
             )
         except (json.JSONDecodeError, ValidationError, ValueError) as exc:
             self.budget.invalid_output_count += 1
@@ -2085,6 +2167,13 @@ class NvidiaNimProvider:
                 else round((time.monotonic() - attempt_t0) * 1000.0, 2)
             )
             schema_err_clean = sanitize_error_text(str(exc))
+            is_json_err = isinstance(exc, json.JSONDecodeError)
+            f_class = "invalid_model_json" if is_json_err else "schema_rejection"
+            err_basis = (
+                ("authoritative_provider_usage" if not rec.tokens_estimated else "estimated_local_fallback")
+                if rec is not None
+                else "authoritative_zero_not_dispatched"
+            )
             if self._cycle_budget_planner is not None and agent_role is not None:
                 self._cycle_budget_planner.reconcile_agent_outcome(
                     role=agent_role,
@@ -2097,6 +2186,11 @@ class NvidiaNimProvider:
                     status="fallback",
                     schema_rejection_reason=schema_err_clean[:240],
                     fallback_category="schema_validation_failed",
+                    request_id=rec.request_id if rec is not None else None,
+                    dispatch_status="dispatched_confirmed_response" if rec is not None else "rejected_pre_dispatch",
+                    http_status=rec.status_code if rec is not None else None,
+                    failure_category=f_class,
+                    usage_accounting_basis=err_basis,
                 )
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
@@ -2115,12 +2209,35 @@ class NvidiaNimProvider:
                 tokens_used=rec.total_tokens if rec is not None else 0,
                 request_id=rec.request_id if rec is not None else None,
                 external_request_state="attempted_invalid_output" if rec is not None else "rejected_before_dispatch",
+                http_status=rec.status_code if rec is not None else None,
+                failure_category=f_class,
+                usage_accounting_basis=err_basis,
             )
         except ExperimentDeadlineExceededError as exc:
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
             req_id_dl = getattr(exc, "request_id", None)
             if req_id_dl is None:
                 self.budget.requests_rejected_before_dispatch += 1
+            unres_dl = self.budget.reserved_tokens_last_call if req_id_dl else 0
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=0,
+                    actual_completion_tokens=0,
+                    actual_total_tokens=0,
+                    tokens_authoritative=(req_id_dl is None),
+                    current_cycle_tokens_used=self.budget.tokens_used,
+                    status="timeout_unresolved" if req_id_dl else "failed",
+                    fallback_category="deadline_exceeded",
+                    request_id=req_id_dl,
+                    dispatch_status="dispatched_unresolved_timeout" if req_id_dl else "rejected_pre_dispatch",
+                    failure_category="timeout_unresolved_usage" if req_id_dl else "internal_execution_failure",
+                    unresolved_tokens=unres_dl,
+                    usage_accounting_basis=(
+                        "unresolved_in_flight_unknown" if req_id_dl else "authoritative_zero_not_dispatched"
+                    ),
+                )
             if self._grant_store is not None and self._grant_id is not None:
                 # Single-job authorized background execution MUST terminate immediately on deadline expiration!
                 raise
@@ -2135,10 +2252,29 @@ class NvidiaNimProvider:
                 actual_latency_ms=actual_latency,
                 request_id=req_id_dl,
                 external_request_state="attempted_interrupted" if req_id_dl else "rejected_before_dispatch",
+                failure_category="timeout_unresolved_usage" if req_id_dl else "internal_execution_failure",
+                usage_accounting_basis=(
+                    "unresolved_in_flight_unknown" if req_id_dl else "authoritative_zero_not_dispatched"
+                ),
             )
         except ProviderBudgetExhaustedError as exc:
             self.budget.requests_rejected_before_dispatch += 1
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=0,
+                    actual_completion_tokens=0,
+                    actual_total_tokens=0,
+                    tokens_authoritative=True,
+                    current_cycle_tokens_used=self.budget.tokens_used,
+                    status="rejected_budget_exhausted",
+                    fallback_category="budget_exhausted",
+                    dispatch_status="rejected_pre_dispatch",
+                    failure_category="budget_exhausted",
+                    usage_accounting_basis="authoritative_zero_not_dispatched",
+                )
             if self._grant_store is not None and self._grant_id is not None:
                 raise ExternalGrantRevokedAfterDispatchError(
                     f"Single-job grant [{self._grant_id}] revoked due to budget exhaustion before dispatch: {sanitize_error_text(str(exc))}",
@@ -2158,6 +2294,8 @@ class NvidiaNimProvider:
                 actual_latency_ms=actual_latency,
                 request_id=None,
                 external_request_state="rejected_before_dispatch",
+                failure_category="budget_exhausted",
+                usage_accounting_basis="authoritative_zero_not_dispatched",
             )
         except NimRequestDiagnosticsError as exc:
             # Propagate actual measured HTTP / transport timeout latency (never mask with 0ms fallback time!)
@@ -2167,6 +2305,49 @@ class NvidiaNimProvider:
                 if exc.latency_ms is not None
                 else round((time.monotonic() - attempt_t0) * 1000.0, 2)
             )
+            f_class = classify_provider_failure(
+                http_status=exc.http_status,
+                error_category=exc.error_category,
+                finish_reason=u_rec.finish_reason if u_rec is not None else None,
+            )
+            dispatched = exc.request_id is not None
+            is_unresolved = (exc.http_status is None) and dispatched and f_class in (
+                "timeout_unresolved_usage",
+                "connection_failure",
+            )
+            act_tot = u_rec.total_tokens if u_rec is not None else 0
+            act_p = u_rec.prompt_tokens if u_rec is not None else 0
+            act_c = u_rec.completion_tokens if u_rec is not None else 0
+            usage_basis, tok_auth = classify_usage_accounting_basis(
+                dispatched=dispatched,
+                http_status=exc.http_status,
+                tokens_estimated=(u_rec.tokens_estimated if u_rec is not None else False),
+                unresolved=is_unresolved,
+                actual_total_tokens=act_tot,
+            )
+            disp_state = (
+                "dispatched_unresolved_timeout"
+                if is_unresolved
+                else ("dispatched_http_error" if exc.http_status is not None else "rejected_pre_dispatch")
+            )
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=act_p,
+                    actual_completion_tokens=act_c,
+                    actual_total_tokens=act_tot,
+                    tokens_authoritative=tok_auth,
+                    current_cycle_tokens_used=self.budget.tokens_used,
+                    status="timeout_unresolved" if is_unresolved else "fallback",
+                    fallback_category=exc.error_category or f_class,
+                    request_id=exc.request_id,
+                    dispatch_status=disp_state,
+                    http_status=exc.http_status,
+                    failure_category=f_class,
+                    unresolved_tokens=exc.reserved_tokens if is_unresolved else 0,
+                    usage_accounting_basis=usage_basis,
+                )
             # V1.4.3C Phase A: When an authorized single-job grant was revoked after post-dispatch failure,
             # terminate the research cycle IMMEDIATELY — NEVER proceed to fallback research or backtesting!
             if self._grant_store is not None and self._grant_id is not None:
@@ -2200,11 +2381,14 @@ class NvidiaNimProvider:
                 finish_reason=u_rec.finish_reason if u_rec is not None else None,
                 reserved_tokens=u_rec.reserved_tokens if u_rec is not None else self.budget.reserved_tokens_last_call,
                 effective_max_tokens=u_rec.effective_max_tokens if u_rec is not None else self.budget.effective_max_tokens_last_call,
-                prompt_tokens=u_rec.prompt_tokens if u_rec is not None else 0,
-                completion_tokens=u_rec.completion_tokens if u_rec is not None else 0,
-                tokens_used=u_rec.total_tokens if u_rec is not None else 0,
+                prompt_tokens=act_p,
+                completion_tokens=act_c,
+                tokens_used=act_tot,
                 request_id=exc.request_id,
                 external_request_state=ext_state,
+                http_status=exc.http_status,
+                failure_category=f_class,
+                usage_accounting_basis=usage_basis,
             )
         except (
             ExternalTransmissionBlockedError,
@@ -2216,6 +2400,22 @@ class NvidiaNimProvider:
         except (PermissionError, RuntimeError, httpx.HTTPError) as exc:
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
             _, err_cat = _classify_transport_error(exc)
+            f_class = classify_provider_failure(error_category=err_cat)
+            if self._cycle_budget_planner is not None and agent_role is not None:
+                self._cycle_budget_planner.reconcile_agent_outcome(
+                    role=agent_role,
+                    round_number=round_number,
+                    actual_prompt_tokens=0,
+                    actual_completion_tokens=0,
+                    actual_total_tokens=0,
+                    tokens_authoritative=False,
+                    current_cycle_tokens_used=self.budget.tokens_used,
+                    status="fallback",
+                    fallback_category=err_cat,
+                    dispatch_status="rejected_pre_dispatch",
+                    failure_category=f_class,
+                    usage_accounting_basis="authoritative_zero_not_dispatched",
+                )
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
                 fallback_fn=fallback_fn,
@@ -2225,6 +2425,8 @@ class NvidiaNimProvider:
                 fallback_category=err_cat,
                 fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
                 actual_latency_ms=actual_latency,
+                failure_category=f_class,
+                usage_accounting_basis="authoritative_zero_not_dispatched",
             )
 
     def complete_json_or_fallback(

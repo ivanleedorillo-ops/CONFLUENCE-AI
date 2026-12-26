@@ -31,6 +31,7 @@ Route::prefix('api/research')->name('api.research.')->group(function () {
     Route::get('/datasets/library', [DashboardController::class, 'marketLibraryApi'])->name('datasets.library');
     Route::get('/datasets/{marketDataset:uuid}/quality', [ResearchActionController::class, 'showDatasetQualityReport'])->name('datasets.quality');
     Route::get('/worker/status', [ResearchLabController::class, 'workerStatusApi'])->name('worker.status');
+    Route::get('/adaptive/overview', [ResearchLabController::class, 'adaptiveOverviewApi'])->name('adaptive.overview');
     Route::get('/backtests/{backtestRun:uuid}', [ResearchActionController::class, 'showBacktestRun'])->name('backtests.show');
     Route::get('/lab/experiments/{experiment:uuid}', [ResearchLabController::class, 'showLabExperiment'])->name('lab.experiments.show');
     Route::get('/lab/experiments/{experiment:uuid}/export', [ResearchLabController::class, 'exportLabReport'])->name('lab.experiments.export');

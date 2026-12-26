@@ -169,6 +169,14 @@ class DashboardController extends Controller
         $systemHealth = $this->collectSystemHealth();
         $labState = $this->collectLabAndWorkerState();
         $marketLibrary = $this->collectMarketLibraryState($labState['worker']['budget']['storage'] ?? null);
+        $adaptiveOverview = null;
+        if (! app()->runningUnitTests() && $this->engineBridge->isPythonAvailable()) {
+            try {
+                $adaptiveOverview = $this->engineBridge->adaptiveOverview();
+            } catch (Throwable) {
+                $adaptiveOverview = null;
+            }
+        }
 
         $overview = [
             'datasets_total' => MarketDataset::count(),
@@ -195,6 +203,7 @@ class DashboardController extends Controller
             'auditEvents' => $auditEvents,
             'systemHealth' => $systemHealth,
             'labState' => $labState,
+            'adaptiveOverview' => $adaptiveOverview,
         ]);
     }
 

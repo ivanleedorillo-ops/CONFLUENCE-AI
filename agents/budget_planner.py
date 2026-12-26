@@ -135,13 +135,19 @@ class AgentBudgetLedgerRow:
     completion_allowance: int | None = None
     conservative_reservation: int | None = None
     downstream_protected_floor: int | None = None
+    request_id: str | None = None
+    dispatch_status: str = "not_dispatched"  # not_dispatched | rejected_pre_dispatch | dispatched_confirmed_response | dispatched_http_error | dispatched_unresolved_timeout
+    http_status: int | None = None
+    failure_category: str | None = None
     actual_prompt_tokens: int | None = None
     actual_completion_tokens: int | None = None
     actual_total_tokens: int | None = None
     actual_tokens_authoritative: bool | None = None
+    usage_accounting_basis: str | None = None
+    unresolved_tokens: int = 0
     unused_released_tokens: int | None = None
     remaining_after_call: int | None = None
-    status: str = "planned"  # planned | completed | fallback | rejected_budget_exhausted | skipped
+    status: str = "planned"  # planned | completed | fallback | failed | rejected_budget_exhausted | timeout_unresolved | skipped
     schema_rejection_reason: str | None = None
     fallback_category: str | None = None
 
@@ -332,6 +338,15 @@ class CycleTokenBudgetPlanner:
                 row.completion_allowance = 0
                 row.conservative_reservation = 0
                 row.downstream_protected_floor = downstream_min_floor if self.strict_coordinator_protection else 0
+                row.dispatch_status = "rejected_pre_dispatch"
+                row.failure_category = "budget_exhausted"
+                row.usage_accounting_basis = "authoritative_zero_not_dispatched"
+                row.actual_prompt_tokens = 0
+                row.actual_completion_tokens = 0
+                row.actual_total_tokens = 0
+                row.actual_tokens_authoritative = True
+                row.unresolved_tokens = 0
+                row.unused_released_tokens = 0
                 row.remaining_after_call = effective_remaining
                 row.status = "rejected_budget_exhausted"
                 row.fallback_category = "budget_exhausted"
@@ -406,8 +421,14 @@ class CycleTokenBudgetPlanner:
         status: str = "completed",
         schema_rejection_reason: str | None = None,
         fallback_category: str | None = None,
+        request_id: str | None = None,
+        dispatch_status: str | None = None,
+        http_status: int | None = None,
+        failure_category: str | None = None,
+        unresolved_tokens: int = 0,
+        usage_accounting_basis: str | None = None,
     ) -> None:
-        """Reconcile authoritative usage after an agent step, releasing unused reserved tokens."""
+        """Reconcile authoritative or failed/unresolved usage after an agent step, never leaving attempted agents as 'planned'."""
         self.confirmed_tokens_used = int(current_cycle_tokens_used)
         self.remaining_cycle_tokens = max(0, self.cycle_token_budget - self.confirmed_tokens_used)
         if actual_total_tokens > 0:
@@ -415,16 +436,47 @@ class CycleTokenBudgetPlanner:
 
         row = self._find_row(role, round_number)
         if row is not None:
+            row.request_id = request_id if request_id is not None else row.request_id
+            row.http_status = http_status if http_status is not None else row.http_status
+            row.failure_category = failure_category if failure_category is not None else row.failure_category
+            row.unresolved_tokens = max(0, int(unresolved_tokens))
+            if dispatch_status is not None:
+                row.dispatch_status = dispatch_status
+            elif row.dispatch_status == "not_dispatched":
+                if row.unresolved_tokens > 0:
+                    row.dispatch_status = "dispatched_unresolved_timeout"
+                elif http_status is not None and int(http_status) >= 400:
+                    row.dispatch_status = "dispatched_http_error"
+                elif request_id is not None:
+                    row.dispatch_status = "dispatched_confirmed_response"
             row.actual_prompt_tokens = int(actual_prompt_tokens)
             row.actual_completion_tokens = int(actual_completion_tokens)
             row.actual_total_tokens = int(actual_total_tokens)
             row.actual_tokens_authoritative = bool(tokens_authoritative)
+            if usage_accounting_basis is not None:
+                row.usage_accounting_basis = usage_accounting_basis
+            elif row.unresolved_tokens > 0:
+                row.usage_accounting_basis = "unresolved_in_flight_unknown"
+            elif http_status is not None and 500 <= int(http_status) <= 599 and int(actual_total_tokens) == 0:
+                row.usage_accounting_basis = "zero_confirmed_provider_http_5xx"
+            elif http_status is not None and 400 <= int(http_status) <= 499 and int(actual_total_tokens) == 0:
+                row.usage_accounting_basis = "authoritative_zero_client_rejected"
+            elif request_id is None and int(actual_total_tokens) == 0:
+                row.usage_accounting_basis = "authoritative_zero_not_dispatched"
+            else:
+                row.usage_accounting_basis = (
+                    "authoritative_provider_usage" if tokens_authoritative else "estimated_local_fallback"
+                )
             if row.conservative_reservation is not None and row.conservative_reservation > 0:
-                row.unused_released_tokens = max(0, row.conservative_reservation - int(actual_total_tokens))
+                if row.unresolved_tokens > 0:
+                    row.unused_released_tokens = 0
+                else:
+                    row.unused_released_tokens = max(0, row.conservative_reservation - int(actual_total_tokens))
             else:
                 row.unused_released_tokens = 0
             row.remaining_after_call = self.remaining_cycle_tokens
-            row.status = status
+            # Never leave an attempted agent stuck at 'planned'
+            row.status = "fallback" if status == "planned" else status
             row.schema_rejection_reason = schema_rejection_reason
             row.fallback_category = fallback_category
 
@@ -462,7 +514,7 @@ class CycleTokenBudgetPlanner:
         actual_total_sum = sum(r.actual_total_tokens or 0 for r in self.rows if r.actual_total_tokens is not None)
         unused_released_sum = sum(r.unused_released_tokens or 0 for r in self.rows if r.unused_released_tokens is not None)
         return {
-            "planner_version": "v1.5.2",
+            "planner_version": "v1.6",
             "cycle_token_budget": self.cycle_token_budget,
             "cycle_request_budget": self.cycle_request_budget,
             "effective_starting_budget": self.effective_starting_budget,
@@ -476,6 +528,7 @@ class CycleTokenBudgetPlanner:
             "estimated_input_tokens_so_far": est_input_sum,
             "confirmed_tokens_used": self.confirmed_tokens_used,
             "actual_agent_tokens_sum": actual_total_sum,
+            "unresolved_tokens_sum": sum(r.unresolved_tokens for r in self.rows),
             "unused_reserved_tokens_released": unused_released_sum,
             "remaining_cycle_tokens": self.remaining_cycle_tokens,
             "coordinator_budget": coord_status,

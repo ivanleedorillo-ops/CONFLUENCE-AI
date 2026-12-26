@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Head, router, usePage } from '@inertiajs/react';
+import { AdaptiveResearchCenter, AdaptiveResearchOverviewState } from '../Components/AdaptiveResearchCenter';
 import { BacktestDetailPayload, BacktestVisualizerPanel } from '../Components/BacktestCharts';
 import { BackgroundResearchControlCenter } from '../Components/BackgroundResearchControlCenter';
 import { ExperimentationLab, LabAndWorkerState } from '../Components/ExperimentationLab';
@@ -188,10 +189,12 @@ interface DashboardProps {
     auditEvents: AuditEventItem[];
     systemHealth: SystemHealth;
     labState: LabAndWorkerState;
+    adaptiveOverview?: AdaptiveResearchOverviewState | null;
 }
 
 type TabKey =
     | 'overview'
+    | 'adaptive'
     | 'lab'
     | 'background'
     | 'datasets'
@@ -205,6 +208,7 @@ type TabKey =
 
 const TABS: { key: TabKey; label: string }[] = [
     { key: 'overview', label: 'Overview' },
+    { key: 'adaptive', label: 'Adaptive Research' },
     { key: 'lab', label: 'AI Experimentation Lab' },
     { key: 'background', label: 'Background Research' },
     { key: 'datasets', label: 'Market Datasets' },
@@ -268,6 +272,7 @@ export default function Dashboard({
     auditEvents,
     systemHealth,
     labState,
+    adaptiveOverview = null,
 }: DashboardProps) {
     const page = usePage<{ flash?: FlashMessage | null }>();
     const flash = page.props.flash ?? null;
@@ -1145,6 +1150,11 @@ export default function Dashboard({
                                 </div>
                             )}
                         </div>
+                    )}
+
+                    {/* ADAPTIVE RESEARCH TAB (V1.6) */}
+                    {activeTab === 'adaptive' && (
+                        <AdaptiveResearchCenter initialState={adaptiveOverview} />
                     )}
 
                     {/* AUDIT ACTIVITY TAB */}

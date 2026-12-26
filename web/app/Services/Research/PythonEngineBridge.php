@@ -39,6 +39,16 @@ class PythonEngineBridge
     }
 
     /**
+     * V1.6 Adaptive Research overview (strictly read-only; never forwards NVIDIA API key).
+     *
+     * @return array<string, mixed>
+     */
+    public function adaptiveOverview(): array
+    {
+        return $this->invokeCli(['adaptive-overview'], timeoutSeconds: 45, forwardNimEnv: false);
+    }
+
+    /**
      * Execute read-only diagnostics on the Python engine, E: drive, and MT5 terminal.
      *
      * @return array<string, mixed>

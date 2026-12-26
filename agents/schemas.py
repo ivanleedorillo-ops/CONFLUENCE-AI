@@ -116,7 +116,7 @@ class StrategyResearcherOutputSchema(BaseModel):
     """Strict validated schema for Agent 2 (Strategy Researcher) — approved templates ONLY, zero arbitrary code."""
 
     strategy_name: ApprovedStrategyName
-    parameters: dict[str, int | float | bool] = Field(default_factory=dict)
+    parameters: dict[str, int | float | bool | str] = Field(default_factory=dict)
     entry_rule: str = Field(..., min_length=10, max_length=500)
     exit_rule: str = Field(..., min_length=10, max_length=500)
     invalidation_criteria: str = Field(..., min_length=10, max_length=500)
@@ -205,6 +205,9 @@ class AgentMessage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     tokens_used: int = 0
+    http_status: int | None = None
+    failure_category: str | None = None
+    usage_accounting_basis: str | None = None
     evidence_digest_version: str | None = None
     evidence_digest_id: str | None = None
     disclaimer: str = (
@@ -234,6 +237,11 @@ class ResearchMemoryEntry(BaseModel):
         "risk_review",
         "reviewer_finding",
         "research_decision",
+        "verified_observation",
+        "infrastructure_failure",
+        "strategy_weakness",
+        "rejected_hypothesis",
+        "validated_lesson",
     ]
     epistemic_label: EpistemicLabel
     agent: str
@@ -279,9 +287,13 @@ class ResearchMemoryEntry(BaseModel):
     dataset_checksum: str | None = None
     data_period_start_utc: str | None = None
     data_period_end_utc: str | None = None
+    source_archive_period: dict[str, str] | None = None
+    actual_evidence_period: dict[str, str] | None = None
     training_period: dict[str, str] | None = None
     validation_period: dict[str, str] | None = None
     holdout_period: dict[str, str] | None = None
+    evidence_availability_utc: str | None = None
+    research_creation_utc: str | None = None
     historical_partition_boundaries: dict[str, Any] | None = None
     evaluation_mode: EvaluationMode = "regression_70_30"
     evaluation_manifest_fingerprint: str | None = None
@@ -292,8 +304,11 @@ class ResearchMemoryEntry(BaseModel):
     evidence_classification: EvidenceClassification = "quarantined_legacy"
     parent_evidence_refs: list[str] = Field(default_factory=list)
     derived_evidence_references: list[str] = Field(default_factory=list)
+    evidence_references: list[str] = Field(default_factory=list)
     evidence_validation_status: EvidenceGuardStatus = "not_applicable"
     evidence_contradiction_count: int = 0
+    http_status: int | None = None
+    failure_category: str | None = None
     experiment_config: dict[str, Any] = Field(default_factory=dict)
     evidence: dict[str, Any] = Field(default_factory=dict)
     learning_note: str = (
@@ -314,6 +329,8 @@ class MemoryCorrectionRecord(BaseModel):
         "evidence_defect_superseded",
         "evidence_ineligible_for_retrieval",
         "incomplete_failed_cycle",
+        "degraded_record_quarantined",
+        "provider_failure_reclassified",
     ]
     retrieval_eligible: bool = True
     reason: str

@@ -91,7 +91,7 @@ def test_missing_key_approval_gate_and_secret_redaction(monkeypatch: pytest.Monk
         {
             "api_key": "nvapi-secret-value-99999",
             "storage_path": r"E:\CONFLUENCE-DATA\secret.parquet",
-            "note": r"Loaded from C:\Users\Admin1\file.txt with Bearer mysecrettoken1234",
+            "note": r"Loaded from C:\Users\Researcher\file.txt with Bearer mysecrettoken1234",
             "candles": list(range(1000)),
         }
     )

@@ -14,18 +14,28 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Research Storage Root (E: Drive)
+    | Research Storage Root (Portable Default with Existing E:\CONFLUENCE-DATA Compatibility)
     |--------------------------------------------------------------------------
     */
-    'data_root' => env('CONFLUENCE_DATA_ROOT', 'E:\\CONFLUENCE-DATA'),
+    'data_root' => env(
+        'CONFLUENCE_DATA_ROOT',
+        (PHP_OS_FAMILY === 'Windows' && is_dir('E:\\CONFLUENCE-DATA'))
+            ? 'E:\\CONFLUENCE-DATA'
+            : dirname(base_path()).DIRECTORY_SEPARATOR.'data'
+    ),
 
     /*
     |--------------------------------------------------------------------------
-    | Python Research Engine Paths
+    | Python Research Engine Paths (Cross-Platform Portable Detection)
     |--------------------------------------------------------------------------
     */
     'repo_root' => dirname(base_path()),
-    'python_bin' => env('CONFLUENCE_PYTHON_BIN', dirname(base_path()).DIRECTORY_SEPARATOR.'.venv'.DIRECTORY_SEPARATOR.'Scripts'.DIRECTORY_SEPARATOR.'python.exe'),
+    'python_bin' => env(
+        'CONFLUENCE_PYTHON_BIN',
+        PHP_OS_FAMILY === 'Windows'
+            ? dirname(base_path()).DIRECTORY_SEPARATOR.'.venv'.DIRECTORY_SEPARATOR.'Scripts'.DIRECTORY_SEPARATOR.'python.exe'
+            : dirname(base_path()).DIRECTORY_SEPARATOR.'.venv'.DIRECTORY_SEPARATOR.'bin'.DIRECTORY_SEPARATOR.'python'
+    ),
 
     /*
     |--------------------------------------------------------------------------

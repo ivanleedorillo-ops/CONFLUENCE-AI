@@ -66,8 +66,15 @@ class ResearchConfig:
 
     @classmethod
     def from_env(cls, data_root: str | Path | None = None) -> "ResearchConfig":
-        raw_root = data_root if data_root is not None else os.environ.get("CONFLUENCE_DATA_ROOT", r"E:\CONFLUENCE-DATA")
-        return cls(data_root=Path(raw_root), research_only=True)
+        if data_root is not None:
+            return cls(data_root=Path(data_root), research_only=True)
+        env_root = os.environ.get("CONFLUENCE_DATA_ROOT", "").strip()
+        if env_root:
+            return cls(data_root=Path(env_root), research_only=True)
+        legacy_win = Path(r"E:\CONFLUENCE-DATA")
+        if os.name == "nt" and legacy_win.exists():
+            return cls(data_root=legacy_win, research_only=True)
+        return cls(data_root=REPO_ROOT / "data", research_only=True)
 
 
 def load_instruments_catalog(catalog_path: Path | None = None) -> dict[str, InstrumentSpec]:
