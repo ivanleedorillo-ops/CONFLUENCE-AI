@@ -1066,6 +1066,8 @@ class ResearchCoordinatorAgent:
         pinned_params: dict[str, Any] | None = None,
         initial_equity: float = 10000.0,
         fixed_lots: float = 0.10,
+        cost_model_config: dict[str, Any] | None = None,
+        risk_config: dict[str, Any] | None = None,
         max_rounds: int = 1,
         evaluation_mode: EvaluationMode = "regression_70_30",
         unlock_final_holdout: bool = False,
@@ -1248,12 +1250,40 @@ class ResearchCoordinatorAgent:
             _check_cancel()
 
             # Shared execution cost & risk configs passed identically to ALL 5 agents AND Deterministic Backtester
+            cm_cfg = cost_model_config or {}
             round_cost_model = CostModel(
-                spread_mode="bar_spread",
-                slippage_points=spec.default_slippage_points,
-                commission_per_lot_round_turn=spec.commission_per_lot_round_turn,
+                spread_mode=str(cm_cfg.get("spread_mode", "bar_spread")),  # type: ignore[arg-type]
+                fixed_spread_points=(
+                    float(cm_cfg["fixed_spread_points"]) if cm_cfg.get("fixed_spread_points") is not None else None
+                ),
+                slippage_points=float(cm_cfg.get("slippage_points", spec.default_slippage_points)),
+                commission_per_lot_round_turn=float(
+                    cm_cfg.get("commission_per_lot_round_turn", spec.commission_per_lot_round_turn)
+                ),
+                spread_multiplier=float(cm_cfg.get("spread_multiplier", 1.0)),
+                slippage_multiplier=float(cm_cfg.get("slippage_multiplier", 1.0)),
             )
-            round_risk_config = RiskConfig(initial_equity=initial_equity, fixed_lots=fixed_lots)
+            rc_cfg = risk_config or {}
+            round_risk_config = RiskConfig(
+                initial_equity=float(rc_cfg.get("initial_equity", initial_equity)),
+                sizing_mode=str(rc_cfg.get("sizing_mode", "fixed_lots")),  # type: ignore[arg-type]
+                fixed_lots=float(rc_cfg.get("fixed_lots", fixed_lots)),
+                max_risk_per_trade_pct=float(rc_cfg.get("max_risk_per_trade_pct", 1.0)),
+                stop_loss_atr_mult=(
+                    float(rc_cfg["stop_loss_atr_mult"]) if rc_cfg.get("stop_loss_atr_mult") is not None else None
+                ),
+                take_profit_atr_mult=(
+                    float(rc_cfg["take_profit_atr_mult"]) if rc_cfg.get("take_profit_atr_mult") is not None else None
+                ),
+                max_drawdown_halt_pct=(
+                    float(rc_cfg["max_drawdown_halt_pct"])
+                    if "max_drawdown_halt_pct" in rc_cfg and rc_cfg["max_drawdown_halt_pct"] is not None
+                    else (None if "max_drawdown_halt_pct" in rc_cfg else 30.0)
+                ),
+                max_position_lots=float(rc_cfg.get("max_position_lots", 1.0)),
+            )
+            round_cost_model.validate()
+            round_risk_config.validate()
             round_spread_ctx = build_spread_and_cost_context(
                 hypothesis_df,
                 spec=spec,

@@ -329,11 +329,88 @@ class DashboardController extends Controller
             }
         }
 
-        $workerLock = ['locked' => false, 'details' => null];
+        $workerLock = ['locked' => false, 'age_seconds' => 0.0, 'details' => null];
         $workerLockFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'worker.lock';
         if (is_file($workerLockFile) && is_readable($workerLockFile)) {
             $lockDecoded = json_decode((string) file_get_contents($workerLockFile), true);
-            $workerLock = ['locked' => true, 'details' => is_array($lockDecoded) ? $lockDecoded : null];
+            $lockDetails = is_array($lockDecoded) ? $lockDecoded : null;
+            $hbRaw = is_array($lockDetails) ? ($lockDetails['heartbeat_utc'] ?? $lockDetails['acquired_at_utc'] ?? null) : null;
+            $ageSec = 0.0;
+            if (is_string($hbRaw) && $hbRaw !== '') {
+                try {
+                    $ageSec = max(0.0, round(now()->utc()->diffInMilliseconds(\Illuminate\Support\Carbon::parse($hbRaw)->utc(), true) / 1000.0, 1));
+                } catch (Throwable) {
+                    $ageSec = max(0.0, round(time() - (int) @filemtime($workerLockFile), 1));
+                }
+            }
+            $workerLock = [
+                'locked' => true,
+                'age_seconds' => $ageSec,
+                'details' => $lockDetails,
+            ];
+        }
+
+        // Single-job external authorization store (strictly non-secret summary)
+        $externalAuthorization = [
+            'healthy' => true,
+            'error' => null,
+            'active_grant' => null,
+            'recent_grants' => [],
+        ];
+        $grantsFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'external_grants.json';
+        if (is_file($grantsFile) && is_readable($grantsFile)) {
+            $grantsRaw = json_decode((string) file_get_contents($grantsFile), true);
+            if (! is_array($grantsRaw)) {
+                $externalAuthorization['healthy'] = false;
+                $externalAuthorization['error'] = 'External grant store is corrupted; fail-closed.';
+            } else {
+                $nowUtc = now()->utc();
+                $recentGrants = [];
+                foreach ($grantsRaw as $g) {
+                    if (! is_array($g)) {
+                        continue;
+                    }
+                    $st = (string) ($g['status'] ?? 'unknown');
+                    $expRaw = (string) ($g['expires_at_utc'] ?? '');
+                    if ($st === 'active' && $expRaw !== '') {
+                        try {
+                            if ($nowUtc->greaterThanOrEqualTo(\Illuminate\Support\Carbon::parse($expRaw)->utc())) {
+                                $st = 'expired';
+                            }
+                        } catch (Throwable) {
+                            $st = 'expired';
+                        }
+                    }
+                    $maxR = (int) ($g['max_requests'] ?? 0);
+                    $consR = (int) ($g['consumed_requests'] ?? 0);
+                    $maxT = (int) ($g['max_tokens'] ?? 0);
+                    $consT = (int) ($g['consumed_tokens'] ?? 0);
+                    $summary = [
+                        'grant_id' => (string) ($g['grant_id'] ?? ''),
+                        'authorized_job_id' => (string) ($g['authorized_job_id'] ?? ''),
+                        'authorized_model' => (string) ($g['authorized_model'] ?? ''),
+                        'authorized_strategy' => $g['authorized_strategy'] ?? null,
+                        'config_fingerprint_short' => substr((string) ($g['config_fingerprint'] ?? ''), 0, 16),
+                        'status' => $st,
+                        'issued_at_utc' => $g['issued_at_utc'] ?? null,
+                        'expires_at_utc' => $g['expires_at_utc'] ?? null,
+                        'revoked_at_utc' => $g['revoked_at_utc'] ?? null,
+                        'revocation_reason' => $g['revocation_reason'] ?? null,
+                        'max_requests' => $maxR,
+                        'consumed_requests' => $consR,
+                        'remaining_requests' => max(0, $maxR - $consR),
+                        'max_tokens' => $maxT,
+                        'consumed_tokens' => $consT,
+                        'remaining_tokens' => max(0, $maxT - $consT),
+                        'ever_started' => (bool) ($g['ever_started'] ?? false),
+                    ];
+                    if ($st === 'active' && $externalAuthorization['active_grant'] === null) {
+                        $externalAuthorization['active_grant'] = $summary;
+                    }
+                    $recentGrants[] = $summary;
+                }
+                $externalAuthorization['recent_grants'] = array_slice(array_reverse($recentGrants), 0, 10);
+            }
         }
 
         $allWorkerJobs = [];
@@ -351,9 +428,13 @@ class DashboardController extends Controller
             $countsByStatus[$st] = ($countsByStatus[$st] ?? 0) + 1;
         }
 
-        // 4. Centralized shared budget ledger & storage usage
+        // 4. Centralized shared budget ledger, global concurrency, accounting & storage usage
         $budgetLedger = [
+            'healthy' => true,
+            'corrupted' => false,
+            'error' => null,
             'policy' => [
+                'max_concurrent_experiments' => 1,
                 'daily_job_limit' => 20,
                 'min_interval_between_experiments_seconds' => 60,
                 'daily_api_request_limit' => 50,
@@ -369,6 +450,32 @@ class DashboardController extends Controller
             'emergency_stop' => false,
             'emergency_stop_reason' => null,
             'consecutive_failures' => 0,
+            'global_concurrency' => [
+                'max_concurrent_experiments' => 1,
+                'active_executions_count' => 0,
+                'locked' => false,
+                'active_executions' => [],
+            ],
+            'unresolved_requests_count' => 0,
+            'unresolved_requests' => [],
+            'budget_violations' => [],
+            'accounting' => [
+                'date_utc' => $today,
+                'baseline_imported_requests' => (int) ($todayUsage['requests'] ?? 0),
+                'baseline_imported_tokens' => (int) ($todayUsage['tokens'] ?? 0),
+                'confirmed_requests' => (int) ($todayUsage['requests'] ?? 0),
+                'confirmed_tokens' => (int) ($todayUsage['tokens'] ?? 0),
+                'reserved_requests' => 0,
+                'reserved_tokens' => 0,
+                'unresolved_requests' => 0,
+                'unresolved_tokens' => 0,
+                'released_unused_tokens' => 0,
+                'available_requests' => max(0, 50 - (int) ($todayUsage['requests'] ?? 0)),
+                'available_tokens' => max(0, 60000 - (int) ($todayUsage['tokens'] ?? 0)),
+                'daily_api_request_limit' => 50,
+                'daily_token_limit' => 60000,
+                'budget_violation_count' => 0,
+            ],
             'today' => [
                 'date_utc' => $today,
                 'jobs_started' => 0,
@@ -376,23 +483,95 @@ class DashboardController extends Controller
                 'jobs_failed' => 0,
                 'manual_jobs' => 0,
                 'background_jobs' => 0,
-                'api_requests' => 0,
-                'api_tokens' => 0,
+                'api_requests' => (int) ($todayUsage['requests'] ?? 0),
+                'api_tokens' => (int) ($todayUsage['tokens'] ?? 0),
             ],
         ];
         $ledgerFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'shared_budget_ledger.json';
         if (is_file($ledgerFile) && is_readable($ledgerFile)) {
             $decoded = json_decode((string) file_get_contents($ledgerFile), true);
-            if (is_array($decoded)) {
+            if (! is_array($decoded)) {
+                $budgetLedger['healthy'] = false;
+                $budgetLedger['corrupted'] = true;
+                $budgetLedger['error'] = 'Shared budget ledger is corrupted; fail-closed until resolved.';
+                $budgetLedger['emergency_stop'] = true;
+                $budgetLedger['emergency_stop_reason'] = $budgetLedger['error'];
+            } else {
                 if (isset($decoded['policy']) && is_array($decoded['policy'])) {
                     $budgetLedger['policy'] = array_merge($budgetLedger['policy'], $decoded['policy']);
                 }
                 $budgetLedger['emergency_stop'] = (bool) ($decoded['emergency_stop'] ?? false);
                 $budgetLedger['emergency_stop_reason'] = $decoded['emergency_stop_reason'] ?? null;
                 $budgetLedger['consecutive_failures'] = (int) ($decoded['consecutive_failures'] ?? 0);
-                if (isset($decoded['days'][$today]) && is_array($decoded['days'][$today])) {
-                    $budgetLedger['today'] = array_merge($budgetLedger['today'], $decoded['days'][$today]);
+
+                $activeRes = is_array($decoded['active_reservations'] ?? null) ? $decoded['active_reservations'] : [];
+                $budgetLedger['global_concurrency'] = [
+                    'max_concurrent_experiments' => (int) ($budgetLedger['policy']['max_concurrent_experiments'] ?? 1),
+                    'active_executions_count' => count($activeRes),
+                    'locked' => count($activeRes) >= (int) ($budgetLedger['policy']['max_concurrent_experiments'] ?? 1),
+                    'active_executions' => array_map(fn ($r) => [
+                        'source' => $r['source'] ?? 'unknown',
+                        'job_id' => $r['job_id'] ?? null,
+                        'pid' => $r['pid'] ?? null,
+                        'created_at_utc' => $r['created_at_utc'] ?? null,
+                    ], $activeRes),
+                ];
+
+                $dayRec = (isset($decoded['days'][$today]) && is_array($decoded['days'][$today])) ? $decoded['days'][$today] : [];
+                $baseRec = (isset($decoded['reconciled_telemetry_baselines'][$today]) && is_array($decoded['reconciled_telemetry_baselines'][$today]))
+                    ? $decoded['reconciled_telemetry_baselines'][$today]
+                    : null;
+                $baseReqs = $baseRec !== null ? (int) ($baseRec['imported_requests'] ?? 0) : max(0, (int) ($todayUsage['requests'] ?? 0) - (int) ($dayRec['api_requests'] ?? 0));
+                $baseToks = $baseRec !== null ? (int) ($baseRec['imported_tokens'] ?? 0) : max(0, (int) ($todayUsage['tokens'] ?? 0) - (int) ($dayRec['api_tokens'] ?? 0));
+                $confReqs = $baseReqs + (int) ($dayRec['api_requests'] ?? 0);
+                $confToks = $baseToks + (int) ($dayRec['api_tokens'] ?? 0);
+
+                $resReqs = 0;
+                $resToks = 0;
+                foreach ($activeRes as $r) {
+                    if (($r['day_utc'] ?? $today) === $today) {
+                        $resReqs += (int) ($r['requests_reserved'] ?? 0);
+                        $resToks += (int) ($r['tokens_reserved'] ?? 0);
+                    }
                 }
+                $unresList = is_array($decoded['unresolved_requests'] ?? null) ? $decoded['unresolved_requests'] : [];
+                $unresReqs = 0;
+                $unresToks = 0;
+                foreach ($unresList as $u) {
+                    if (($u['day_utc'] ?? $today) === $today) {
+                        $unresReqs += 1;
+                        $unresToks += (int) ($u['reserved_tokens'] ?? 0);
+                    }
+                }
+                $reqLimit = (int) ($budgetLedger['policy']['daily_api_request_limit'] ?? 50);
+                $tokLimit = (int) ($budgetLedger['policy']['daily_token_limit'] ?? 60000);
+
+                $budgetLedger['unresolved_requests_count'] = count($unresList);
+                $budgetLedger['unresolved_requests'] = array_slice(array_reverse($unresList), 0, 10);
+                $budgetLedger['budget_violations'] = is_array($decoded['budget_violations'] ?? null)
+                    ? array_slice(array_reverse($decoded['budget_violations']), 0, 10)
+                    : [];
+                $budgetLedger['accounting'] = [
+                    'date_utc' => $today,
+                    'baseline_imported_requests' => $baseReqs,
+                    'baseline_imported_tokens' => $baseToks,
+                    'confirmed_requests' => $confReqs,
+                    'confirmed_tokens' => $confToks,
+                    'reserved_requests' => $resReqs,
+                    'reserved_tokens' => $resToks,
+                    'unresolved_requests' => $unresReqs,
+                    'unresolved_tokens' => $unresToks,
+                    'released_unused_tokens' => (int) ($dayRec['released_unused_tokens'] ?? 0),
+                    'available_requests' => max(0, $reqLimit - $confReqs - $resReqs - $unresReqs),
+                    'available_tokens' => max(0, $tokLimit - $confToks - $resToks - $unresToks),
+                    'daily_api_request_limit' => $reqLimit,
+                    'daily_token_limit' => $tokLimit,
+                    'budget_violation_count' => (int) ($dayRec['budget_violation_count'] ?? 0),
+                ];
+                $budgetLedger['today'] = array_merge($budgetLedger['today'], $dayRec, [
+                    'api_requests' => $confReqs,
+                    'api_tokens' => $confToks,
+                ]);
             }
         }
 
@@ -486,6 +665,7 @@ class DashboardController extends Controller
             'worker' => [
                 'state' => $workerState,
                 'lock' => $workerLock,
+                'external_authorization' => $externalAuthorization,
                 'queue_depth' => count(array_filter($allWorkerJobs, fn ($j) => ($j['status'] ?? '') === 'queued')),
                 'counts_by_status' => $countsByStatus,
                 'recent_jobs' => $workerQueue,

@@ -13,6 +13,9 @@
 | **V1.2** | **AI Experimentation Lab** dashboard tab, 5-agent execution timeline, provider/model/fallback badges, JSON report export, Controlled Provider Comparison table, async `RunLabExperimentJob` | Complete & verified |
 | **V1.2** | Enhanced persistent `ResearchMemoryStore` with temporal/holdout anti-leakage retrieval & provider comparison index | Complete & verified |
 | **V1.2** | Optional disabled-by-default `BackgroundResearchWorker` with bounded queue, duplicate guard, crash recovery, pause/stop/enable/tick controls | Complete & verified |
+| **V1.3–V1.3.2** | 120s Qwen timeout, hard pre-call token-budget reservation, `enable_thinking=false` auto mode, exact `--pin-params-b64` locking, Deterministic Evidence Guard, holdout provenance & legacy memory quarantine (`5/5` genuine NVIDIA validation on `qwen/qwen4-35b-a3b`) | Complete & verified |
+| **V1.4** | Actual `60/20/20` chronological isolation, zero-spread 12pt fallback disclosure & guard, hypothesis discipline, structured `ResearchRegistryStore`, 10-category failure taxonomy, `HistoricalMarketLibrary` overlap registry, Background Research Control Center | Complete & verified |
+| **V1.4.1** | Offline safety hardening resolving all 6 preflight audit blockers: `SingleJobExternalGrant` (6-checkpoint validation & auto-revocation), Win32 `GetProcessTimes` PID-reuse-safe `WorkerLockManager` + `LockHeartbeatThread`, global `max_concurrent_experiments=1` gate, crash-safe `SharedBudgetLedger` with `unresolved_requests` & idempotent `2026-12-26` (`10 req / 12,135 tok`) reconciliation & fail-closed corruption handling, full job config parity, Laravel `retry_after=900` + `RunBackgroundWorkerTickJob` + scoped credential forwarding, and Control Center transparency (`83` Python + `32` Laravel = `115` tests passing) | Complete & verified (offline; zero live external calls) |
 
 ## Pending User Action / Not Yet Activated
 

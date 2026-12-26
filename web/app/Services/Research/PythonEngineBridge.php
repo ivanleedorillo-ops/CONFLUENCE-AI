@@ -619,6 +619,80 @@ class PythonEngineBridge
     }
 
     /**
+     * Validate whether an explicit single-job external grant is active, unexpired, unstarted, and within budget
+     * BEFORE forwarding NVIDIA_NIM_API_KEY to a background worker tick subprocess (Checkpoint 2).
+     * Fails CLOSED on missing grant, revoked/expired grant, emergency stop, or corrupted ledger/grant store.
+     */
+    public function hasValidSingleJobGrant(?string $authorizedGrantId): bool
+    {
+        $grantId = is_string($authorizedGrantId) ? trim($authorizedGrantId) : '';
+        if ($grantId === '') {
+            return false;
+        }
+
+        $root = $this->pathValidator->dataRoot();
+
+        // Fail closed if shared budget ledger is corrupted or emergency stop is active.
+        $ledgerFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'shared_budget_ledger.json';
+        if (is_file($ledgerFile)) {
+            $ledgerRaw = @file_get_contents($ledgerFile);
+            $ledgerDoc = is_string($ledgerRaw) ? json_decode($ledgerRaw, true) : null;
+            if (! is_array($ledgerDoc)) {
+                return false;
+            }
+            if ((bool) ($ledgerDoc['emergency_stop'] ?? false)) {
+                return false;
+            }
+        }
+
+        $grantsFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'external_grants.json';
+        if (! is_file($grantsFile) || ! is_readable($grantsFile)) {
+            return false;
+        }
+
+        $decoded = json_decode((string) file_get_contents($grantsFile), true);
+        if (! is_array($decoded)) {
+            return false;
+        }
+
+        $nowUtc = now()->utc();
+        foreach ($decoded as $grant) {
+            if (! is_array($grant) || ($grant['grant_id'] ?? null) !== $grantId) {
+                continue;
+            }
+            if (($grant['status'] ?? '') !== 'active') {
+                return false;
+            }
+            if (($grant['authorized_provider'] ?? '') !== 'nvidia_nim') {
+                return false;
+            }
+            if ((bool) ($grant['ever_started'] ?? false)) {
+                return false;
+            }
+            $expiresRaw = (string) ($grant['expires_at_utc'] ?? '');
+            if ($expiresRaw === '') {
+                return false;
+            }
+            try {
+                if ($nowUtc->greaterThanOrEqualTo(\Illuminate\Support\Carbon::parse($expiresRaw)->utc())) {
+                    return false;
+                }
+            } catch (Throwable) {
+                return false;
+            }
+            $consumedReqs = (int) ($grant['consumed_requests'] ?? 0);
+            $maxReqs = (int) ($grant['max_requests'] ?? 0);
+            $consumedToks = (int) ($grant['consumed_tokens'] ?? 0);
+            $maxToks = (int) ($grant['max_tokens'] ?? 0);
+
+            return $consumedReqs < $maxReqs && $consumedToks < $maxToks;
+        }
+
+        return false;
+    }
+
+    /**
+     * @param  array<string, mixed>  $extraOptions
      * @return array<string, mixed>
      */
     public function workerEnqueue(
@@ -629,7 +703,8 @@ class PythonEngineBridge
         int $seed,
         int $maxRounds,
         string $evaluationMode = 'research_60_20_20',
-        ?string $reconsiderationReason = null
+        ?string $reconsiderationReason = null,
+        array $extraOptions = []
     ): array {
         $args = [
             'worker-enqueue',
@@ -646,20 +721,44 @@ class PythonEngineBridge
             $args[] = '--dataset-sha256';
             $args[] = (string) $dataset->sha256;
         }
+        if (! empty($extraOptions['experiment_name'])) {
+            $args[] = '--experiment-name';
+            $args[] = trim((string) $extraOptions['experiment_name']);
+        }
         if ($strategyOverride !== null && $strategyOverride !== '') {
             $args[] = '--strategy-override';
             $args[] = $strategyOverride;
         }
+        if (isset($extraOptions['pinned_params']) && is_array($extraOptions['pinned_params'])) {
+            $args[] = '--pin-params-b64';
+            $args[] = base64_encode(json_encode($extraOptions['pinned_params'], JSON_THROW_ON_ERROR));
+        }
         if ($model !== null && trim($model) !== '') {
             $args[] = '--model';
             $args[] = trim($model);
+        }
+        foreach ([
+            'initial_equity' => '--initial-equity',
+            'fixed_lots' => '--fixed-lots',
+            'max_completion_tokens' => '--max-completion-tokens',
+            'reasoning_mode' => '--reasoning-mode',
+            'timeout_seconds' => '--timeout-seconds',
+            'deadline_seconds' => '--deadline-seconds',
+            'max_requests' => '--max-requests',
+            'token_budget' => '--token-budget',
+        ] as $optKey => $cliFlag) {
+            if (isset($extraOptions[$optKey]) && $extraOptions[$optKey] !== null && $extraOptions[$optKey] !== '') {
+                $args[] = $cliFlag;
+                $args[] = (string) $extraOptions[$optKey];
+            }
         }
         if ($reconsiderationReason !== null && trim($reconsiderationReason) !== '') {
             $args[] = '--reconsideration-reason';
             $args[] = trim($reconsiderationReason);
         }
 
-        $res = $this->invokeCli($args, timeoutSeconds: 20);
+        // Enqueue NEVER forwards NVIDIA credentials!
+        $res = $this->invokeCli($args, timeoutSeconds: 20, forwardNimEnv: false);
         if (! ($res['ok'] ?? true)) {
             throw new RuntimeException((string) ($res['error'] ?? 'Unable to enqueue background job.'));
         }
@@ -678,17 +777,33 @@ class PythonEngineBridge
     }
 
     /**
+     * Execute at most one background worker tick.
+     *
+     * Timeout hierarchy: 120s NVIDIA req < 660s job deadline < 720s subprocess < 780s Laravel job < 900s retry_after.
+     * Credential isolation: NVIDIA_NIM_API_KEY is ONLY forwarded when `$authorizedGrantId` passes strict
+     * single-job grant verification (`hasValidSingleJobGrant`). Local ticks, unauthorized ticks, status, recovery,
+     * and queue operations NEVER receive NVIDIA_NIM_API_KEY.
+     *
      * @return array<string, mixed>
      */
-    public function workerTick(): array
+    public function workerTick(?string $authorizedGrantId = null): array
     {
-        $res = $this->invokeCli(['worker-tick'], timeoutSeconds: 180);
+        $args = ['worker-tick'];
+        $trimmedGrant = is_string($authorizedGrantId) ? trim($authorizedGrantId) : '';
+        if ($trimmedGrant !== '') {
+            $args[] = '--grant-id';
+            $args[] = $trimmedGrant;
+        }
+
+        $forwardNimEnv = $this->hasValidSingleJobGrant($trimmedGrant !== '' ? $trimmedGrant : null);
+        $res = $this->invokeCli($args, timeoutSeconds: 720, forwardNimEnv: $forwardNimEnv);
         $this->audit->record(
             eventType: 'worker.tick',
             context: [
                 'processed' => (bool) ($res['processed'] ?? false),
                 'job_id' => $res['job_id'] ?? null,
                 'status' => $res['status'] ?? null,
+                'single_job_grant_authorized' => $forwardNimEnv,
             ],
         );
 

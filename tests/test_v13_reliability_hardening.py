@@ -189,7 +189,7 @@ def test_transport_timeout_propagates_actual_elapsed_latency_and_qwen_120s_timeo
     def _slow_timeout(req: httpx.Request) -> httpx.Response:
         calls["count"] += 1
         seen_timeouts.append(req.extensions.get("timeout", {}).get("read"))
-        time.sleep(0.06)
+        time.sleep(0.08)
         raise httpx.ReadTimeout("The read operation timed out")
 
     provider = NvidiaNimProvider(

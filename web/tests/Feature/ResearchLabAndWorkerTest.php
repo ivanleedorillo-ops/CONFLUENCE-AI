@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Jobs\RunBackgroundWorkerTickJob;
 use App\Jobs\RunLabExperimentJob;
 use App\Models\BacktestRun;
 use App\Models\Experiment;
@@ -756,5 +757,163 @@ class ResearchLabAndWorkerTest extends TestCase
         ]);
         $this->assertDatabaseHas('audit_events', ['event_type' => 'worker.cancelled']);
         $this->assertDatabaseHas('audit_events', ['event_type' => 'worker.recover']);
+    }
+
+    public function test_v141_laravel_timeout_hierarchy_queue_retry_after_async_tick_and_scoped_credential_isolation(): void
+    {
+        [$dataset] = $this->makeDatasetAndStrategy();
+        mkdir($this->tempDataRoot.DIRECTORY_SEPARATOR.'checkpoints', 0777, true);
+
+        config([
+            'confluence.nvidia_nim.enabled' => true,
+            'confluence.nvidia_nim.api_key' => 'nvapi-v141-strict-secret-key-9999',
+            'confluence.nvidia_nim.research_timeout_seconds' => 120,
+            'confluence.nvidia_nim.experiment_deadline_seconds' => 660,
+        ]);
+
+        // 1. Strict timeout hierarchy: 120s req < 660s deadline < 720s subprocess < 780s job < 900s queue retry_after
+        $labJob = new RunLabExperimentJob('dummy-uuid');
+        $tickJob = new RunBackgroundWorkerTickJob(null);
+        $retryAfter = (int) config('queue.connections.database.retry_after');
+        $this->assertSame(1, $tickJob->tries);
+        $this->assertSame(780, $tickJob->timeout);
+        $this->assertSame(780, $labJob->timeout);
+        $this->assertGreaterThan($tickJob->timeout, $retryAfter);
+        $this->assertGreaterThanOrEqual(900, $retryAfter);
+
+        // 2. Async tick route queues RunBackgroundWorkerTickJob without blocking HTTP!
+        Queue::fake();
+        $this->post('/research/worker/control', [
+            'action' => 'tick',
+            'execution_mode' => 'async',
+        ])->assertRedirect()->assertSessionHas('flash.type', 'success');
+        Queue::assertPushed(RunBackgroundWorkerTickJob::class, 1);
+
+        /** @var PythonEngineBridge $bridge */
+        $bridge = app(PythonEngineBridge::class);
+
+        // 3. Single-job grant validation before credential forwarding (Checkpoint 2):
+        //    - Missing grant -> FALSE
+        //    - Revoked / expired / ever_started grant -> FALSE
+        //    - Active valid unexpired unstarted grant -> TRUE
+        //    - Emergency stop active -> FALSE (even with active grant!)
+        //    - Corrupted ledger -> FALSE (fail closed!)
+        $this->assertFalse($bridge->hasValidSingleJobGrant(null));
+        $this->assertFalse($bridge->hasValidSingleJobGrant('grant-nonexistent'));
+
+        $grantsFile = $this->tempDataRoot.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'external_grants.json';
+        $validGrantId = 'grant-valid-001';
+        $expiredGrantId = 'grant-expired-002';
+        $startedGrantId = 'grant-started-003';
+        $revokedGrantId = 'grant-revoked-004';
+        file_put_contents($grantsFile, json_encode([
+            [
+                'grant_id' => $validGrantId,
+                'authorized_job_id' => 'job-001',
+                'authorized_provider' => 'nvidia_nim',
+                'status' => 'active',
+                'ever_started' => false,
+                'expires_at_utc' => now()->utc()->addMinutes(10)->toIso8601String(),
+                'max_requests' => 5,
+                'consumed_requests' => 0,
+                'max_tokens' => 12000,
+                'consumed_tokens' => 0,
+            ],
+            [
+                'grant_id' => $expiredGrantId,
+                'authorized_job_id' => 'job-002',
+                'authorized_provider' => 'nvidia_nim',
+                'status' => 'active',
+                'ever_started' => false,
+                'expires_at_utc' => now()->utc()->subMinutes(2)->toIso8601String(),
+                'max_requests' => 5,
+                'consumed_requests' => 0,
+                'max_tokens' => 12000,
+                'consumed_tokens' => 0,
+            ],
+            [
+                'grant_id' => $startedGrantId,
+                'authorized_job_id' => 'job-003',
+                'authorized_provider' => 'nvidia_nim',
+                'status' => 'active',
+                'ever_started' => true,
+                'expires_at_utc' => now()->utc()->addMinutes(10)->toIso8601String(),
+                'max_requests' => 5,
+                'consumed_requests' => 0,
+                'max_tokens' => 12000,
+                'consumed_tokens' => 0,
+            ],
+            [
+                'grant_id' => $revokedGrantId,
+                'authorized_job_id' => 'job-004',
+                'authorized_provider' => 'nvidia_nim',
+                'status' => 'revoked',
+                'ever_started' => false,
+                'expires_at_utc' => now()->utc()->addMinutes(10)->toIso8601String(),
+                'max_requests' => 5,
+                'consumed_requests' => 0,
+                'max_tokens' => 12000,
+                'consumed_tokens' => 0,
+            ],
+        ], JSON_THROW_ON_ERROR));
+
+        $this->assertTrue($bridge->hasValidSingleJobGrant($validGrantId));
+        $this->assertFalse($bridge->hasValidSingleJobGrant($expiredGrantId));
+        $this->assertFalse($bridge->hasValidSingleJobGrant($startedGrantId));
+        $this->assertFalse($bridge->hasValidSingleJobGrant($revokedGrantId));
+
+        // 4. Verify workerTick() subprocess env & 720s timeout:
+        //    - Unauthorized/local tick: timeout=720, NVIDIA_NIM_API_KEY === false!
+        //    - Authorized single-job tick: timeout=720, --grant-id passed, NVIDIA_NIM_API_KEY forwarded!
+        //    - workerStatus / workerRecover / workerEnqueue: NEVER forward NVIDIA_NIM_API_KEY!
+        Process::fake([
+            '*' => Process::result(output: json_encode(['ok' => true, 'processed' => false, 'reason' => 'idle', 'recovery' => []], JSON_THROW_ON_ERROR)),
+        ]);
+
+        $bridge->workerTick(null);
+        Process::assertRan(function ($process) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, 'worker-tick')
+                && ! str_contains($cmd, '--grant-id')
+                && $process->timeout === 720
+                && ($process->environment['NVIDIA_NIM_API_KEY'] ?? null) === false;
+        });
+
+        $bridge->workerTick($validGrantId);
+        Process::assertRan(function ($process) use ($validGrantId) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, "worker-tick --grant-id {$validGrantId}")
+                && $process->timeout === 720
+                && ($process->environment['NVIDIA_NIM_API_KEY'] ?? null) === 'nvapi-v141-strict-secret-key-9999';
+        });
+
+        $bridge->workerStatus();
+        $bridge->workerRecover();
+        $bridge->workerEnqueue($dataset, 'breakout', 'local_deterministic', null, 42, 1, 'research_60_20_20', null, [
+            'experiment_name' => 'Parity Check',
+            'pinned_params' => ['entry_window' => 20, 'exit_window' => 10, 'allow_short' => true],
+            'max_completion_tokens' => 2048,
+            'reasoning_mode' => 'auto',
+            'timeout_seconds' => 120,
+            'deadline_seconds' => 660,
+        ]);
+        Process::assertRan(function ($process) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, 'worker-enqueue')
+                && str_contains($cmd, '--pin-params-b64')
+                && str_contains($cmd, '--timeout-seconds 120')
+                && ($process->environment['NVIDIA_NIM_API_KEY'] ?? null) === false;
+        });
+
+        // 5. Emergency stop or corrupted ledger blocks credential forwarding EVEN for an otherwise valid grant!
+        $ledgerFile = $this->tempDataRoot.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'shared_budget_ledger.json';
+        file_put_contents($ledgerFile, json_encode(['emergency_stop' => true], JSON_THROW_ON_ERROR));
+        $this->assertFalse($bridge->hasValidSingleJobGrant($validGrantId));
+
+        file_put_contents($ledgerFile, '{corrupted_json');
+        $this->assertFalse($bridge->hasValidSingleJobGrant($validGrantId));
     }
 }

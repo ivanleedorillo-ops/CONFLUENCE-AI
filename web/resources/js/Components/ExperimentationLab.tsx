@@ -128,12 +128,58 @@ export interface LabAndWorkerState {
         };
         lock?: {
             locked: boolean;
-            details: Record<string, unknown> | null;
+            age_seconds?: number;
+            process_state?: string | null;
+            details: {
+                owner_id?: string;
+                worker_id?: string;
+                pid?: number;
+                hostname?: string;
+                job_id?: string | null;
+                acquired_at_utc?: string;
+                heartbeat_utc?: string;
+            } | null;
+        };
+        external_authorization?: {
+            healthy: boolean;
+            error: string | null;
+            active_grant: {
+                grant_id: string;
+                authorized_job_id: string;
+                authorized_model: string;
+                authorized_strategy: string | null;
+                config_fingerprint_short: string;
+                status: string;
+                expires_at_utc: string;
+                max_requests: number;
+                consumed_requests: number;
+                remaining_requests: number;
+                max_tokens: number;
+                consumed_tokens: number;
+                remaining_tokens: number;
+                ever_started: boolean;
+            } | null;
+            recent_grants: Array<{
+                grant_id: string;
+                authorized_job_id: string;
+                authorized_model: string;
+                config_fingerprint_short: string;
+                status: string;
+                issued_at_utc?: string | null;
+                expires_at_utc?: string | null;
+                revoked_at_utc?: string | null;
+                revocation_reason?: string | null;
+                consumed_requests: number;
+                max_requests: number;
+                consumed_tokens: number;
+                max_tokens: number;
+            }>;
         };
         queue_depth: number;
         counts_by_status?: Record<string, number>;
         recent_jobs: Array<{
             job_id: string;
+            experiment_name?: string;
             symbol: string;
             timeframe: string;
             strategy_override: string | null;
@@ -145,7 +191,11 @@ export interface LabAndWorkerState {
             created_at_utc: string;
         }>;
         budget?: {
+            healthy?: boolean;
+            corrupted?: boolean;
+            error?: string | null;
             policy: {
+                max_concurrent_experiments?: number;
                 daily_job_limit: number;
                 min_interval_between_experiments_seconds: number;
                 daily_api_request_limit: number;
@@ -161,6 +211,44 @@ export interface LabAndWorkerState {
             emergency_stop: boolean;
             emergency_stop_reason: string | null;
             consecutive_failures: number;
+            global_concurrency?: {
+                max_concurrent_experiments: number;
+                active_executions_count: number;
+                locked: boolean;
+                active_executions: Array<{
+                    source: string;
+                    job_id: string | null;
+                    pid: number | null;
+                    created_at_utc: string | null;
+                }>;
+            };
+            unresolved_requests_count?: number;
+            unresolved_requests?: Array<{
+                request_id: string;
+                job_id: string;
+                model: string;
+                reserved_tokens: number;
+                unresolved_reason?: string;
+                unresolved_at_utc?: string;
+            }>;
+            budget_violations?: Array<Record<string, unknown>>;
+            accounting?: {
+                date_utc: string;
+                baseline_imported_requests: number;
+                baseline_imported_tokens: number;
+                confirmed_requests: number;
+                confirmed_tokens: number;
+                reserved_requests: number;
+                reserved_tokens: number;
+                unresolved_requests: number;
+                unresolved_tokens: number;
+                released_unused_tokens: number;
+                available_requests: number;
+                available_tokens: number;
+                daily_api_request_limit: number;
+                daily_token_limit: number;
+                budget_violation_count: number;
+            };
             today: {
                 date_utc: string;
                 jobs_started: number;

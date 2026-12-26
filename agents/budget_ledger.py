@@ -1,11 +1,19 @@
-"""Centralized, atomically locked shared budget & safety ledger for manual and background research.
+"""Centralized, crash-safe, atomically locked global concurrency & shared budget ledger (V1.4.1).
 
 NON-NEGOTIABLE INVARIANTS:
-  - Enforces shared daily job, API request, token, storage, consecutive-failure, and emergency-stop limits
-    across BOTH manual Lab experiments and background research worker jobs.
-  - Uses atomic OS-level exclusive lock files (O_CREAT | O_EXCL) with stale-lock detection to prevent
-    concurrent reservation races without introducing external DB/Redis dependencies.
-  - Never enables broker order execution (`broker_orders_prohibited = True` always).
+  - Single authoritative global concurrency gate (`max_concurrent_experiments = 1`) shared across
+    manual AI Experimentation Lab runs, background worker jobs, CLI executions, and Laravel jobs.
+  - Lock acquisition hierarchy: Level 2 (acquired AFTER Level 1 worker.lock if held, BEFORE Level 3 external_grant.lock).
+  - Explicitly distinguishes:
+      available budget | reserved budget | confirmed actual consumption |
+      unresolved potential consumption | released unused reservations | detected budget violations.
+  - Tracks every external request with a unique `request_id` persisted BEFORE HTTP dispatch.
+  - Interrupted/crashed requests move to `unresolved_requests` (NEVER assumed 0 tokens, NEVER auto-released).
+  - Historical `logs/nim_usage_telemetry.json` consumption is reconciled idempotently (exactly once per UTC day;
+    zero double-counting; original telemetry file untouched).
+  - Corrupted ledger files FAIL CLOSED (`CorruptedBudgetLedgerError`) rather than silently resetting budgets to zero!
+  - Emergency stop preserves confirmed spend AND moves in-flight reservations to `unresolved_requests` (never erases them).
+  - Clearing emergency stop NEVER resets daily usage, NEVER erases unresolved spend, and NEVER reactivates revoked grants.
 """
 
 from __future__ import annotations
@@ -19,8 +27,13 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
+from agents.process_lock import (
+    get_current_process_identity,
+    get_process_creation_time,
+    verify_process_ownership,
+)
 from engine.storage import ResearchStorage
 
 
@@ -28,13 +41,21 @@ class BudgetLimitExceededError(RuntimeError):
     """Raised when a shared scheduling, storage, consecutive-failure, or API budget limit blocks execution."""
 
 
+class ConcurrencyLimitExceededError(RuntimeError):
+    """Raised when the global concurrency gate (`max_concurrent_experiments = 1`) is already occupied."""
+
+
 class EmergencyStopActiveError(RuntimeError):
     """Raised when the emergency stop flag is active and blocks all new research execution."""
 
 
+class CorruptedBudgetLedgerError(RuntimeError):
+    """Raised when the shared budget ledger file is unreadable or structurally invalid (fail-closed)."""
+
+
 @dataclass
 class BudgetPolicy:
-    """Safe default V1.4 scheduling and resource limits."""
+    """Safe default V1.4.1 scheduling and resource limits."""
 
     max_concurrent_experiments: int = 1
     max_queue_depth: int = 20
@@ -54,23 +75,36 @@ class BudgetPolicy:
 @dataclass
 class ActiveReservation:
     reservation_id: str
-    source: str  # manual_lab | background_worker
+    source: str  # manual_lab | background_worker | cli
     job_id: str
     requests_reserved: int
     tokens_reserved: int
+    day_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    owner_id: str | None = None
+    hostname: str | None = None
+    pid: int | None = None
+    process_create_time: int | None = None
     created_at_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class SharedBudgetLedger:
-    """Persistent atomic budget & emergency-stop ledger stored in E:\\CONFLUENCE-DATA\\checkpoints."""
+    """Persistent atomic global concurrency, per-request reservation, and emergency-stop ledger."""
 
     LEDGER_REL_PATH = Path("checkpoints/shared_budget_ledger.json")
     LOCK_REL_PATH = Path("checkpoints/.shared_budget.lock")
+    TELEMETRY_REL_PATH = Path("logs/nim_usage_telemetry.json")
 
-    def __init__(self, storage: ResearchStorage, *, lock_stale_seconds: float = 30.0) -> None:
+    def __init__(
+        self,
+        storage: ResearchStorage,
+        *,
+        lock_stale_seconds: float = 30.0,
+        probe_fn: Callable[[int], tuple[bool | None, int | None]] = get_process_creation_time,
+    ) -> None:
         self.storage = storage
         self.storage.ensure_structure()
         self.lock_stale_seconds = float(lock_stale_seconds)
+        self._probe_fn = probe_fn
 
     @staticmethod
     def _today_utc() -> str:
@@ -99,7 +133,6 @@ class SharedBudgetLedger:
                 acquired = True
                 break
             except FileExistsError:
-                # Reclaim stale lock left behind by a crashed process
                 try:
                     age = time.time() - lock_path.stat().st_mtime
                     if age >= self.lock_stale_seconds:
@@ -107,7 +140,7 @@ class SharedBudgetLedger:
                         continue
                 except OSError:
                     pass
-                time.sleep(0.02)
+                time.sleep(0.01)
 
         if not acquired:
             raise TimeoutError(f"Timed out acquiring shared budget lock [{lock_path}].")
@@ -122,6 +155,7 @@ class SharedBudgetLedger:
 
     def _default_doc(self) -> dict[str, Any]:
         return {
+            "schema_version": 2,
             "policy": asdict(BudgetPolicy()),
             "emergency_stop": False,
             "emergency_stop_reason": None,
@@ -129,6 +163,10 @@ class SharedBudgetLedger:
             "consecutive_failures": 0,
             "last_experiment_finished_utc": None,
             "active_reservations": [],
+            "in_flight_requests": [],
+            "unresolved_requests": [],
+            "reconciled_telemetry_baselines": {},
+            "budget_violations": [],
             "days": {},
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -137,32 +175,53 @@ class SharedBudgetLedger:
         path = self.storage.resolve_safe_path(self.LEDGER_REL_PATH)
         if not path.is_file():
             return self._default_doc()
+
+        # FAIL CLOSED on corrupted JSON or malformed ledger structure!
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                return self._default_doc()
-        except Exception:  # noqa: BLE001
-            return self._default_doc()
+        except Exception as exc:  # noqa: BLE001
+            raise CorruptedBudgetLedgerError(
+                f"Shared budget ledger [{path}] is corrupted (invalid JSON); failing closed until resolved: {exc}"
+            ) from exc
+
+        if not isinstance(raw, dict):
+            raise CorruptedBudgetLedgerError(
+                f"Shared budget ledger [{path}] has invalid root type ({type(raw).__name__}); failing closed."
+            )
+        if "days" in raw and not isinstance(raw["days"], dict):
+            raise CorruptedBudgetLedgerError("Shared budget ledger 'days' field must be an object; failing closed.")
+        if "active_reservations" in raw and not isinstance(raw["active_reservations"], list):
+            raise CorruptedBudgetLedgerError(
+                "Shared budget ledger 'active_reservations' field must be a list; failing closed."
+            )
+        if "policy" in raw and not isinstance(raw["policy"], dict):
+            raise CorruptedBudgetLedgerError("Shared budget ledger 'policy' field must be an object; failing closed.")
 
         doc = self._default_doc()
         doc.update(raw)
         merged_policy = asdict(BudgetPolicy())
-        if isinstance(raw.get("policy"), dict):
-            for k, v in raw["policy"].items():
-                if k in merged_policy and k != "broker_orders_prohibited":
-                    merged_policy[k] = v
+        for k, v in (raw.get("policy") or {}).items():
+            if k in merged_policy and k != "broker_orders_prohibited":
+                merged_policy[k] = v
         merged_policy["broker_orders_prohibited"] = True
         merged_policy["automatic_external_retries"] = 0
+        merged_policy["max_concurrent_experiments"] = 1
         doc["policy"] = merged_policy
-        if not isinstance(doc.get("days"), dict):
-            doc["days"] = {}
-        if not isinstance(doc.get("active_reservations"), list):
-            doc["active_reservations"] = []
+        if not isinstance(doc.get("in_flight_requests"), list):
+            doc["in_flight_requests"] = []
+        if not isinstance(doc.get("unresolved_requests"), list):
+            doc["unresolved_requests"] = []
+        if not isinstance(doc.get("reconciled_telemetry_baselines"), dict):
+            doc["reconciled_telemetry_baselines"] = {}
+        if not isinstance(doc.get("budget_violations"), list):
+            doc["budget_violations"] = []
         return doc
 
     def _write_doc_unlocked(self, doc: dict[str, Any]) -> None:
         doc["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
         doc["policy"]["broker_orders_prohibited"] = True
+        doc["policy"]["automatic_external_retries"] = 0
+        doc["policy"]["max_concurrent_experiments"] = 1
         self.storage.atomic_write_json(self.LEDGER_REL_PATH, doc, overwrite=True)
 
     @staticmethod
@@ -177,12 +236,193 @@ class SharedBudgetLedger:
                 "background_jobs": 0,
                 "api_requests": 0,
                 "api_tokens": 0,
+                "released_unused_tokens": 0,
+                "budget_violation_count": 0,
+                "confirmed_request_ids": [],
             }
             doc["days"][day_key] = bucket
+        bucket.setdefault("released_unused_tokens", 0)
+        bucket.setdefault("budget_violation_count", 0)
+        bucket.setdefault("confirmed_request_ids", [])
         return bucket
 
+    # ------------------------------------------------------------------
+    # Historical Telemetry Reconciliation (Idempotent — Zero Double-Count)
+    # ------------------------------------------------------------------
+
+    def _reconcile_historical_telemetry_unlocked(self, doc: dict[str, Any]) -> bool:
+        """Import historical pre-ledger telemetry from nim_usage_telemetry.json strictly ONCE per UTC day.
+
+        Preserves original nim_usage_telemetry.json untouched and never double-counts on repeated calls.
+        """
+        tel_path = self.storage.resolve_safe_path(self.TELEMETRY_REL_PATH)
+        if not tel_path.is_file():
+            return False
+        try:
+            tel_doc = json.loads(tel_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return False
+
+        days_map = tel_doc.get("days")
+        if not isinstance(days_map, dict):
+            return False
+
+        baselines = doc["reconciled_telemetry_baselines"]
+        changed = False
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for day_key, rec in days_map.items():
+            if not isinstance(rec, dict) or day_key in baselines:
+                continue
+            tel_reqs = max(0, int(rec.get("requests", 0)))
+            tel_toks = max(0, int(rec.get("tokens", 0)))
+            tel_errs = max(0, int(rec.get("errors", 0)))
+            day_bucket = self._day_bucket(doc, day_key)
+            # Subtract any requests already recorded natively in this ledger for day_key to prevent overlap!
+            already_in_ledger_reqs = int(day_bucket.get("api_requests", 0))
+            already_in_ledger_toks = int(day_bucket.get("api_tokens", 0))
+            baseline_reqs = max(0, tel_reqs - already_in_ledger_reqs)
+            baseline_toks = max(0, tel_toks - already_in_ledger_toks)
+            baselines[day_key] = {
+                "imported_requests": baseline_reqs,
+                "imported_tokens": baseline_toks,
+                "telemetry_snapshot_requests": tel_reqs,
+                "telemetry_snapshot_tokens": tel_toks,
+                "telemetry_snapshot_errors": tel_errs,
+                "source": str(self.TELEMETRY_REL_PATH),
+                "reconciled_at_utc": now_iso,
+            }
+            changed = True
+        return changed
+
+    def reconcile_historical_telemetry(self) -> dict[str, Any]:
+        """Public idempotent reconciliation entry point."""
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            changed = self._reconcile_historical_telemetry_unlocked(doc)
+            if changed:
+                self._write_doc_unlocked(doc)
+            return dict(doc["reconciled_telemetry_baselines"])
+
+    # ------------------------------------------------------------------
+    # Orphaned Execution & In-Flight Request Reconciliation (Crash-Safe)
+    # ------------------------------------------------------------------
+
+    def _reconcile_orphaned_unlocked(self, doc: dict[str, Any]) -> bool:
+        """Detect reservations belonging to verified-dead/reused processes and move any in-flight calls to unresolved."""
+        changed = False
+        now_iso = datetime.now(timezone.utc).isoformat()
+        surviving_res: list[dict[str, Any]] = []
+        dead_job_ids: set[str] = set()
+
+        for r in doc["active_reservations"]:
+            pid = r.get("pid")
+            create_time = r.get("process_create_time")
+            hostname = r.get("hostname")
+            if pid is not None and create_time is not None:
+                pstate = verify_process_ownership(
+                    hostname=hostname,
+                    pid=int(pid),
+                    expected_create_time=int(create_time),
+                    probe_fn=self._probe_fn,
+                )
+                if pstate in ("dead", "pid_reused"):
+                    dead_job_ids.add(str(r.get("job_id")))
+                    changed = True
+                    continue
+            surviving_res.append(r)
+
+        if dead_job_ids:
+            doc["active_reservations"] = surviving_res
+            # Any in-flight HTTP requests from a crashed process MUST become unresolved (never dropped as 0 tokens!)
+            surviving_inflight: list[dict[str, Any]] = []
+            for req in doc["in_flight_requests"]:
+                if str(req.get("job_id")) in dead_job_ids:
+                    unresolved_item = {
+                        **req,
+                        "status": "unresolved",
+                        "unresolved_at_utc": now_iso,
+                        "unresolved_reason": "owner_process_terminated_mid_request",
+                    }
+                    doc["unresolved_requests"].append(unresolved_item)
+                    changed = True
+                else:
+                    surviving_inflight.append(req)
+            doc["in_flight_requests"] = surviving_inflight
+
+        return changed
+
+    def _day_accounting(self, doc: dict[str, Any], day_key: str) -> dict[str, Any]:
+        """Compute authoritative daily accounting separating confirmed, reserved, unresolved, and available budgets."""
+        pol = doc["policy"]
+        day = self._day_bucket(doc, day_key)
+        base = doc["reconciled_telemetry_baselines"].get(day_key) or {}
+        baseline_reqs = int(base.get("imported_requests", 0))
+        baseline_toks = int(base.get("imported_tokens", 0))
+
+        confirmed_reqs = baseline_reqs + int(day.get("api_requests", 0))
+        confirmed_toks = baseline_toks + int(day.get("api_tokens", 0))
+
+        # Active job reservations for this day (or un-dated legacy reservations)
+        job_res_reqs = sum(
+            int(r.get("requests_reserved", 0))
+            for r in doc["active_reservations"]
+            if (r.get("day_utc") or day_key) == day_key
+        )
+        job_res_toks = sum(
+            int(r.get("tokens_reserved", 0))
+            for r in doc["active_reservations"]
+            if (r.get("day_utc") or day_key) == day_key
+        )
+        # Per-request in-flight reservations not already covered by a parent job reservation
+        active_job_ids = {str(r.get("job_id")) for r in doc["active_reservations"]}
+        standalone_inflight_reqs = sum(
+            1
+            for req in doc["in_flight_requests"]
+            if (req.get("day_utc") or day_key) == day_key and str(req.get("job_id")) not in active_job_ids
+        )
+        standalone_inflight_toks = sum(
+            int(req.get("reserved_tokens", 0))
+            for req in doc["in_flight_requests"]
+            if (req.get("day_utc") or day_key) == day_key and str(req.get("job_id")) not in active_job_ids
+        )
+        reserved_reqs = job_res_reqs + standalone_inflight_reqs
+        reserved_toks = job_res_toks + standalone_inflight_toks
+
+        unresolved_reqs = sum(
+            1 for u in doc["unresolved_requests"] if (u.get("day_utc") or day_key) == day_key
+        )
+        unresolved_toks = sum(
+            int(u.get("reserved_tokens", 0))
+            for u in doc["unresolved_requests"]
+            if (u.get("day_utc") or day_key) == day_key
+        )
+
+        req_limit = int(pol["daily_api_request_limit"])
+        tok_limit = int(pol["daily_token_limit"])
+        avail_reqs = max(0, req_limit - confirmed_reqs - reserved_reqs - unresolved_reqs)
+        avail_toks = max(0, tok_limit - confirmed_toks - reserved_toks - unresolved_toks)
+
+        return {
+            "date_utc": day_key,
+            "baseline_imported_requests": baseline_reqs,
+            "baseline_imported_tokens": baseline_toks,
+            "ledger_confirmed_requests": int(day.get("api_requests", 0)),
+            "ledger_confirmed_tokens": int(day.get("api_tokens", 0)),
+            "confirmed_requests": confirmed_reqs,
+            "confirmed_tokens": confirmed_toks,
+            "reserved_requests": reserved_reqs,
+            "reserved_tokens": reserved_toks,
+            "unresolved_requests": unresolved_reqs,
+            "unresolved_tokens": unresolved_toks,
+            "released_unused_tokens": int(day.get("released_unused_tokens", 0)),
+            "available_requests": avail_reqs,
+            "available_tokens": avail_toks,
+            "daily_api_request_limit": req_limit,
+            "daily_token_limit": tok_limit,
+            "budget_violation_count": int(day.get("budget_violation_count", 0)),
+        }
+
     def compute_storage_usage_bytes(self) -> int:
-        """Compute actual disk usage inside storage.root (bytes)."""
         total = 0
         for p in self.storage.root.rglob("*"):
             if p.is_file():
@@ -194,7 +434,7 @@ class SharedBudgetLedger:
 
     def update_policy(self, **kwargs: Any) -> dict[str, Any]:
         bounds: dict[str, tuple[int, int]] = {
-            "max_concurrent_experiments": (1, 1),  # single-worker invariant in V1.4
+            "max_concurrent_experiments": (1, 1),
             "max_queue_depth": (1, 100),
             "max_requests_per_job": (1, 20),
             "max_tokens_per_job": (500, 100000),
@@ -208,6 +448,7 @@ class SharedBudgetLedger:
         }
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
+            self._reconcile_historical_telemetry_unlocked(doc)
             for key, value in kwargs.items():
                 if value is None or key not in bounds:
                     continue
@@ -218,17 +459,41 @@ class SharedBudgetLedger:
             self._write_doc_unlocked(doc)
             return dict(doc["policy"])
 
+    # ------------------------------------------------------------------
+    # Emergency Stop (Preserves Confirmed Spend AND Unresolved Reservations!)
+    # ------------------------------------------------------------------
+
     def trigger_emergency_stop(self, reason: str = "Emergency stop activated by operator.") -> dict[str, Any]:
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
+            self._reconcile_historical_telemetry_unlocked(doc)
+            now_iso = datetime.now(timezone.utc).isoformat()
             doc["emergency_stop"] = True
             doc["emergency_stop_reason"] = str(reason)[:300]
-            doc["emergency_stop_at_utc"] = datetime.now(timezone.utc).isoformat()
+            doc["emergency_stop_at_utc"] = now_iso
+
+            # NEVER erase in-flight remote requests; transfer them to unresolved_requests for honest accounting!
+            if doc["in_flight_requests"]:
+                for req in doc["in_flight_requests"]:
+                    doc["unresolved_requests"].append(
+                        {
+                            **req,
+                            "status": "unresolved",
+                            "unresolved_at_utc": now_iso,
+                            "unresolved_reason": f"emergency_stop_mid_request: {str(reason)[:160]}",
+                        }
+                    )
+                doc["in_flight_requests"] = []
+
+            # Preserve job-level reservation audit trail cleanly: any external job reservation without
+            # individual in-flight entries still releases only its unused future budget, while confirmed &
+            # unresolved requests remain permanently preserved!
             doc["active_reservations"] = []
             self._write_doc_unlocked(doc)
             return doc
 
     def clear_emergency_stop(self) -> dict[str, Any]:
+        """Clear emergency stop ONLY; NEVER resets daily usage, NEVER erases unresolved spend, NEVER reactivates grants."""
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
             doc["emergency_stop"] = False
@@ -238,6 +503,10 @@ class SharedBudgetLedger:
             self._write_doc_unlocked(doc)
             return doc
 
+    # ------------------------------------------------------------------
+    # Atomic Global Concurrency Gate + Job Budget Reservation
+    # ------------------------------------------------------------------
+
     def reserve_job_budget(
         self,
         *,
@@ -246,10 +515,14 @@ class SharedBudgetLedger:
         requests_needed: int = 0,
         tokens_needed: int = 0,
         enforce_min_interval: bool = True,
+        owner_id: str | None = None,
+        record_process_identity: bool = True,
     ) -> ActiveReservation:
-        """Atomically verify emergency stop, storage quota, interval, consecutive failures, and daily budgets."""
+        """Atomically enforce emergency stop, GLOBAL CONCURRENCY (=1), storage quota, interval, failures, and daily budgets."""
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
+            self._reconcile_historical_telemetry_unlocked(doc)
+            self._reconcile_orphaned_unlocked(doc)
             pol = doc["policy"]
 
             if doc.get("emergency_stop"):
@@ -257,12 +530,22 @@ class SharedBudgetLedger:
                     f"Emergency stop is active: {doc.get('emergency_stop_reason') or 'operator halt'}."
                 )
 
-            if int(doc.get("consecutive_failures", 0)) >= int(pol["max_consecutive_failures"]):
-                raise BudgetLimitExceededError(
-                    f"Maximum consecutive failure threshold reached ({doc['consecutive_failures']}/{pol['max_consecutive_failures']}); manual review required."
+            # GLOBAL CONCURRENCY GATE: manual Lab + background worker + CLI share max_concurrent_experiments = 1!
+            active_res = doc["active_reservations"]
+            max_conc = int(pol["max_concurrent_experiments"])
+            if len(active_res) >= max_conc:
+                holder = active_res[0]
+                raise ConcurrencyLimitExceededError(
+                    f"Global concurrency limit reached ({len(active_res)}/{max_conc}): "
+                    f"active execution [{holder.get('source')}:{holder.get('job_id')}] is currently running."
                 )
 
-            # Storage quota check
+            if int(doc.get("consecutive_failures", 0)) >= int(pol["max_consecutive_failures"]):
+                raise BudgetLimitExceededError(
+                    f"Maximum consecutive failure threshold reached ({doc['consecutive_failures']}/"
+                    f"{pol['max_consecutive_failures']}); manual review required."
+                )
+
             used_bytes = self.compute_storage_usage_bytes()
             quota_bytes = int(pol["storage_quota_mb"]) * 1024 * 1024
             if used_bytes >= quota_bytes:
@@ -271,7 +554,6 @@ class SharedBudgetLedger:
                     f"Research storage quota reached ({used_mb} MB / {pol['storage_quota_mb']} MB)."
                 )
 
-            # Min interval check between background experiments
             if enforce_min_interval and int(pol["min_interval_between_experiments_seconds"]) > 0:
                 last_fin = doc.get("last_experiment_finished_utc")
                 if isinstance(last_fin, str) and last_fin:
@@ -287,14 +569,12 @@ class SharedBudgetLedger:
             today = self._today_utc()
             day = self._day_bucket(doc, today)
 
-            # Daily job limit (including active reservations)
-            active_res = doc["active_reservations"]
             if int(day["jobs_started"]) >= int(pol["daily_job_limit"]):
                 raise BudgetLimitExceededError(
                     f"Daily research-job limit reached ({day['jobs_started']}/{pol['daily_job_limit']})."
                 )
 
-            # Shared daily API request & token limits (including concurrent reservations!)
+            acct = self._day_accounting(doc, today)
             if requests_needed > 0 or tokens_needed > 0:
                 if requests_needed > int(pol["max_requests_per_job"]):
                     raise BudgetLimitExceededError(
@@ -304,17 +584,17 @@ class SharedBudgetLedger:
                     raise BudgetLimitExceededError(
                         f"Requested job token budget ({tokens_needed}) exceeds per-job cap ({pol['max_tokens_per_job']})."
                     )
-                reserved_reqs = sum(int(r.get("requests_reserved", 0)) for r in active_res)
-                reserved_toks = sum(int(r.get("tokens_reserved", 0)) for r in active_res)
-                if int(day["api_requests"]) + reserved_reqs + requests_needed > int(pol["daily_api_request_limit"]):
+                if requests_needed > acct["available_requests"]:
                     raise BudgetLimitExceededError(
-                        f"Shared daily API request budget insufficient ({day['api_requests']} used + "
-                        f"{reserved_reqs} reserved + {requests_needed} requested > {pol['daily_api_request_limit']})."
+                        f"Shared daily API request budget insufficient (confirmed={acct['confirmed_requests']}, "
+                        f"reserved={acct['reserved_requests']}, unresolved={acct['unresolved_requests']}, "
+                        f"requested={requests_needed}, limit={acct['daily_api_request_limit']})."
                     )
-                if int(day["api_tokens"]) + reserved_toks + tokens_needed > int(pol["daily_token_limit"]):
+                if tokens_needed > acct["available_tokens"]:
                     raise BudgetLimitExceededError(
-                        f"Shared daily API token budget insufficient ({day['api_tokens']} used + "
-                        f"{reserved_toks} reserved + {tokens_needed} requested > {pol['daily_token_limit']})."
+                        f"Shared daily API token budget insufficient (confirmed={acct['confirmed_tokens']}, "
+                        f"reserved={acct['reserved_tokens']}, unresolved={acct['unresolved_tokens']}, "
+                        f"requested={tokens_needed}, limit={acct['daily_token_limit']})."
                     )
 
             day["jobs_started"] = int(day["jobs_started"]) + 1
@@ -323,16 +603,177 @@ class SharedBudgetLedger:
             else:
                 day["manual_jobs"] = int(day["manual_jobs"]) + 1
 
+            hostname, pid, create_time = (
+                get_current_process_identity() if record_process_identity else (None, None, None)
+            )
             res = ActiveReservation(
                 reservation_id=f"res-{uuid.uuid4().hex[:10]}",
                 source=source,
                 job_id=job_id,
                 requests_reserved=max(0, int(requests_needed)),
                 tokens_reserved=max(0, int(tokens_needed)),
+                day_utc=today,
+                owner_id=owner_id,
+                hostname=hostname,
+                pid=pid,
+                process_create_time=create_time,
             )
             active_res.append(asdict(res))
             self._write_doc_unlocked(doc)
             return res
+
+    # ------------------------------------------------------------------
+    # Per-Request Atomic External Spend Tracking
+    # ------------------------------------------------------------------
+
+    def begin_external_request(
+        self,
+        *,
+        request_id: str,
+        job_id: str,
+        source: str,
+        reserved_tokens: int,
+        model: str,
+        grant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist per-request reservation BEFORE dispatching HTTP call (handles UTC midnight rollover safely)."""
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            self._reconcile_historical_telemetry_unlocked(doc)
+            self._reconcile_orphaned_unlocked(doc)
+            if doc.get("emergency_stop"):
+                raise EmergencyStopActiveError(
+                    f"Emergency stop is active: {doc.get('emergency_stop_reason') or 'operator halt'}."
+                )
+
+            today = self._today_utc()
+            acct = self._day_accounting(doc, today)
+            active_job_ids = {str(r.get("job_id")) for r in doc["active_reservations"]}
+
+            # If caller did NOT pre-reserve a job-level slot (standalone direct provider call), verify daily budget directly.
+            if str(job_id) not in active_job_ids:
+                if acct["available_requests"] < 1:
+                    raise BudgetLimitExceededError(
+                        f"Shared daily API request budget exhausted (confirmed={acct['confirmed_requests']}, "
+                        f"reserved={acct['reserved_requests']}, unresolved={acct['unresolved_requests']}, "
+                        f"limit={acct['daily_api_request_limit']})."
+                    )
+                if int(reserved_tokens) > acct["available_tokens"]:
+                    raise BudgetLimitExceededError(
+                        f"Shared daily API token budget insufficient for request reservation ({reserved_tokens} > "
+                        f"available {acct['available_tokens']})."
+                    )
+
+            entry = {
+                "request_id": str(request_id),
+                "job_id": str(job_id),
+                "grant_id": grant_id,
+                "source": source,
+                "model": model,
+                "day_utc": today,
+                "reserved_tokens": max(0, int(reserved_tokens)),
+                "dispatched_at_utc": datetime.now(timezone.utc).isoformat(),
+                "status": "in_flight",
+            }
+            doc["in_flight_requests"].append(entry)
+            self._write_doc_unlocked(doc)
+            return entry
+
+    def reconcile_external_request(
+        self,
+        *,
+        request_id: str,
+        confirmed_tokens: int,
+        succeeded: bool = True,
+        http_status: int | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile a dispatched external request with authoritative provider usage (idempotent by request_id)."""
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            self._reconcile_historical_telemetry_unlocked(doc)
+            inflight = next((r for r in doc["in_flight_requests"] if r.get("request_id") == request_id), None)
+            if inflight is None:
+                return {"reconciled": False, "reason": "request_id_not_in_flight"}
+
+            doc["in_flight_requests"] = [r for r in doc["in_flight_requests"] if r.get("request_id") != request_id]
+            day_key = str(inflight.get("day_utc") or self._today_utc())
+            day = self._day_bucket(doc, day_key)
+            if request_id in day["confirmed_request_ids"]:
+                self._write_doc_unlocked(doc)
+                return {"reconciled": False, "reason": "duplicate_reconciliation_ignored"}
+
+            reserved = int(inflight.get("reserved_tokens", 0))
+            actual = max(0, int(confirmed_tokens))
+            day["api_requests"] = int(day["api_requests"]) + 1
+            day["api_tokens"] = int(day["api_tokens"]) + actual
+            day["confirmed_request_ids"].append(request_id)
+
+            released = max(0, reserved - actual)
+            day["released_unused_tokens"] = int(day.get("released_unused_tokens", 0)) + released
+
+            overshoot = actual > reserved > 0
+            if overshoot:
+                day["budget_violation_count"] = int(day.get("budget_violation_count", 0)) + 1
+                doc["budget_violations"].append(
+                    {
+                        "request_id": request_id,
+                        "job_id": inflight.get("job_id"),
+                        "day_utc": day_key,
+                        "reserved_tokens": reserved,
+                        "confirmed_tokens": actual,
+                        "overshoot_tokens": actual - reserved,
+                        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+
+            # Decrement remaining parent job reservation by 1 request and reserved/actual tokens
+            parent_job = str(inflight.get("job_id"))
+            for res in doc["active_reservations"]:
+                if str(res.get("job_id")) == parent_job:
+                    res["requests_reserved"] = max(0, int(res.get("requests_reserved", 0)) - 1)
+                    res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - max(reserved, actual))
+                    break
+
+            self._write_doc_unlocked(doc)
+            return {
+                "reconciled": True,
+                "day_utc": day_key,
+                "confirmed_tokens": actual,
+                "released_unused_tokens": released,
+                "budget_overshoot": overshoot,
+                "http_status": http_status,
+                "succeeded": succeeded,
+            }
+
+    def mark_request_unresolved(self, *, request_id: str, reason: str) -> dict[str, Any]:
+        """Move an interrupted/timed-out request into unresolved potential spend (NEVER assumed 0 tokens!)."""
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            self._reconcile_historical_telemetry_unlocked(doc)
+            inflight = next((r for r in doc["in_flight_requests"] if r.get("request_id") == request_id), None)
+            if inflight is None:
+                return {"moved_to_unresolved": False}
+
+            doc["in_flight_requests"] = [r for r in doc["in_flight_requests"] if r.get("request_id") != request_id]
+            unresolved_item = {
+                **inflight,
+                "status": "unresolved",
+                "unresolved_at_utc": datetime.now(timezone.utc).isoformat(),
+                "unresolved_reason": str(reason)[:240],
+            }
+            doc["unresolved_requests"].append(unresolved_item)
+
+            # Decrement parent job reservation so it isn't double-counted alongside unresolved_requests
+            parent_job = str(inflight.get("job_id"))
+            reserved = int(inflight.get("reserved_tokens", 0))
+            for res in doc["active_reservations"]:
+                if str(res.get("job_id")) == parent_job:
+                    res["requests_reserved"] = max(0, int(res.get("requests_reserved", 0)) - 1)
+                    res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - reserved)
+                    break
+
+            self._write_doc_unlocked(doc)
+            return {"moved_to_unresolved": True, "request_id": request_id, "reserved_tokens": reserved}
 
     def commit_job_outcome(
         self,
@@ -341,21 +782,36 @@ class SharedBudgetLedger:
         succeeded: bool,
         actual_requests: int = 0,
         actual_tokens: int = 0,
+        requests_already_reconciled_per_call: bool = False,
         record_failure_streak: bool = True,
     ) -> dict[str, Any]:
-        """Release any active reservation and commit authoritative job & API usage totals atomically."""
+        """Release unused job-level reservation and commit authoritative job & API usage totals atomically."""
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
-            today = self._today_utc()
-            day = self._day_bucket(doc, today)
+            self._reconcile_historical_telemetry_unlocked(doc)
+
+            parent_res = next(
+                (r for r in doc["active_reservations"] if reservation_id and r.get("reservation_id") == reservation_id),
+                None,
+            )
+            day_key = str((parent_res or {}).get("day_utc") or self._today_utc())
+            day = self._day_bucket(doc, day_key)
 
             if reservation_id:
                 doc["active_reservations"] = [
                     r for r in doc["active_reservations"] if r.get("reservation_id") != reservation_id
                 ]
 
-            day["api_requests"] = int(day["api_requests"]) + max(0, int(actual_requests))
-            day["api_tokens"] = int(day["api_tokens"]) + max(0, int(actual_tokens))
+            if not requests_already_reconciled_per_call:
+                day["api_requests"] = int(day["api_requests"]) + max(0, int(actual_requests))
+                day["api_tokens"] = int(day["api_tokens"]) + max(0, int(actual_tokens))
+                if parent_res is not None:
+                    unused = max(0, int(parent_res.get("tokens_reserved", 0)) - max(0, int(actual_tokens)))
+                    day["released_unused_tokens"] = int(day.get("released_unused_tokens", 0)) + unused
+            elif parent_res is not None:
+                # Remaining tokens on parent reservation were never dispatched -> record as released unused
+                unused = max(0, int(parent_res.get("tokens_reserved", 0)))
+                day["released_unused_tokens"] = int(day.get("released_unused_tokens", 0)) + unused
 
             if succeeded:
                 day["jobs_completed"] = int(day["jobs_completed"]) + 1
@@ -370,24 +826,78 @@ class SharedBudgetLedger:
             return doc
 
     def snapshot(self) -> dict[str, Any]:
-        doc = self._read_doc_unlocked()
+        try:
+            with self._exclusive_lock():
+                doc = self._read_doc_unlocked()
+                changed = self._reconcile_historical_telemetry_unlocked(doc)
+                if self._reconcile_orphaned_unlocked(doc):
+                    changed = True
+                if changed:
+                    self._write_doc_unlocked(doc)
+        except CorruptedBudgetLedgerError as exc:
+            return {
+                "healthy": False,
+                "corrupted": True,
+                "error": str(exc),
+                "emergency_stop": True,
+                "emergency_stop_reason": f"Fail-closed: {exc}",
+            }
+
         today = self._today_utc()
         day = self._day_bucket(doc, today)
+        acct = self._day_accounting(doc, today)
         used_bytes = self.compute_storage_usage_bytes()
         quota_mb = int(doc["policy"]["storage_quota_mb"])
         return {
+            "healthy": True,
+            "corrupted": False,
             "policy": doc["policy"],
             "emergency_stop": bool(doc.get("emergency_stop", False)),
             "emergency_stop_reason": doc.get("emergency_stop_reason"),
             "emergency_stop_at_utc": doc.get("emergency_stop_at_utc"),
             "consecutive_failures": int(doc.get("consecutive_failures", 0)),
             "last_experiment_finished_utc": doc.get("last_experiment_finished_utc"),
-            "active_reservations_count": len(doc.get("active_reservations", [])),
-            "reserved_requests": sum(int(r.get("requests_reserved", 0)) for r in doc.get("active_reservations", [])),
-            "reserved_tokens": sum(int(r.get("tokens_reserved", 0)) for r in doc.get("active_reservations", [])),
+            "global_concurrency": {
+                "max_concurrent_experiments": int(doc["policy"]["max_concurrent_experiments"]),
+                "active_executions_count": len(doc["active_reservations"]),
+                "locked": len(doc["active_reservations"]) >= int(doc["policy"]["max_concurrent_experiments"]),
+                "active_executions": [
+                    {
+                        "source": r.get("source"),
+                        "job_id": r.get("job_id"),
+                        "pid": r.get("pid"),
+                        "created_at_utc": r.get("created_at_utc"),
+                    }
+                    for r in doc["active_reservations"]
+                ],
+            },
+            "active_reservations_count": len(doc["active_reservations"]),
+            "in_flight_requests_count": len(doc["in_flight_requests"]),
+            "unresolved_requests_count": len(doc["unresolved_requests"]),
+            "unresolved_requests": doc["unresolved_requests"][-10:],
+            "reserved_requests": acct["reserved_requests"],
+            "reserved_tokens": acct["reserved_tokens"],
+            "accounting": acct,
+            "reconciled_telemetry_baselines": doc["reconciled_telemetry_baselines"],
+            "budget_violations": doc["budget_violations"][-10:],
             "today": {
                 "date_utc": today,
-                **day,
+                "jobs_started": day["jobs_started"],
+                "jobs_completed": day["jobs_completed"],
+                "jobs_failed": day["jobs_failed"],
+                "manual_jobs": day["manual_jobs"],
+                "background_jobs": day["background_jobs"],
+                "api_requests": acct["confirmed_requests"],
+                "api_tokens": acct["confirmed_tokens"],
+                "confirmed_requests": acct["confirmed_requests"],
+                "confirmed_tokens": acct["confirmed_tokens"],
+                "reserved_requests": acct["reserved_requests"],
+                "reserved_tokens": acct["reserved_tokens"],
+                "unresolved_requests": acct["unresolved_requests"],
+                "unresolved_tokens": acct["unresolved_tokens"],
+                "released_unused_tokens": acct["released_unused_tokens"],
+                "available_requests": acct["available_requests"],
+                "available_tokens": acct["available_tokens"],
             },
             "storage": {
                 "used_bytes": used_bytes,

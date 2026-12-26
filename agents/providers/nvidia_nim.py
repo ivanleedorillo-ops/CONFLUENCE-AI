@@ -18,6 +18,7 @@ import re
 import socket
 import ssl
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,8 +28,15 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from engine.storage import ResearchStorage
+from agents.budget_ledger import (
+    BudgetLimitExceededError,
+    CorruptedBudgetLedgerError,
+    EmergencyStopActiveError,
+    SharedBudgetLedger,
+)
+from agents.external_grants import ExternalGrantError, ExternalGrantStore
 from agents.schemas import AgentExecutionOutcome
+from engine.storage import ResearchStorage
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -536,11 +544,27 @@ class NvidiaNimProvider:
         http_client: httpx.Client | None = None,
         storage: ResearchStorage | None = None,
         rng_seed: int = 42,
+        budget_ledger: SharedBudgetLedger | None = None,
+        budget_job_id: str | None = None,
+        budget_source: str = "manual_lab",
+        grant_store: ExternalGrantStore | None = None,
+        grant_id: str | None = None,
+        grant_job_id: str | None = None,
+        grant_config_fingerprint: str | None = None,
+        grant_dataset_sha256: str | None = None,
     ) -> None:
         self.config = config or NvidiaNimConfig.from_env(allow_external_transmission=False)
         self._client = http_client
         self._storage = storage
         self._rng = random.Random(rng_seed)
+        self._budget_ledger = budget_ledger
+        self._budget_job_id = budget_job_id
+        self._budget_source = budget_source
+        self._grant_store = grant_store
+        self._grant_id = grant_id
+        self._grant_job_id = grant_job_id
+        self._grant_config_fingerprint = grant_config_fingerprint
+        self._grant_dataset_sha256 = grant_dataset_sha256
         self._last_request_monotonic: float = 0.0
         self._cycle_deadline_monotonic: float | None = (
             time.monotonic() + float(self.config.experiment_deadline_seconds)
@@ -705,29 +729,37 @@ class NvidiaNimProvider:
         user_prompt: str,
         requested_max_tokens: int,
         min_completion_tokens: int | None = None,
+        model: str | None = None,
     ) -> tuple[int, int, int]:
-        """Hard pre-call token-budget reservation.
+        """Hard pre-call token-budget reservation with fail-closed ledger, emergency-stop, and grant enforcement.
 
         Returns (est_prompt_tokens, effective_max_tokens, reserved_total_tokens) guaranteed <= remaining budget.
-        Raises ProviderBudgetExhaustedError before making any HTTP call when insufficient budget remains.
+        Raises CorruptedBudgetLedgerError / EmergencyStopActiveError / ExternalGrantError / ProviderBudgetExhaustedError
+        before making any HTTP call when safety gates or budgets forbid execution.
         """
         if self.budget.budget_violation_detected:
             raise ProviderBudgetExhaustedError(
                 "Subsequent NVIDIA NIM calls halted after prior provider usage exceeded reserved token budget."
             )
-        if self._storage is not None:
+
+        active_ledger = self._budget_ledger
+        if active_ledger is None and self._storage is not None:
             ledger_path = self._storage.resolve_safe_path(Path("checkpoints/shared_budget_ledger.json"))
             if ledger_path.is_file():
-                try:
-                    ledger_doc = json.loads(ledger_path.read_text(encoding="utf-8"))
-                    if bool(ledger_doc.get("emergency_stop", False)):
-                        raise ProviderBudgetExhaustedError(
-                            f"Emergency stop is active: {ledger_doc.get('emergency_stop_reason') or 'operator halt'}."
-                        )
-                except ProviderBudgetExhaustedError:
-                    raise
-                except Exception:  # noqa: BLE001
-                    pass
+                active_ledger = SharedBudgetLedger(self._storage)
+
+        ledger_snap: dict[str, Any] | None = None
+        if active_ledger is not None:
+            ledger_snap = active_ledger.snapshot()
+            if ledger_snap.get("corrupted"):
+                raise CorruptedBudgetLedgerError(
+                    str(ledger_snap.get("error") or "Shared budget ledger is corrupted; failing closed.")
+                )
+            if ledger_snap.get("emergency_stop"):
+                raise EmergencyStopActiveError(
+                    f"Emergency stop is active: {ledger_snap.get('emergency_stop_reason') or 'operator halt'}."
+                )
+
         if self.budget.requests_used >= self.budget.max_requests_per_cycle:
             raise ProviderBudgetExhaustedError(
                 f"Cycle API request budget exhausted ({self.budget.requests_used}/{self.budget.max_requests_per_cycle})."
@@ -738,18 +770,59 @@ class NvidiaNimProvider:
             )
 
         daily_reqs, daily_tokens = self._read_daily_totals()
-        if daily_reqs >= self.budget.daily_request_budget:
-            raise ProviderBudgetExhaustedError(
-                f"Daily API request budget exhausted ({daily_reqs}/{self.budget.daily_request_budget})."
+        remaining_daily = self.budget.daily_token_budget - daily_tokens
+        if ledger_snap is not None and ledger_snap.get("healthy"):
+            acct = ledger_snap["accounting"]
+            daily_reqs = max(daily_reqs, int(acct["confirmed_requests"]) + int(acct["unresolved_requests"]))
+            daily_tokens = max(daily_tokens, int(acct["confirmed_tokens"]) + int(acct["unresolved_tokens"]))
+            ledger_daily_req_limit = min(self.budget.daily_request_budget, int(acct["daily_api_request_limit"]))
+            ledger_daily_tok_limit = min(self.budget.daily_token_budget, int(acct["daily_token_limit"]))
+            if daily_reqs >= ledger_daily_req_limit:
+                raise ProviderBudgetExhaustedError(
+                    f"Daily API request budget exhausted ({daily_reqs}/{ledger_daily_req_limit}, "
+                    f"unresolved={acct['unresolved_requests']})."
+                )
+            if daily_tokens >= ledger_daily_tok_limit:
+                raise ProviderBudgetExhaustedError(
+                    f"Daily token budget exhausted ({daily_tokens}/{ledger_daily_tok_limit}, "
+                    f"unresolved={acct['unresolved_tokens']})."
+                )
+            remaining_daily = min(
+                self.budget.daily_token_budget - daily_tokens,
+                ledger_daily_tok_limit - daily_tokens,
             )
-        if daily_tokens >= self.budget.daily_token_budget:
-            raise ProviderBudgetExhaustedError(
-                f"Daily token budget exhausted ({daily_tokens}/{self.budget.daily_token_budget})."
-            )
+        else:
+            if daily_reqs >= self.budget.daily_request_budget:
+                raise ProviderBudgetExhaustedError(
+                    f"Daily API request budget exhausted ({daily_reqs}/{self.budget.daily_request_budget})."
+                )
+            if daily_tokens >= self.budget.daily_token_budget:
+                raise ProviderBudgetExhaustedError(
+                    f"Daily token budget exhausted ({daily_tokens}/{self.budget.daily_token_budget})."
+                )
+            remaining_daily = self.budget.daily_token_budget - daily_tokens
 
         remaining_cycle = self.budget.token_budget_per_cycle - self.budget.tokens_used
-        remaining_daily = self.budget.daily_token_budget - daily_tokens
         remaining = min(remaining_cycle, remaining_daily)
+
+        # If a single-job external grant is bound, also bound completion allowance by remaining grant tokens
+        # and strictly validate the grant immediately before dispatching ANY external request (Checkpoint 5).
+        target_model = (model or self.config.model).strip()
+        if self._grant_store is not None or self._grant_id is not None:
+            if self._grant_store is None:
+                raise ExternalGrantError("grant_id configured without ExternalGrantStore; failing closed.")
+            grant_pre = self._grant_store.validate_grant(
+                grant_id=self._grant_id,
+                job_id=self._grant_job_id or self._budget_job_id or "",
+                config_fingerprint=self._grant_config_fingerprint or "",
+                model=target_model,
+                dataset_sha256=self._grant_dataset_sha256,
+                provider="nvidia_nim",
+                require_remaining_requests=1,
+                require_remaining_tokens=1,
+            )
+            grant_remaining_tokens = max(0, grant_pre.max_tokens - grant_pre.consumed_tokens)
+            remaining = min(remaining, grant_remaining_tokens)
 
         est_prompt = estimate_prompt_tokens(system_prompt, user_prompt)
         min_comp = min(
@@ -758,6 +831,8 @@ class NvidiaNimProvider:
         )
         available_for_completion = remaining - est_prompt
         if available_for_completion < min_comp:
+            if self._grant_store is not None and self._grant_id is not None:
+                self._grant_store.revoke_grant(self._grant_id, reason="grant_or_cycle_token_budget_exhausted")
             raise ProviderBudgetExhaustedError(
                 f"Insufficient remaining token budget ({remaining} remaining; need >= {est_prompt} est. prompt + "
                 f"{min_comp} min completion tokens = {est_prompt + min_comp})."
@@ -765,6 +840,19 @@ class NvidiaNimProvider:
 
         effective_max_tokens = min(int(requested_max_tokens), int(available_for_completion))
         reserved_total = est_prompt + effective_max_tokens
+
+        if self._grant_store is not None and self._grant_id is not None:
+            self._grant_store.validate_grant(
+                grant_id=self._grant_id,
+                job_id=self._grant_job_id or self._budget_job_id or "",
+                config_fingerprint=self._grant_config_fingerprint or "",
+                model=target_model,
+                dataset_sha256=self._grant_dataset_sha256,
+                provider="nvidia_nim",
+                require_remaining_requests=1,
+                require_remaining_tokens=reserved_total,
+            )
+
         self.budget.reserved_tokens_last_call = reserved_total
         self.budget.effective_max_tokens_last_call = effective_max_tokens
         return est_prompt, effective_max_tokens, reserved_total
@@ -789,6 +877,7 @@ class NvidiaNimProvider:
             user_prompt=user_prompt,
             requested_max_tokens=max_tokens,
             min_completion_tokens=min_completion_tokens,
+            model=model,
         )
 
         remaining_deadline = self.remaining_deadline_seconds()
@@ -854,6 +943,67 @@ class NvidiaNimProvider:
 
         try:
             for attempt in range(attempts):
+                if attempt > 0 and self._grant_store is not None and self._grant_id is not None:
+                    self._grant_store.validate_grant(
+                        grant_id=self._grant_id,
+                        job_id=self._grant_job_id or self._budget_job_id or "",
+                        config_fingerprint=self._grant_config_fingerprint or "",
+                        model=model,
+                        dataset_sha256=self._grant_dataset_sha256,
+                        provider="nvidia_nim",
+                        require_remaining_requests=1,
+                        require_remaining_tokens=reserved_total,
+                    )
+
+                request_id = f"req-{uuid.uuid4().hex[:12]}"
+                ledger_request_open = False
+                if self._budget_ledger is not None:
+                    self._budget_ledger.begin_external_request(
+                        request_id=request_id,
+                        job_id=self._budget_job_id or self._grant_job_id or "direct",
+                        source=self._budget_source,
+                        reserved_tokens=reserved_total,
+                        model=model,
+                        grant_id=self._grant_id,
+                    )
+                    ledger_request_open = True
+
+                def _reconcile_dispatched(
+                    confirmed_tokens: int,
+                    *,
+                    succeeded: bool,
+                    http_status: int | None,
+                ) -> None:
+                    nonlocal ledger_request_open
+                    if ledger_request_open and self._budget_ledger is not None:
+                        self._budget_ledger.reconcile_external_request(
+                            request_id=request_id,
+                            confirmed_tokens=confirmed_tokens,
+                            succeeded=succeeded,
+                            http_status=http_status,
+                        )
+                        ledger_request_open = False
+                    if self._grant_store is not None and self._grant_id is not None:
+                        self._grant_store.record_consumption(
+                            self._grant_id,
+                            requests_delta=1,
+                            tokens_delta=confirmed_tokens,
+                        )
+
+                def _mark_dispatched_unresolved(reason: str) -> None:
+                    nonlocal ledger_request_open
+                    if ledger_request_open and self._budget_ledger is not None:
+                        self._budget_ledger.mark_request_unresolved(
+                            request_id=request_id,
+                            reason=reason,
+                        )
+                        ledger_request_open = False
+                    if self._grant_store is not None and self._grant_id is not None:
+                        self._grant_store.revoke_grant(
+                            self._grant_id,
+                            reason=f"interrupted_after_dispatch:{reason[:120]}",
+                        )
+
                 t0 = time.monotonic()
                 try:
                     self._last_request_monotonic = t0
@@ -866,6 +1016,7 @@ class NvidiaNimProvider:
                     if resp.status_code == 429:
                         provider_err = extract_safe_provider_error(resp)
                         self.budget.rate_limit_hits += 1
+                        _reconcile_dispatched(0, succeeded=False, http_status=429)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
@@ -900,6 +1051,7 @@ class NvidiaNimProvider:
                     if resp.status_code in (401, 403):
                         provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
+                        _reconcile_dispatched(0, succeeded=False, http_status=resp.status_code)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
@@ -922,6 +1074,7 @@ class NvidiaNimProvider:
                     if resp.status_code == 410:
                         provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
+                        _reconcile_dispatched(0, succeeded=False, http_status=410)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
@@ -944,6 +1097,7 @@ class NvidiaNimProvider:
                     if resp.status_code == 404:
                         provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
+                        _reconcile_dispatched(0, succeeded=False, http_status=404)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
@@ -966,6 +1120,7 @@ class NvidiaNimProvider:
                     if 400 <= resp.status_code < 500:
                         provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
+                        _reconcile_dispatched(0, succeeded=False, http_status=resp.status_code)
                         err_blob = json.dumps(provider_err or {}).lower()
                         if any(tok in err_blob for tok in ("chat_template_kwargs", "enable_thinking", "reasoning_budget")):
                             category = "unsupported_reasoning_parameter"
@@ -993,6 +1148,7 @@ class NvidiaNimProvider:
                     if resp.status_code >= 500:
                         provider_err = extract_safe_provider_error(resp)
                         self.budget.provider_errors += 1
+                        _reconcile_dispatched(0, succeeded=False, http_status=resp.status_code)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
@@ -1023,6 +1179,7 @@ class NvidiaNimProvider:
                     choices = body.get("choices")
                     if not isinstance(choices, list) or not choices:
                         self.budget.provider_errors += 1
+                        _reconcile_dispatched(0, succeeded=False, http_status=resp.status_code)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
@@ -1067,6 +1224,12 @@ class NvidiaNimProvider:
                     self.budget.completion_tokens_used += c_tok
                     self.budget.tokens_used += t_tok
 
+                    _reconcile_dispatched(
+                        t_tok,
+                        succeeded=(finish_reason != "length" and bool(content.strip())),
+                        http_status=resp.status_code,
+                    )
+
                     exceeded_res = (t_tok > reserved_total) or (self.budget.tokens_used > self.budget.token_budget_per_cycle)
                     if exceeded_res:
                         self.budget.budget_violation_detected = True
@@ -1075,6 +1238,11 @@ class NvidiaNimProvider:
                             f"exceeding reserved allowance {reserved_total} (cycle total "
                             f"{self.budget.tokens_used}/{self.budget.token_budget_per_cycle}); subsequent NVIDIA calls halted."
                         )
+                        if self._grant_store is not None and self._grant_id is not None:
+                            self._grant_store.revoke_grant(
+                                self._grant_id,
+                                reason="budget_exhausted_provider_overshoot",
+                            )
 
                     self._record_daily_telemetry(
                         requests_delta=1,
@@ -1130,6 +1298,8 @@ class NvidiaNimProvider:
                     last_stage, last_category = _classify_transport_error(exc)
                     if last_category == "timeout":
                         self.budget.timeout_count += 1
+                    # Ambiguous remote outcome after dispatch -> NEVER assume 0 tokens; move to unresolved spend!
+                    _mark_dispatched_unresolved(f"{last_category}:{last_stage}")
                     self._record_daily_telemetry(
                         requests_delta=1,
                         tokens_delta=0,
@@ -1161,6 +1331,10 @@ class NvidiaNimProvider:
                         http_status=None,
                         latency_ms=latency_ms,
                     ) from exc
+                except BaseException as exc:
+                    if ledger_request_open:
+                        _mark_dispatched_unresolved(f"interrupted:{type(exc).__name__}")
+                    raise
         finally:
             if own_client:
                 client.close()
@@ -1711,6 +1885,13 @@ class NvidiaNimProvider:
                 completion_tokens=u_rec.completion_tokens if u_rec is not None else 0,
                 tokens_used=u_rec.total_tokens if u_rec is not None else 0,
             )
+        except (
+            ExternalTransmissionBlockedError,
+            ExternalGrantError,
+            CorruptedBudgetLedgerError,
+            EmergencyStopActiveError,
+        ):
+            raise
         except (PermissionError, RuntimeError, httpx.HTTPError) as exc:
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
             _, err_cat = _classify_transport_error(exc)

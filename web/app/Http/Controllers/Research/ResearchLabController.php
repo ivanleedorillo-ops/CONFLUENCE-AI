@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Research;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\RunBackgroundWorkerTickJob;
 use App\Jobs\RunLabExperimentJob;
 use App\Models\Experiment;
 use App\Models\MarketDataset;
@@ -312,6 +313,8 @@ class ResearchLabController extends Controller
     {
         $validated = $request->validate([
             'action' => ['required', 'string', 'in:enable,pause,resume,stop,shutdown,emergency_stop,clear_emergency_stop,tick,recover'],
+            'execution_mode' => ['sometimes', 'string', 'in:sync,async'],
+            'grant_id' => ['nullable', 'string', 'max:64'],
             'max_experiments' => ['sometimes', 'integer', 'min:1', 'max:50'],
             'max_requests' => ['sometimes', 'integer', 'min:1', 'max:20'],
             'daily_budget' => ['sometimes', 'integer', 'min:1', 'max:1000'],
@@ -326,7 +329,19 @@ class ResearchLabController extends Controller
 
         try {
             if ($validated['action'] === 'tick') {
-                $res = $this->engineBridge->workerTick();
+                $grantId = isset($validated['grant_id']) && trim((string) $validated['grant_id']) !== ''
+                    ? trim((string) $validated['grant_id'])
+                    : null;
+                if (($validated['execution_mode'] ?? 'sync') === 'async') {
+                    RunBackgroundWorkerTickJob::dispatch($grantId);
+
+                    return back()->with('flash', [
+                        'type' => 'success',
+                        'message' => 'Background worker tick queued asynchronously (tries=1, timeout=780s).',
+                    ]);
+                }
+
+                $res = $this->engineBridge->workerTick($grantId);
                 $msg = ($res['processed'] ?? false)
                     ? "Background worker processed job {$res['job_id']} ({$res['status']})."
                     : 'Worker tick skipped: '.($res['reason'] ?? 'idle');

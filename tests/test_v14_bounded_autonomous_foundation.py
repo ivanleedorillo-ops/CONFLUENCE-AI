@@ -16,6 +16,7 @@ import pytest
 
 from agents.budget_ledger import (
     BudgetLimitExceededError,
+    ConcurrencyLimitExceededError,
     EmergencyStopActiveError,
     SharedBudgetLedger,
 )
@@ -463,18 +464,22 @@ def test_shared_budget_ledger_enforces_concurrent_reservations_and_quotas(tmp_pa
     )
 
     r1 = ledger.reserve_job_budget(source="manual_lab", job_id="m1", requests_needed=5, tokens_needed=12000)
-    # Only 3 requests & 8,000 tokens remain unreserved -> second 5-request job MUST be blocked!
+    # V1.4.1 Global Concurrency Gate (=1): overlapping background job MUST be blocked while manual run holds the slot!
+    with pytest.raises(ConcurrencyLimitExceededError, match="Global concurrency limit reached"):
+        ledger.reserve_job_budget(source="background_worker", job_id="w1", requests_needed=5, tokens_needed=8000)
+
+    # Commit 4 confirmed reqs / 10,000 tokens -> only 4 reqs & 10,000 tokens remain -> 5-request job MUST hit budget limit!
+    ledger.commit_job_outcome(reservation_id=r1.reservation_id, succeeded=True, actual_requests=4, actual_tokens=10000)
     with pytest.raises(BudgetLimitExceededError, match="Shared daily API request budget"):
         ledger.reserve_job_budget(source="background_worker", job_id="w1", requests_needed=5, tokens_needed=8000)
 
-    # Commit actual usage of 3 reqs / 6,000 tokens -> frees remaining 5 reqs / 14,000 tokens!
-    ledger.commit_job_outcome(reservation_id=r1.reservation_id, succeeded=True, actual_requests=3, actual_tokens=6000)
-    r2 = ledger.reserve_job_budget(source="background_worker", job_id="w2", requests_needed=5, tokens_needed=12000)
-    ledger.commit_job_outcome(reservation_id=r2.reservation_id, succeeded=True, actual_requests=5, actual_tokens=10000)
+    # A 4-request / 8,000-token job fits remaining daily cap and commits cleanly to 8 reqs / 18,000 tokens!
+    r2 = ledger.reserve_job_budget(source="background_worker", job_id="w2", requests_needed=4, tokens_needed=8000)
+    ledger.commit_job_outcome(reservation_id=r2.reservation_id, succeeded=True, actual_requests=4, actual_tokens=8000)
 
     snap = ledger.snapshot()
     assert snap["today"]["api_requests"] == 8
-    assert snap["today"]["api_tokens"] == 16000
+    assert snap["today"]["api_tokens"] == 18000
     assert snap["today"]["manual_jobs"] == 1
     assert snap["today"]["background_jobs"] == 1
 

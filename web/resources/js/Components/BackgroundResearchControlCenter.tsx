@@ -50,13 +50,21 @@ export function BackgroundResearchControlCenter({
     const worker = labState.worker;
     const wState = worker.state;
     const lock = worker.lock;
+    const extAuth = worker.external_authorization;
+    const activeGrant = extAuth?.active_grant ?? null;
+    const recentGrants = extAuth?.recent_grants ?? [];
     const budget = worker.budget;
+    const accounting = budget?.accounting;
+    const globalConc = budget?.global_concurrency;
+    const unresolvedReqs = budget?.unresolved_requests ?? [];
     const memGrowth = worker.memory_growth;
     const failureCats = worker.failure_categories ?? {};
     const recentFindings = worker.recent_findings ?? [];
     const recentProposals = worker.recent_proposals ?? [];
     const holdoutWarnings = worker.holdout_integrity_warnings ?? [];
+    const ledgerCorrupted = Boolean(budget?.corrupted);
     const emergencyActive = Boolean(wState.emergency_stop || budget?.emergency_stop);
+    const interruptedCount = worker.counts_by_status?.interrupted ?? wState.interrupted_job_count ?? 0;
 
     const runAction = (
         action:
@@ -68,13 +76,15 @@ export function BackgroundResearchControlCenter({
             | 'emergency_stop'
             | 'clear_emergency_stop'
             | 'tick'
-            | 'recover'
+            | 'recover',
+        executionMode?: 'sync' | 'async'
     ) => {
-        setBusy(action);
+        setBusy(executionMode ? `${action}-${executionMode}` : action);
         router.post(
             '/research/worker/control',
             {
                 action,
+                execution_mode: executionMode,
                 reason: action === 'emergency_stop' ? 'Operator emergency stop via Background Research Control Center.' : undefined,
             },
             { preserveScroll: true, onFinish: () => setBusy(null) }
@@ -124,11 +134,11 @@ export function BackgroundResearchControlCenter({
             <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
                     <p className="text-xs font-semibold uppercase tracking-widest text-cyan-400">
-                        V1.4 Bounded Autonomous Research Foundation
+                        V1.4.1 Hardened Autonomous Research Foundation
                     </p>
                     <h1 className="text-2xl font-bold">Background Research Control Center</h1>
                     <p className="mt-1 text-sm text-slate-400 max-w-3xl">
-                        Bounded, crash-recoverable local research orchestration. Disabled by default; external NVIDIA background execution requires separate explicit authorization. Broker order execution is permanently prohibited.
+                        Active-process-locked, crash-recoverable local research orchestration. Disabled by default; external NVIDIA background execution requires a single-job scoped authorization grant. Broker order execution is permanently prohibited.
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -145,18 +155,43 @@ export function BackgroundResearchControlCenter({
                     >
                         Worker: {emergencyActive ? 'EMERGENCY STOPPED' : wState.status}
                     </span>
-                    <span className="rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-xs font-mono text-slate-300">
-                        External NVIDIA BG: {wState.allow_external_provider ? 'OPTED IN' : 'DISABLED (DEFAULT)'}
+                    <span
+                        className={`rounded-full border px-3 py-1 text-xs font-mono ${
+                            activeGrant
+                                ? 'border-amber-700 bg-amber-950 text-amber-200'
+                                : 'border-slate-700 bg-slate-900 text-slate-300'
+                        }`}
+                    >
+                        External Grant: {activeGrant ? `SCOPED (${activeGrant.authorized_job_id})` : 'NONE ACTIVE (DEFAULT)'}
+                    </span>
+                    <span
+                        className={`rounded-full border px-3 py-1 text-xs font-mono ${
+                            globalConc?.locked
+                                ? 'border-cyan-700 bg-cyan-950 text-cyan-200'
+                                : 'border-slate-700 bg-slate-900 text-slate-300'
+                        }`}
+                    >
+                        Global Lock: {globalConc?.locked ? `OCCUPIED (${globalConc.active_executions_count}/1)` : 'FREE (0/1)'}
                     </span>
                 </div>
             </div>
 
-            {emergencyActive && (
+            {ledgerCorrupted && (
+                <div className="rounded-xl border border-rose-600 bg-rose-950/80 p-4 text-xs text-rose-100">
+                    <div className="font-semibold uppercase tracking-wide">Fail-Closed Budget Ledger Alert</div>
+                    <p className="mt-1">{budget?.error ?? 'Shared budget ledger is unreadable; all external execution is blocked until resolved.'}</p>
+                </div>
+            )}
+
+            {emergencyActive && !ledgerCorrupted && (
                 <div className="rounded-xl border border-rose-700 bg-rose-950/60 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-200">
                     <div>
                         <div className="font-semibold uppercase tracking-wide">Emergency Stop Active</div>
                         <p className="mt-1">
                             {wState.emergency_stop_reason || budget?.emergency_stop_reason || 'All background and manual research scheduling is halted.'}
+                        </p>
+                        <p className="mt-1 text-[11px] text-rose-300/80">
+                            Clearing emergency stop will NOT reactivate revoked grants, reset daily spend, erase unresolved reservations, or resume interrupted NVIDIA jobs.
                         </p>
                     </div>
                     <button
@@ -176,7 +211,11 @@ export function BackgroundResearchControlCenter({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <h2 className="text-base font-semibold text-slate-100">Operator Controls &amp; Safety Gates</h2>
                         <span className="text-[11px] font-mono text-slate-400">
-                            Lock: {lock?.locked ? 'HELD (Active Job)' : 'Free'} · Concurrency: 1
+                            Worker Lock:{' '}
+                            {lock?.locked
+                                ? `HELD owner=${lock.details?.owner_id ?? 'unknown'} pid=${lock.details?.pid ?? '?'} (${lock.age_seconds ?? 0}s)`
+                                : 'Free'}{' '}
+                            · Global Concurrency: {globalConc?.active_executions_count ?? 0}/1
                         </span>
                     </div>
 
@@ -208,10 +247,18 @@ export function BackgroundResearchControlCenter({
                         <button
                             type="button"
                             disabled={busy !== null || !wState.enabled || emergencyActive}
-                            onClick={() => runAction('tick')}
+                            onClick={() => runAction('tick', 'async')}
                             className="rounded-lg border border-cyan-800 bg-slate-950 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-slate-800 disabled:opacity-50"
                         >
-                            Process 1 Queued Job
+                            Queue 1 Job (Async)
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy !== null || !wState.enabled || emergencyActive}
+                            onClick={() => runAction('tick', 'sync')}
+                            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                        >
+                            Process 1 Local Job (Sync)
                         </button>
                         <button
                             type="button"
@@ -239,24 +286,87 @@ export function BackgroundResearchControlCenter({
                         </button>
                     </div>
 
-                    {/* Real Stage, Agent & Heartbeat Telemetry (ZERO fabricated progress percentages!) */}
+                    {/* Real Stage, Agent, Lock Ownership & Heartbeat Telemetry (ZERO fabricated progress percentages!) */}
                     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs font-mono pt-2 border-t border-slate-800">
                         <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
                             <div className="text-slate-500">Worker Heartbeat</div>
                             <div className="mt-0.5 text-slate-200">{formatUtc(wState.worker_heartbeat_utc)}</div>
+                            {lock?.locked && (
+                                <div className="mt-0.5 text-[10px] text-cyan-400">
+                                    age={lock.age_seconds ?? 0}s · host={lock.details?.hostname ?? 'local'}
+                                </div>
+                            )}
                         </div>
                         <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-                            <div className="text-slate-500">Current Job</div>
+                            <div className="text-slate-500">Current Job / Owner</div>
                             <div className="mt-0.5 text-cyan-300">{wState.current_job_id ?? 'Idle (None)'}</div>
+                            {lock?.locked && lock.details?.owner_id && (
+                                <div className="mt-0.5 text-[10px] text-slate-400">
+                                    {lock.details.owner_id} (PID {lock.details.pid ?? '?'})
+                                </div>
+                            )}
                         </div>
                         <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
                             <div className="text-slate-500">Current Stage</div>
                             <div className="mt-0.5 text-slate-200">{wState.current_stage ?? 'idle'}</div>
                         </div>
                         <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-                            <div className="text-slate-500">Current Agent</div>
+                            <div className="text-slate-500">Current Agent / Interrupted</div>
                             <div className="mt-0.5 text-slate-200">{wState.current_agent ?? 'None'}</div>
+                            {interruptedCount > 0 && (
+                                <div className="mt-0.5 text-[10px] text-rose-300">
+                                    Interrupted jobs: {interruptedCount} (no auto-retry)
+                                </div>
+                            )}
                         </div>
+                    </div>
+
+                    {/* Single-Job Scoped External Authorization Status (Zero Secrets) */}
+                    <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-200">
+                                Single-Job External Authorization (NVIDIA NIM)
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-400">
+                                {extAuth?.healthy === false
+                                    ? 'STORE CORRUPTED (FAIL-CLOSED)'
+                                    : activeGrant
+                                    ? `ACTIVE · fp=${activeGrant.config_fingerprint_short}`
+                                    : 'NO ACTIVE GRANT (DEFAULT SAFE)'}
+                            </span>
+                        </div>
+                        {activeGrant ? (
+                            <div className="grid gap-2 sm:grid-cols-3 font-mono text-[11px] text-amber-200">
+                                <div>
+                                    job={activeGrant.authorized_job_id} · model={activeGrant.authorized_model}
+                                </div>
+                                <div>
+                                    rem: {activeGrant.remaining_requests}/{activeGrant.max_requests} req ·{' '}
+                                    {activeGrant.remaining_tokens.toLocaleString()}/{activeGrant.max_tokens.toLocaleString()} tok
+                                </div>
+                                <div>expires: {formatUtc(activeGrant.expires_at_utc)}</div>
+                            </div>
+                        ) : (
+                            <p className="text-[11px] text-slate-400">
+                                External background NVIDIA calls remain blocked until an explicit single-job grant bound to one job ID and immutable configuration fingerprint is issued.
+                            </p>
+                        )}
+                        {recentGrants.length > 0 && (
+                            <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
+                                <div className="text-[10px] uppercase tracking-wide text-slate-500">Recent Grant Audit</div>
+                                {recentGrants.slice(0, 3).map((g) => (
+                                    <div key={g.grant_id} className="flex flex-wrap justify-between gap-2 font-mono text-[10px] text-slate-400">
+                                        <span>
+                                            {g.grant_id} · job={g.authorized_job_id} · {g.status}
+                                        </span>
+                                        <span>
+                                            {g.consumed_requests}/{g.max_requests} req · {g.consumed_tokens.toLocaleString()} tok
+                                            {g.revocation_reason ? ` · ${g.revocation_reason}` : ''}
+                                        </span>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
                     </div>
 
                     <div className="text-xs">
@@ -278,9 +388,9 @@ export function BackgroundResearchControlCenter({
                     </div>
                 </section>
 
-                {/* 2. Centralized Budgets, Storage & Memory Growth */}
+                {/* 2. Centralized Crash-Safe Budgets, Storage & Memory Growth */}
                 <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3 text-xs font-mono">
-                    <h2 className="text-base font-sans font-semibold text-slate-100">Shared Budgets, Storage &amp; Memory</h2>
+                    <h2 className="text-base font-sans font-semibold text-slate-100">Crash-Safe Shared Budgets &amp; Memory</h2>
                     <div className="space-y-1.5">
                         <div className="flex justify-between">
                             <span className="text-slate-400">Daily Jobs (Started / Cap)</span>
@@ -289,25 +399,57 @@ export function BackgroundResearchControlCenter({
                             </span>
                         </div>
                         <div className="flex justify-between">
-                            <span className="text-slate-400">Jobs Done / Failed Today</span>
+                            <span className="text-slate-400">Jobs Done / Failed / Interr.</span>
                             <span className="text-slate-100">
-                                {budget?.today?.jobs_completed ?? 0} / {budget?.today?.jobs_failed ?? 0}
+                                {budget?.today?.jobs_completed ?? 0} / {budget?.today?.jobs_failed ?? 0} / {interruptedCount}
                             </span>
                         </div>
-                        <div className="flex justify-between">
-                            <span className="text-slate-400">Daily API Requests</span>
-                            <span className="text-slate-100">
-                                {labState.today_api_usage.requests} / {budget?.policy?.daily_api_request_limit ?? 50}
-                            </span>
+                        <div className="pt-1.5 border-t border-slate-800 space-y-1">
+                            <div className="flex justify-between">
+                                <span className="text-slate-400">Confirmed API Spend</span>
+                                <span className="text-emerald-300">
+                                    {accounting?.confirmed_requests ?? labState.today_api_usage.requests} req ·{' '}
+                                    {(accounting?.confirmed_tokens ?? labState.today_api_usage.tokens).toLocaleString()} tok
+                                </span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-slate-400">Reserved (Active)</span>
+                                <span className="text-cyan-300">
+                                    {accounting?.reserved_requests ?? 0} req · {(accounting?.reserved_tokens ?? 0).toLocaleString()} tok
+                                </span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-slate-400">Unresolved Potential</span>
+                                <span
+                                    className={
+                                        (accounting?.unresolved_requests ?? 0) > 0 ? 'text-rose-300' : 'text-slate-400'
+                                    }
+                                >
+                                    {accounting?.unresolved_requests ?? 0} req ·{' '}
+                                    {(accounting?.unresolved_tokens ?? 0).toLocaleString()} tok
+                                </span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-slate-400">Available Daily Cap</span>
+                                <span className="text-slate-100">
+                                    {accounting?.available_requests ??
+                                        Math.max(0, (budget?.policy?.daily_api_request_limit ?? 50) - labState.today_api_usage.requests)}{' '}
+                                    / {accounting?.daily_api_request_limit ?? budget?.policy?.daily_api_request_limit ?? 50} req ·{' '}
+                                    {(
+                                        accounting?.available_tokens ??
+                                        Math.max(0, (budget?.policy?.daily_token_limit ?? 60000) - labState.today_api_usage.tokens)
+                                    ).toLocaleString()}{' '}
+                                    tok
+                                </span>
+                            </div>
+                            {(accounting?.budget_violation_count ?? 0) > 0 && (
+                                <div className="flex justify-between text-rose-300">
+                                    <span>Budget Violations</span>
+                                    <span>{accounting?.budget_violation_count}</span>
+                                </div>
+                            )}
                         </div>
-                        <div className="flex justify-between">
-                            <span className="text-slate-400">Daily API Tokens</span>
-                            <span className="text-slate-100">
-                                {labState.today_api_usage.tokens.toLocaleString()} /{' '}
-                                {(budget?.policy?.daily_token_limit ?? 60000).toLocaleString()}
-                            </span>
-                        </div>
-                        <div className="flex justify-between">
+                        <div className="flex justify-between pt-1.5 border-t border-slate-800">
                             <span className="text-slate-400">Consecutive Failures</span>
                             <span
                                 className={
@@ -323,7 +465,7 @@ export function BackgroundResearchControlCenter({
                                 {budget?.storage?.used_mb ?? 0} MB / {budget?.storage?.quota_mb ?? 2048} MB
                             </span>
                         </div>
-                        <div className="flex justify-between pt-2 border-t border-slate-800">
+                        <div className="flex justify-between pt-1.5 border-t border-slate-800">
                             <span className="text-slate-400">Memory Entries / Registry</span>
                             <span className="text-cyan-300">
                                 {memGrowth?.total_memory_entries ?? 0} / {memGrowth?.registry_records ?? 0}
@@ -334,6 +476,16 @@ export function BackgroundResearchControlCenter({
                             <span className="text-slate-200">{memGrowth?.pending_proposals ?? 0}</span>
                         </div>
                     </div>
+                    {unresolvedReqs.length > 0 && (
+                        <div className="pt-2 border-t border-rose-900/60 text-[10px] text-rose-300 space-y-1">
+                            <div className="font-semibold uppercase">Unresolved Interrupted Requests ({unresolvedReqs.length})</div>
+                            {unresolvedReqs.slice(0, 3).map((u) => (
+                                <div key={u.request_id}>
+                                    {u.request_id} · job={u.job_id} · {u.reserved_tokens} tok ({u.unresolved_reason ?? 'interrupted'})
+                                </div>
+                            ))}
+                        </div>
+                    )}
                 </section>
             </div>
 

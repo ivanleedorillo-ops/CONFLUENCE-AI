@@ -13,9 +13,12 @@ from typing import Any
 
 from agents.budget_ledger import (
     BudgetLimitExceededError,
+    ConcurrencyLimitExceededError,
+    CorruptedBudgetLedgerError,
     EmergencyStopActiveError,
     SharedBudgetLedger,
 )
+from agents.external_grants import ExternalGrantStore
 from agents.memory import ResearchMemoryStore
 from agents.providers.nvidia_nim import (
     DEFAULT_EXPERIMENT_DEADLINE_SECONDS,
@@ -150,13 +153,23 @@ def main(argv: list[str] | None = None) -> int:
     we.add_argument("--dataset-path", required=True)
     we.add_argument("--dataset-id", default=None)
     we.add_argument("--dataset-sha256", default=None)
+    we.add_argument("--experiment-name", default="")
     we.add_argument("--symbol", required=True)
     we.add_argument("--timeframe", required=True)
     we.add_argument("--strategy-override", default=None)
+    we.add_argument("--pin-params-b64", default=None)
     we.add_argument("--provider", choices=["local_deterministic", "nvidia_nim"], default="local_deterministic")
     we.add_argument("--model", default=None)
+    we.add_argument("--initial-equity", type=float, default=10000.0)
+    we.add_argument("--fixed-lots", type=float, default=0.10)
     we.add_argument("--seed", type=int, default=42)
     we.add_argument("--max-rounds", type=int, default=1)
+    we.add_argument("--max-completion-tokens", type=int, default=2048)
+    we.add_argument("--reasoning-mode", choices=list(VALID_REASONING_MODES), default="auto")
+    we.add_argument("--timeout-seconds", type=float, default=None)
+    we.add_argument("--deadline-seconds", type=float, default=None)
+    we.add_argument("--max-requests", type=int, default=None)
+    we.add_argument("--token-budget", type=int, default=None)
     we.add_argument("--evaluation-mode", choices=["regression_70_30", "research_60_20_20"], default="research_60_20_20")
     we.add_argument("--unlock-holdout", action="store_true")
     we.add_argument("--reconsideration-reason", default=None)
@@ -164,8 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     wcan = sub.add_parser("worker-cancel", help="Cancel a queued or non-terminal background job.")
     wcan.add_argument("--job-id", required=True)
 
-    sub.add_parser("worker-recover", help="Run stale-lock and crash-recovery audit on worker queue.")
-    sub.add_parser("worker-tick", help="Process at most one approved queued research job if worker is enabled.")
+    sub.add_parser("worker-recover", help="Run active-process-safe dead-lock and crash-recovery audit on worker queue.")
+    wt = sub.add_parser("worker-tick", help="Process at most one approved queued research job if worker is enabled.")
+    wt.add_argument("--grant-id", default=None, help="Explicit single-job external authorization grant ID (external jobs only).")
+    wt.add_argument("--heartbeat-seconds", type=float, default=5.0)
+    sub.add_parser("worker-grant-status", help="Inspect single-job external authorization grant status (read-only).")
+    sub.add_parser("worker-reconcile-budget", help="Idempotently reconcile same-day NVIDIA telemetry with SharedBudgetLedger.")
     sub.add_parser("market-library-report", help="Inspect Historical Market Library coverage and period overlaps (read-only).")
     sub.add_parser("research-proposals", help="Inspect structured research registry summary and pending follow-up proposals.")
 
@@ -337,21 +354,35 @@ def main(argv: list[str] | None = None) -> int:
             nim_cfg.max_retries = 1
         if args.provider == "nvidia_nim" and args.approve_external:
             nim_cfg.enabled = True
-        nim = NvidiaNimProvider(config=nim_cfg, storage=storage, rng_seed=args.seed)
-        coordinator = ResearchCoordinatorAgent(memory=memory, nim_provider=nim)
+        exp_job_id = args.experiment_id or f"manual-{uuid.uuid4().hex[:8]}"
         ledger = SharedBudgetLedger(storage)
         reservation_id: str | None = None
         try:
             res = ledger.reserve_job_budget(
                 source="manual_lab",
-                job_id=args.experiment_id or f"manual-{uuid.uuid4().hex[:8]}",
+                job_id=exp_job_id,
                 requests_needed=args.max_api_requests if args.provider == "nvidia_nim" else 0,
                 tokens_needed=args.token_budget if args.provider == "nvidia_nim" else 0,
                 enforce_min_interval=False,
             )
             reservation_id = res.reservation_id
-        except (BudgetLimitExceededError, EmergencyStopActiveError) as exc:
+        except (
+            BudgetLimitExceededError,
+            ConcurrencyLimitExceededError,
+            CorruptedBudgetLedgerError,
+            EmergencyStopActiveError,
+        ) as exc:
             return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+        nim = NvidiaNimProvider(
+            config=nim_cfg,
+            storage=storage,
+            rng_seed=args.seed,
+            budget_ledger=ledger if args.provider == "nvidia_nim" else None,
+            budget_job_id=exp_job_id,
+            budget_source="manual_lab",
+        )
+        coordinator = ResearchCoordinatorAgent(memory=memory, nim_provider=nim)
 
         try:
             output = coordinator.run_cycle(
@@ -382,13 +413,28 @@ def main(argv: list[str] | None = None) -> int:
                 succeeded=True,
                 actual_requests=int(api_u.get("requests_used", 0)),
                 actual_tokens=int(api_u.get("tokens_used", 0)),
+                requests_already_reconciled_per_call=(args.provider == "nvidia_nim"),
             )
             reservation_id = None
         except ValueError as exc:
-            ledger.commit_job_outcome(reservation_id=reservation_id, succeeded=False, record_failure_streak=False)
+            ledger.commit_job_outcome(
+                reservation_id=reservation_id,
+                succeeded=False,
+                actual_requests=int(nim.budget.requests_used),
+                actual_tokens=int(nim.budget.tokens_used),
+                requests_already_reconciled_per_call=(args.provider == "nvidia_nim"),
+                record_failure_streak=False,
+            )
             return _emit({"ok": False, "error": str(exc)}, exit_code=1)
         except Exception:
-            ledger.commit_job_outcome(reservation_id=reservation_id, succeeded=False, record_failure_streak=False)
+            ledger.commit_job_outcome(
+                reservation_id=reservation_id,
+                succeeded=False,
+                actual_requests=int(nim.budget.requests_used),
+                actual_tokens=int(nim.budget.tokens_used),
+                requests_already_reconciled_per_call=(args.provider == "nvidia_nim"),
+                record_failure_streak=False,
+            )
             raise
         return _emit({"ok": True, "engine_version": ENGINE_VERSION, **output})
 
@@ -418,18 +464,34 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "worker-enqueue":
         worker = BackgroundResearchWorker(storage)
+        pinned_params_we: dict[str, Any] | None = None
+        if args.pin_params_b64 is not None:
+            try:
+                pinned_params_we = decode_pinned_params_b64(args.pin_params_b64)
+            except ValueError as exc:
+                return _emit({"ok": False, "error": str(exc)}, exit_code=1)
         try:
             job = worker.enqueue(
                 dataset_path=args.dataset_path,
                 dataset_id=args.dataset_id,
                 dataset_sha256=args.dataset_sha256,
+                experiment_name=args.experiment_name,
                 symbol=args.symbol,
                 timeframe=args.timeframe,
                 strategy_override=args.strategy_override,
+                pinned_params=pinned_params_we,
                 requested_provider=args.provider,
                 model_override=args.model,
+                initial_equity=args.initial_equity,
+                fixed_lots=args.fixed_lots,
                 random_seed=args.seed,
                 max_rounds=args.max_rounds,
+                max_completion_tokens=args.max_completion_tokens,
+                reasoning_mode=args.reasoning_mode,
+                timeout_seconds=args.timeout_seconds,
+                deadline_seconds=args.deadline_seconds,
+                max_requests=args.max_requests,
+                token_budget=args.token_budget,
                 evaluation_mode=args.evaluation_mode,
                 unlock_final_holdout=bool(args.unlock_holdout),
                 reconsideration_reason=args.reconsideration_reason,
@@ -452,8 +514,23 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "worker-tick":
         worker = BackgroundResearchWorker(storage)
-        res = worker.process_one()
+        res = worker.process_one(
+            authorized_grant_id=args.grant_id,
+            heartbeat_interval_seconds=float(args.heartbeat_seconds),
+        )
         return _emit({"ok": True, **res})
+
+    if args.command == "worker-grant-status":
+        store = ExternalGrantStore(storage)
+        return _emit({"ok": True, "external_authorization": store.snapshot()})
+
+    if args.command == "worker-reconcile-budget":
+        ledger = SharedBudgetLedger(storage)
+        try:
+            baselines = ledger.reconcile_historical_telemetry()
+            return _emit({"ok": True, "reconciled_telemetry_baselines": baselines, "budget": ledger.snapshot()})
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
 
     if args.command == "market-library-report":
         lib = HistoricalMarketLibrary(storage)
