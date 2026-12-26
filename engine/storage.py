@@ -66,6 +66,15 @@ class ResearchStorage:
         path_obj = Path(raw)
         resolved = path_obj.resolve() if path_obj.is_absolute() else (self.root / path_obj).resolve()
 
+        # On Windows Python 3.12, Path.resolve() may return a local extended-length prefix (\\?\C:\...)
+        # when another process holds an exclusive lock on the file; strip \\?\ only for local drive paths
+        # (never for \\?\UNC\ paths) so relative_to(self.root) remains consistent under concurrency.
+        if os.name == "nt":
+            r_str = str(resolved)
+            root_str = str(self.root)
+            if r_str.startswith("\\\\?\\") and not r_str.upper().startswith("\\\\?\\UNC\\") and not root_str.startswith("\\\\?\\"):
+                resolved = Path(r_str[4:])
+
         try:
             resolved.relative_to(self.root)
         except ValueError as exc:

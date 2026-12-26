@@ -953,6 +953,100 @@ class SharedBudgetLedger:
             self._write_doc_unlocked(doc)
             return {"moved_to_unresolved": True, "request_id": request_id, "reserved_tokens": reserved}
 
+    def resolve_unresolved_request_administratively(
+        self,
+        *,
+        request_id: str,
+        job_id: str,
+        grant_id: str | None,
+        day_utc: str,
+        resolution_reason: str,
+        supporting_evidence: str,
+        operator_authorization: str,
+        confirm_operator_writeoff: bool = False,
+    ) -> dict[str, Any]:
+        """Audited, idempotent operator-approved administrative write-off of an unresolved reservation.
+
+        Explicitly distinct from authoritative provider reconciliation: never claims provider usage was zero,
+        never runs automatically, and records full before/after accounting snapshots.
+        """
+        if not confirm_operator_writeoff:
+            raise ValueError(
+                "Refusing administrative unresolved write-off without explicit confirm_operator_writeoff=True."
+            )
+        op_auth = str(operator_authorization or "").strip()
+        reason_clean = str(resolution_reason or "").strip()
+        evidence_clean = str(supporting_evidence or "").strip()
+        if len(op_auth) < 3 or len(reason_clean) < 10 or len(evidence_clean) < 10:
+            raise ValueError(
+                "Administrative resolution requires non-empty operator_authorization (>=3 chars), "
+                "resolution_reason (>=10 chars), and supporting_evidence (>=10 chars)."
+            )
+
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            self._reconcile_historical_telemetry_unlocked(doc)
+            doc.setdefault("administrative_resolutions", [])
+
+            # Idempotency protection: return existing record if already resolved
+            existing = next(
+                (r for r in doc["administrative_resolutions"] if r.get("request_id") == request_id),
+                None,
+            )
+            if existing is not None:
+                return {"idempotent_replay": True, "resolution": existing}
+
+            target = next((r for r in doc["unresolved_requests"] if r.get("request_id") == request_id), None)
+            if target is None:
+                raise ValueError(f"Unresolved request [{request_id}] not found in unresolved_requests.")
+
+            if str(target.get("job_id") or "") != str(job_id):
+                raise ValueError(
+                    f"Job ID mismatch for unresolved request [{request_id}]: "
+                    f"expected [{target.get('job_id')}], got [{job_id}]."
+                )
+            if grant_id is not None and str(target.get("grant_id") or "") != str(grant_id):
+                raise ValueError(
+                    f"Grant ID mismatch for unresolved request [{request_id}]: "
+                    f"expected [{target.get('grant_id')}], got [{grant_id}]."
+                )
+            orig_day = str(target.get("day_utc") or "")
+            if orig_day != str(day_utc):
+                raise ValueError(
+                    f"UTC accounting day mismatch for unresolved request [{request_id}]: "
+                    f"expected [{orig_day}], got [{day_utc}]."
+                )
+
+            prev_acct = self._day_accounting(doc, orig_day)
+            reserved_tokens = int(target.get("reserved_tokens", 0))
+            doc["unresolved_requests"] = [
+                r for r in doc["unresolved_requests"] if r.get("request_id") != request_id
+            ]
+            day_bucket = self._day_bucket(doc, orig_day)
+            day_bucket["released_unused_tokens"] = int(day_bucket.get("released_unused_tokens", 0)) + reserved_tokens
+            next_acct = self._day_accounting(doc, orig_day)
+
+            resolution_record = {
+                "resolution_id": f"admres-{uuid.uuid4().hex[:10]}",
+                "resolution_type": "operator_administrative_writeoff",
+                "authoritative_provider_confirmation": False,
+                "request_id": request_id,
+                "job_id": str(target.get("job_id")),
+                "grant_id": target.get("grant_id"),
+                "day_utc": orig_day,
+                "reserved_tokens_written_off": reserved_tokens,
+                "original_unresolved_reason": target.get("unresolved_reason"),
+                "resolution_reason": reason_clean[:300],
+                "supporting_evidence": evidence_clean[:500],
+                "operator_authorization": op_auth[:120],
+                "resolved_at_utc": datetime.now(timezone.utc).isoformat(),
+                "previous_accounting": prev_acct,
+                "resulting_accounting": next_acct,
+            }
+            doc["administrative_resolutions"].append(resolution_record)
+            self._write_doc_unlocked(doc)
+            return {"idempotent_replay": False, "resolution": resolution_record}
+
     def commit_job_outcome(
         self,
         *,
@@ -1056,6 +1150,8 @@ class SharedBudgetLedger:
             "reconciled_requests_count": len(doc["reconciled_requests"]),
             "late_reconciliations_count": len(doc["late_reconciliations"]),
             "late_reconciliations": doc["late_reconciliations"][-10:],
+            "administrative_resolutions_count": len(doc.get("administrative_resolutions") or []),
+            "administrative_resolutions": list(doc.get("administrative_resolutions") or [])[-10:],
             "integrity_warnings": doc["integrity_warnings"][-10:],
             "reserved_requests": acct["reserved_requests"],
             "reserved_tokens": acct["reserved_tokens"],

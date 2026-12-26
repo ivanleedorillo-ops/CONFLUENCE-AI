@@ -224,6 +224,14 @@ class ExternalGrantStore:
             self._write_grants_unlocked(grants)
             return grant
 
+    def get_grant(self, grant_id: str | None) -> SingleJobExternalGrant | None:
+        """Read-only lookup of a specific grant by ID under the grant store lock."""
+        if not grant_id:
+            return None
+        with self._exclusive_lock():
+            grants = self._read_grants_unlocked()
+            return next((g for g in grants if g.grant_id == grant_id), None)
+
     def validate_grant(
         self,
         *,

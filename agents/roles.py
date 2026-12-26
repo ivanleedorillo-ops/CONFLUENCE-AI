@@ -1106,6 +1106,7 @@ class ResearchCoordinatorAgent:
         experiment_deadline_seconds: float | None = None,
         cancel_check: Callable[[], bool] | None = None,
         stage_callback: Callable[[str, str | None, list[str]], None] | None = None,
+        partial_collector: list[AgentMessage] | None = None,
         storage: ResearchStorage | None = None,
         save_artifacts: bool = False,
         reconsideration_reason: str | None = None,
@@ -1356,6 +1357,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(analyst_msg)
+            if partial_collector is not None:
+                partial_collector.append(analyst_msg)
             if analyst_msg.execution_outcome != "no_usable_output" and analyst_msg.schema_validation_passed:
                 completed_agent_roles.append(analyst_msg.role)
             last_market_facts = dict(analyst_msg.evidence.get("authoritative_market_facts") or {})
@@ -1418,6 +1421,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(spec_msg)
+            if partial_collector is not None:
+                partial_collector.append(spec_msg)
             if spec_msg.execution_outcome != "no_usable_output" and spec_msg.schema_validation_passed:
                 completed_agent_roles.append(spec_msg.role)
             strat_name = spec_msg.structured_payload["strategy_name"]
@@ -1488,6 +1493,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(pre_risk_msg)
+            if partial_collector is not None:
+                partial_collector.append(pre_risk_msg)
             if pre_risk_msg.execution_outcome != "no_usable_output" and pre_risk_msg.schema_validation_passed:
                 completed_agent_roles.append(pre_risk_msg.role)
             a3_ev_status, a3_ev_err = _ev_status_and_count(pre_risk_msg)
@@ -1650,6 +1657,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(reviewer_msg)
+            if partial_collector is not None:
+                partial_collector.append(reviewer_msg)
             if reviewer_msg.execution_outcome != "no_usable_output" and reviewer_msg.schema_validation_passed:
                 completed_agent_roles.append(reviewer_msg.role)
             a4_ev_status, a4_ev_err = _ev_status_and_count(reviewer_msg)
@@ -1862,6 +1871,8 @@ class ResearchCoordinatorAgent:
                 tokens_used=coord_outcome.tokens_used,
             )
             all_messages.append(coordinator_msg)
+            if partial_collector is not None:
+                partial_collector.append(coordinator_msg)
             if coordinator_msg.execution_outcome != "no_usable_output" and coordinator_msg.schema_validation_passed:
                 completed_agent_roles.append(coordinator_msg.role)
             _emit_stage("finalizing_results", None)

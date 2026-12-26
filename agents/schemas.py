@@ -287,6 +287,7 @@ class MemoryCorrectionRecord(BaseModel):
         "provenance_overlay",
         "evidence_defect_superseded",
         "evidence_ineligible_for_retrieval",
+        "incomplete_failed_cycle",
     ]
     retrieval_eligible: bool = True
     reason: str

@@ -195,6 +195,29 @@ class ExperimentDeadlineExceededError(RuntimeError):
     """Raised when the bounded overall experiment wall-clock deadline is reached."""
 
 
+class ExternalGrantRevokedAfterDispatchError(ExternalGrantError):
+    """Raised immediately when a post-dispatch failure revokes a single-job external grant (blocks fallback/further work)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        grant_id: str | None = None,
+        request_id: str | None = None,
+        error_category: str = "provider_error",
+        transport_failure_type: str | None = None,
+        latency_ms: float | None = None,
+        reserved_tokens: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.grant_id = grant_id
+        self.request_id = request_id
+        self.error_category = error_category
+        self.transport_failure_type = transport_failure_type
+        self.latency_ms = latency_ms
+        self.reserved_tokens = reserved_tokens
+
+
 def normalize_nim_base_url(raw_url: str) -> str:
     """Normalize NVIDIA NIM base URL cleanly (strip whitespace, trailing slashes, and accidental /chat/completions or /v1/v1)."""
     cleaned = str(raw_url or "").strip().rstrip("/")
@@ -214,6 +237,52 @@ def _windows_systemroot_present() -> bool:
 def _proxy_env_detected() -> bool:
     proxy_keys = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
     return any(k.upper() in proxy_keys and bool(v.strip()) for k, v in os.environ.items())
+
+
+def classify_transport_failure_type(exc: BaseException, *, mid_stream: bool = False) -> str:
+    """Distinguish DNS, TCP connect, TLS, request transmission, response timeout, and interrupted streaming."""
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and len(chain) < 8:
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+
+    for item in chain:
+        if isinstance(item, socket.gaierror):
+            return "dns_failure"
+        if isinstance(item, ssl.SSLError):
+            return "tls_failure"
+        if isinstance(item, httpx.ConnectTimeout):
+            return "tcp_connection_failure"
+        if isinstance(item, (httpx.WriteTimeout, httpx.WriteError)):
+            return "request_transmission_failure"
+        if isinstance(item, (httpx.ReadTimeout, httpx.PoolTimeout)):
+            return "interrupted_response_streaming" if mid_stream else "response_timeout"
+        if isinstance(item, (httpx.ReadError, httpx.RemoteProtocolError)):
+            return "interrupted_response_streaming"
+        if isinstance(item, httpx.ConnectError):
+            # Could wrap gaierror/ssl (checked above) or WinError 10060/10061 TCP connect failure
+            sub_msg = str(item).lower()
+            if "getaddrinfo" in sub_msg or "11003" in sub_msg or "11001" in sub_msg:
+                return "dns_failure"
+            if "ssl" in sub_msg or "certificate" in sub_msg or "tls" in sub_msg:
+                return "tls_failure"
+            return "tcp_connection_failure"
+
+    msg = str(exc).lower()
+    if "getaddrinfo" in msg or "name or service not known" in msg or "11003" in msg or "11001" in msg:
+        return "dns_failure"
+    if "ssl" in msg or "certificate" in msg or "tls" in msg:
+        return "tls_failure"
+    if "10060" in msg or "10061" in msg or "connection refused" in msg or "connection attempt failed" in msg:
+        return "tcp_connection_failure"
+    if "write" in msg and ("timeout" in msg or "timed out" in msg or "broken pipe" in msg):
+        return "request_transmission_failure"
+    if mid_stream:
+        return "interrupted_response_streaming"
+    if "timed out" in msg or "timeout" in msg:
+        return "response_timeout"
+    return "tcp_connection_failure"
 
 
 def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
@@ -256,21 +325,25 @@ class NimRequestDiagnosticsError(RuntimeError):
         hostname: str | None,
         request_stage: str,
         error_category: str,
+        transport_failure_type: str | None = None,
         http_status: int | None = None,
         latency_ms: float | None = None,
         provider_error: dict[str, Any] | None = None,
         usage_record: "NimUsageRecord | None" = None,
         request_id: str | None = None,
+        reserved_tokens: int = 0,
     ) -> None:
         super().__init__(message)
         self.hostname = hostname
         self.request_stage = request_stage
         self.error_category = error_category
+        self.transport_failure_type = transport_failure_type
         self.http_status = http_status
         self.latency_ms = latency_ms
         self.provider_error = provider_error
         self.usage_record = usage_record
         self.request_id = request_id or (usage_record.request_id if usage_record is not None else None)
+        self.reserved_tokens = reserved_tokens or (usage_record.reserved_tokens if usage_record is not None else 0)
 
 
 def sanitize_error_text(text: str) -> str:
@@ -412,6 +485,12 @@ class ApiBudgetState:
     daily_request_budget: int = 200
     daily_token_budget: int = 250000
     requests_used: int = 0
+    requests_attempted: int = 0
+    requests_dispatched: int = 0
+    requests_confirmed_provider_response: int = 0
+    requests_with_authoritative_tokens: int = 0
+    requests_unresolved: int = 0
+    requests_rejected_before_dispatch: int = 0
     tokens_used: int = 0
     prompt_tokens_used: int = 0
     completion_tokens_used: int = 0
@@ -1012,29 +1091,35 @@ class NvidiaNimProvider:
                         )
 
                 t0 = time.monotonic()
+                mid_stream = False
                 try:
                     self._last_request_monotonic = t0
                     self.budget.requests_used += 1
+                    self.budget.requests_dispatched += 1
                     raw_body_chunks: list[bytes] = []
                     with client.stream("POST", url, headers=headers, json=payload, timeout=effective_timeout) as resp:
                         status_code = resp.status_code
                         resp_headers = resp.headers
+                        mid_stream = True
                         for chunk in resp.iter_bytes():
                             if (
                                 self._cycle_deadline_monotonic is not None
                                 and time.monotonic() >= self._cycle_deadline_monotonic
                             ):
-                                _mark_dispatched_unresolved("deadline_exceeded_mid_stream")
+                                self.budget.requests_unresolved += 1
+                                _mark_dispatched_unresolved("deadline_exceeded_mid_stream:interrupted_response_streaming")
                                 dl_err = ExperimentDeadlineExceededError(
                                     "Overall wall-clock research deadline exceeded while receiving NVIDIA NIM response chunks."
                                 )
                                 setattr(dl_err, "request_id", request_id)
+                                setattr(dl_err, "transport_failure_type", "interrupted_response_streaming")
                                 raise dl_err
                             raw_body_chunks.append(chunk)
                     raw_body_bytes = b"".join(raw_body_chunks)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
                     last_http_status = status_code
                     last_latency_ms = latency_ms
+                    self.budget.requests_confirmed_provider_response += 1
 
                     if status_code == 429:
                         provider_err = extract_safe_provider_error(resp, raw_bytes=raw_body_bytes)
@@ -1250,6 +1335,8 @@ class NvidiaNimProvider:
                         self.budget.estimated_tokens_used = True
 
                     # Always record authoritative provider-reported token usage BEFORE finish_reason/content checks.
+                    if not estimated:
+                        self.budget.requests_with_authoritative_tokens += 1
                     self.budget.prompt_tokens_used += p_tok
                     self.budget.completion_tokens_used += c_tok
                     self.budget.tokens_used += t_tok
@@ -1327,11 +1414,13 @@ class NvidiaNimProvider:
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
                     last_latency_ms = latency_ms
                     self.budget.provider_errors += 1
+                    self.budget.requests_unresolved += 1
                     last_stage, last_category = _classify_transport_error(exc)
+                    transport_type = classify_transport_failure_type(exc, mid_stream=mid_stream)
                     if last_category == "timeout":
                         self.budget.timeout_count += 1
                     # Ambiguous remote outcome after dispatch -> NEVER assume 0 tokens; move to unresolved spend!
-                    _mark_dispatched_unresolved(f"{last_category}:{last_stage}")
+                    _mark_dispatched_unresolved(f"{last_category}:{transport_type}:{last_stage}")
                     self._record_daily_telemetry(
                         requests_delta=1,
                         tokens_delta=0,
@@ -1347,8 +1436,8 @@ class NvidiaNimProvider:
                         else ""
                     )
                     last_error_msg = (
-                        f"NVIDIA NIM {last_category} at stage [{last_stage}] for host [{parsed.hostname}]: "
-                        f"{sanitize_error_text(str(exc))}{hint}"
+                        f"NVIDIA NIM {last_category} ({transport_type}) at stage [{last_stage}] for host "
+                        f"[{parsed.hostname}]: {sanitize_error_text(str(exc))}{hint}"
                     )
                     if attempt < attempts - 1:
                         self.budget.retry_attempts += 1
@@ -1360,12 +1449,15 @@ class NvidiaNimProvider:
                         hostname=parsed.hostname,
                         request_stage=last_stage,
                         error_category=last_category,
+                        transport_failure_type=transport_type,
                         http_status=None,
                         latency_ms=latency_ms,
                         request_id=request_id,
+                        reserved_tokens=reserved_total,
                     ) from exc
                 except BaseException as exc:
                     if ledger_request_open:
+                        self.budget.requests_unresolved += 1
                         _mark_dispatched_unresolved(f"interrupted:{type(exc).__name__}")
                     raise
         finally:
@@ -1798,6 +1890,7 @@ class NvidiaNimProvider:
 
         rec: NimUsageRecord | None = None
         attempt_t0 = time.monotonic()
+        self.budget.requests_attempted += 1
         try:
             raw_content, rec = self._post_chat_completion(
                 system_prompt=system_prompt,
@@ -1807,6 +1900,21 @@ class NvidiaNimProvider:
                 apply_reasoning_control=True,
                 min_completion_tokens=self.config.min_completion_tokens,
             )
+
+            # If a single-job grant was revoked due to provider overshoot, terminate immediately!
+            if (
+                rec.budget_exceeded_reservation
+                and self._grant_store is not None
+                and self._grant_id is not None
+            ):
+                raise ExternalGrantRevokedAfterDispatchError(
+                    f"Single-job grant [{self._grant_id}] revoked after provider token overshoot on [{rec.request_id}]; terminating cycle immediately.",
+                    grant_id=self._grant_id,
+                    request_id=rec.request_id,
+                    error_category="budget_overshoot",
+                    latency_ms=rec.latency_ms,
+                    reserved_tokens=rec.reserved_tokens,
+                )
 
             # Phase 2: Inspect finish_reason BEFORE attempting JSON parsing! Never repair truncated JSON.
             if rec.finish_reason == "length":
@@ -1887,6 +1995,11 @@ class NvidiaNimProvider:
         except ExperimentDeadlineExceededError as exc:
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
             req_id_dl = getattr(exc, "request_id", None)
+            if req_id_dl is None:
+                self.budget.requests_rejected_before_dispatch += 1
+            if self._grant_store is not None and self._grant_id is not None:
+                # Single-job authorized background execution MUST terminate immediately on deadline expiration!
+                raise
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
                 fallback_fn=fallback_fn,
@@ -1900,7 +2013,16 @@ class NvidiaNimProvider:
                 external_request_state="attempted_interrupted" if req_id_dl else "rejected_before_dispatch",
             )
         except ProviderBudgetExhaustedError as exc:
+            self.budget.requests_rejected_before_dispatch += 1
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            if self._grant_store is not None and self._grant_id is not None:
+                raise ExternalGrantRevokedAfterDispatchError(
+                    f"Single-job grant [{self._grant_id}] revoked due to budget exhaustion before dispatch: {sanitize_error_text(str(exc))}",
+                    grant_id=self._grant_id,
+                    request_id=None,
+                    error_category="budget_exhausted",
+                    latency_ms=actual_latency,
+                ) from exc
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
                 fallback_fn=fallback_fn,
@@ -1921,6 +2043,22 @@ class NvidiaNimProvider:
                 if exc.latency_ms is not None
                 else round((time.monotonic() - attempt_t0) * 1000.0, 2)
             )
+            # V1.4.3C Phase A: When an authorized single-job grant was revoked after post-dispatch failure,
+            # terminate the research cycle IMMEDIATELY — NEVER proceed to fallback research or backtesting!
+            if self._grant_store is not None and self._grant_id is not None:
+                active_g = self._grant_store.get_grant(self._grant_id)
+                if active_g is None or active_g.status != "active":
+                    raise ExternalGrantRevokedAfterDispatchError(
+                        f"Single-job grant [{self._grant_id}] revoked after post-dispatch failure on "
+                        f"[{exc.request_id}] ({exc.error_category}/{exc.transport_failure_type or 'http'}): "
+                        f"{sanitize_error_text(str(exc))}",
+                        grant_id=self._grant_id,
+                        request_id=exc.request_id,
+                        error_category=exc.error_category or "provider_error",
+                        transport_failure_type=exc.transport_failure_type,
+                        latency_ms=actual_latency,
+                        reserved_tokens=exc.reserved_tokens,
+                    ) from exc
             ext_state: ExternalRequestState = (
                 "attempted_invalid_output"
                 if exc.error_category == "malformed_response"

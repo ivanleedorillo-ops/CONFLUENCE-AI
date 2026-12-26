@@ -540,6 +540,49 @@ class ResearchMemoryStore:
 
         return created
 
+    def classify_failed_cycle_memory_entries(
+        self,
+        *,
+        experiment_id: str,
+        reason: str,
+        authoritative_sources: list[str] | None = None,
+    ) -> list[MemoryCorrectionRecord]:
+        """Mark all existing memory entries from a failed/incomplete cycle ineligible via append-only overlay.
+
+        Preserves original memory_log.jsonl lines and deterministic metrics untouched while ensuring future
+        retrieval distinguishes incomplete research evidence from completed genuine AI reviews.
+        """
+        existing_corrs = self.get_effective_corrections_by_entry()
+        target_entries = self.query(experiment_id=experiment_id)
+        created: list[MemoryCorrectionRecord] = []
+        for entry in target_entries:
+            if any(
+                c.target_experiment_id == experiment_id and c.correction_type == "incomplete_failed_cycle"
+                for c in (existing_corrs.get(entry.entry_id) or [])
+            ):
+                continue
+            corr = self.append_correction(
+                target_entry_id=entry.entry_id,
+                target_experiment_id=experiment_id,
+                correction_type="incomplete_failed_cycle",
+                retrieval_eligible=False,
+                reason=reason,
+                corrected_facts={
+                    "research_completeness": "incomplete_failed_ai_cycle",
+                    "approved_or_validated_strategy": False,
+                    "original_category": entry.category,
+                    "original_execution_classification": entry.execution_classification or entry.execution_outcome,
+                },
+                reconstructed_provenance={
+                    "experiment_id": entry.experiment_id,
+                    "agent_id": entry.agent_id or entry.agent,
+                    "request_id": entry.request_id,
+                },
+                authoritative_sources=list(authoritative_sources or []),
+            )
+            created.append(corr)
+        return created
+
     def read_all(self) -> list[ResearchMemoryEntry]:
         if not self.log_path.is_file():
             return []

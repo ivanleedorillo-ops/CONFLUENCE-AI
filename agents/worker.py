@@ -63,6 +63,7 @@ from agents.providers.nvidia_nim import (
     DEFAULT_NVIDIA_MODEL,
     VALID_REASONING_MODES,
     ExperimentDeadlineExceededError,
+    ExternalGrantRevokedAfterDispatchError,
     NvidiaNimConfig,
     NvidiaNimProvider,
     default_research_timeout_seconds,
@@ -1496,6 +1497,83 @@ class BackgroundResearchWorker:
         last_stage: str | None = None
         last_agent: str | None = None
         last_completed_agents: list[str] = []
+        partial_messages: list[Any] = []
+        recomputed_fp: str = str(candidate.config_fingerprint or "")
+        agent_name_to_role: dict[str, str] = {
+            "market-analyst-agent": "market_analyst",
+            "strategy-researcher-agent": "strategy_researcher",
+            "risk-analyst-agent": "risk_analyst",
+            "backtest-reviewer-agent": "backtest_reviewer",
+            "research-coordinator-agent": "research_coordinator",
+        }
+
+        def _build_request_accounting() -> dict[str, Any]:
+            b = provider.budget if provider is not None else None
+            max_reqs = int(claimed_target.max_requests if effective_provider == "nvidia_nim" else 0)
+            attempted = int(b.requests_attempted if b else 0)
+            dispatched = int(b.requests_dispatched if b else 0)
+            confirmed_resp = int(b.requests_confirmed_provider_response if b else 0)
+            auth_tok_reqs = int(b.requests_with_authoritative_tokens if b else 0)
+            unresolved = int(b.requests_unresolved if b else 0)
+            rejected_pre = int(b.requests_rejected_before_dispatch if b else 0)
+            never_attempted = max(0, max_reqs - attempted)
+            return {
+                "max_requests_authorized": max_reqs,
+                "requests_attempted": attempted,
+                "requests_dispatched": dispatched,
+                "requests_confirmed_provider_response": confirmed_resp,
+                "requests_with_authoritative_tokens": auth_tok_reqs,
+                "requests_unresolved": unresolved,
+                "requests_rejected_before_dispatch": rejected_pre,
+                "requests_never_attempted": never_attempted,
+                "confirmed_tokens": int(b.tokens_used if b else 0),
+                "prompt_tokens_confirmed": int(b.prompt_tokens_used if b else 0),
+                "completion_tokens_confirmed": int(b.completion_tokens_used if b else 0),
+            }
+
+        def _persist_partial_failure_report(
+            *,
+            terminal_status: str,
+            failure_reason: str,
+            failure_category: str,
+            interrupted_role: str | None,
+            request_accounting: dict[str, Any],
+            extra_diagnostics: dict[str, Any] | None = None,
+        ) -> tuple[str | None, list[str], dict[str, str]]:
+            msg_dicts = [m.model_dump() if hasattr(m, "model_dump") else dict(m) for m in partial_messages]
+            comp_roles, comp_details = derive_completed_agent_outcomes(
+                msg_dicts,
+                interrupted_agent_role=interrupted_role,
+            )
+            partial_report_rel = Path("experiments") / f"{job_id}_partial_failure_report.json"
+            report_doc = {
+                "incomplete_failed_cycle": True,
+                "approved_or_validated_strategy": False,
+                "job_id": job_id,
+                "experiment_name": claimed_target.experiment_name,
+                "config_fingerprint": recomputed_fp,
+                "grant_id": resolved_grant_id,
+                "terminal_status": terminal_status,
+                "failure_category": failure_category,
+                "failure_reason": failure_reason[:500],
+                "execution_owner_id": owner_id,
+                "execution_generation": exec_generation,
+                "last_stage": last_stage,
+                "last_agent": last_agent,
+                "completed_agents": comp_roles,
+                "agent_completion_details": comp_details,
+                "request_accounting": request_accounting,
+                "messages": msg_dicts,
+                "stage_transitions": list(local_stage_transitions),
+                "heartbeat_beats": hb_thread.beat_count,
+                "diagnostics": extra_diagnostics or {},
+                "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            try:
+                rp_path = self.storage.atomic_write_json(partial_report_rel, report_doc, overwrite=True)
+                return str(rp_path), comp_roles, comp_details
+            except Exception:  # noqa: BLE001
+                return None, comp_roles, comp_details
 
         def _append_transition(job_obj: QueuedResearchJob, stage_name: str, agent_name: str | None = None) -> None:
             entry = {
@@ -1901,6 +1979,7 @@ class BackgroundResearchWorker:
                 experiment_deadline_seconds=float(claimed_target.deadline_seconds),
                 cancel_check=_should_cancel,
                 stage_callback=_on_stage,
+                partial_collector=partial_messages,
                 storage=self.storage,
                 save_artifacts=True,
                 reconsideration_reason=claimed_target.reconsideration_reason,
@@ -2049,30 +2128,29 @@ class BackgroundResearchWorker:
         except ExperimentDeadlineExceededError as dl_exc:
             finished_iso = datetime.now(timezone.utc).isoformat()
             grant_revocation_reason = "deadline_exceeded"
-            agent_name_to_role = {
-                "market-analyst-agent": "market_analyst",
-                "strategy-researcher-agent": "strategy_researcher",
-                "risk-analyst-agent": "risk_analyst",
-                "backtest-reviewer-agent": "backtest_reviewer",
-                "research-coordinator-agent": "research_coordinator",
-            }
             interrupted_role = agent_name_to_role.get(str(last_agent or ""))
-            partial_details = {
-                role: (
-                    "completed_before_interrupt"
-                    if role in last_completed_agents
-                    else ("interrupted" if role == interrupted_role else "not_attempted")
-                )
-                for role in CANONICAL_AGENT_ROLES
-            }
+            req_acct = _build_request_accounting()
+            partial_report_path, comp_roles, partial_details = _persist_partial_failure_report(
+                terminal_status="interrupted",
+                failure_reason=str(dl_exc),
+                failure_category="overall_wall_clock_deadline",
+                interrupted_role=interrupted_role,
+                request_accounting=req_acct,
+                extra_diagnostics={
+                    "request_id": getattr(dl_exc, "request_id", None),
+                    "transport_failure_type": getattr(dl_exc, "transport_failure_type", None),
+                },
+            )
             partial = {
                 "interrupted_by": "overall_wall_clock_deadline",
                 "last_stage": last_stage,
                 "last_agent": last_agent,
-                "completed_agents": list(last_completed_agents),
+                "completed_agents": list(comp_roles),
                 "agent_completion_details": partial_details,
-                "confirmed_requests_before_deadline": int(provider.budget.requests_used if provider else 0),
-                "confirmed_tokens_before_deadline": int(provider.budget.tokens_used if provider else 0),
+                "request_accounting": req_acct,
+                "confirmed_requests_before_deadline": req_acct["requests_confirmed_provider_response"],
+                "confirmed_tokens_before_deadline": req_acct["confirmed_tokens"],
+                "partial_report_path": partial_report_path,
             }
 
             def _mark_deadline(j: QueuedResearchJob) -> None:
@@ -2080,7 +2158,7 @@ class BackgroundResearchWorker:
                 j.deadline_exceeded = True
                 j.retry_eligible = False
                 j.finished_at_utc = finished_iso
-                j.completed_agents = list(last_completed_agents)
+                j.completed_agents = list(comp_roles)
                 j.agent_completion_details = dict(partial_details)
                 j.error_message = str(dl_exc)[:400]
                 j.partial_evidence = partial
@@ -2102,8 +2180,8 @@ class BackgroundResearchWorker:
             self.budget_ledger.commit_job_outcome(
                 reservation_id=reservation_id,
                 succeeded=False,
-                actual_requests=int(provider.budget.requests_used if provider else 0),
-                actual_tokens=int(provider.budget.tokens_used if provider else 0),
+                actual_requests=req_acct["requests_confirmed_provider_response"],
+                actual_tokens=req_acct["confirmed_tokens"],
                 requests_already_reconciled_per_call=per_call_reconciled,
                 record_failure_streak=False,
             )
@@ -2120,6 +2198,7 @@ class BackgroundResearchWorker:
                 "job_id": job_id,
                 "status": final_dl.status,
                 "deadline_exceeded": True,
+                "partial_report_path": partial_report_path,
                 "error": str(dl_exc)[:400],
                 "recovery": recovery_summary,
             }
@@ -2127,18 +2206,33 @@ class BackgroundResearchWorker:
             estop_now = bool(self.budget_ledger.snapshot().get("emergency_stop", False))
             finished_iso = datetime.now(timezone.utc).isoformat()
             grant_revocation_reason = "emergency_stop_interrupt" if estop_now else "job_cancelled"
+            interrupted_role = agent_name_to_role.get(str(last_agent or ""))
+            req_acct = _build_request_accounting()
+            term_st = "interrupted" if estop_now else "cancelled"
+            partial_report_path, comp_roles, partial_details = _persist_partial_failure_report(
+                terminal_status=term_st,
+                failure_reason=str(cancel_exc),
+                failure_category="emergency_stop" if estop_now else "operator_cancel",
+                interrupted_role=interrupted_role,
+                request_accounting=req_acct,
+            )
             partial = {
                 "last_stage": last_stage,
                 "last_agent": last_agent,
-                "completed_agents": list(last_completed_agents),
-                "confirmed_requests_before_interrupt": int(provider.budget.requests_used if provider else 0),
-                "confirmed_tokens_before_interrupt": int(provider.budget.tokens_used if provider else 0),
+                "completed_agents": list(comp_roles),
+                "agent_completion_details": partial_details,
+                "request_accounting": req_acct,
+                "confirmed_requests_before_interrupt": req_acct["requests_confirmed_provider_response"],
+                "confirmed_tokens_before_interrupt": req_acct["confirmed_tokens"],
+                "partial_report_path": partial_report_path,
             }
 
             def _mark_cancel(j: QueuedResearchJob) -> None:
-                j.status = "interrupted" if estop_now else "cancelled"
+                j.status = term_st
                 j.retry_eligible = False
                 j.finished_at_utc = finished_iso
+                j.completed_agents = list(comp_roles)
+                j.agent_completion_details = dict(partial_details)
                 j.error_message = str(cancel_exc)[:400]
                 j.partial_evidence = partial
 
@@ -2159,8 +2253,8 @@ class BackgroundResearchWorker:
             self.budget_ledger.commit_job_outcome(
                 reservation_id=reservation_id,
                 succeeded=False,
-                actual_requests=int(provider.budget.requests_used if provider else 0),
-                actual_tokens=int(provider.budget.tokens_used if provider else 0),
+                actual_requests=req_acct["requests_confirmed_provider_response"],
+                actual_tokens=req_acct["confirmed_tokens"],
                 requests_already_reconciled_per_call=per_call_reconciled,
                 record_failure_streak=False,
             )
@@ -2179,24 +2273,63 @@ class BackgroundResearchWorker:
                 "processed": True,
                 "job_id": job_id,
                 "status": final_c.status,
+                "partial_report_path": partial_report_path,
                 "error": final_c.error_message or str(cancel_exc),
                 "recovery": recovery_summary,
             }
         except Exception as exc:  # noqa: BLE001
             finished_iso = datetime.now(timezone.utc).isoformat()
-            grant_revocation_reason = f"job_failed:{type(exc).__name__}"
+            is_grant_revoked_post = isinstance(exc, ExternalGrantRevokedAfterDispatchError)
+            is_budget_exh = (
+                is_grant_revoked_post and getattr(exc, "error_category", None) == "budget_exhausted"
+            ) or isinstance(exc, BudgetLimitExceededError)
+            grant_revocation_reason = (
+                f"post_dispatch_revoked:{getattr(exc, 'error_category', 'error')}"
+                if is_grant_revoked_post
+                else f"job_failed:{type(exc).__name__}"
+            )
+            interrupted_role = agent_name_to_role.get(str(last_agent or ""))
+            req_acct = _build_request_accounting()
+            target_status = "budget_exhausted" if is_budget_exh else "failed"
+            extra_diag = (
+                {
+                    "grant_id": exc.grant_id,
+                    "request_id": exc.request_id,
+                    "error_category": exc.error_category,
+                    "transport_failure_type": exc.transport_failure_type,
+                    "latency_ms": exc.latency_ms,
+                    "reserved_tokens": exc.reserved_tokens,
+                    "terminated_immediately_after_revocation": True,
+                }
+                if is_grant_revoked_post
+                else {"exception_type": type(exc).__name__}
+            )
+            partial_report_path, comp_roles, partial_details = _persist_partial_failure_report(
+                terminal_status=target_status,
+                failure_reason=str(exc),
+                failure_category=getattr(exc, "error_category", type(exc).__name__),
+                interrupted_role=interrupted_role,
+                request_accounting=req_acct,
+                extra_diagnostics=extra_diag,
+            )
             partial = {
                 "last_stage": last_stage,
                 "last_agent": last_agent,
-                "completed_agents": list(last_completed_agents),
-                "confirmed_requests_before_failure": int(provider.budget.requests_used if provider else 0),
-                "confirmed_tokens_before_failure": int(provider.budget.tokens_used if provider else 0),
+                "completed_agents": list(comp_roles),
+                "agent_completion_details": partial_details,
+                "request_accounting": req_acct,
+                "confirmed_requests_before_failure": req_acct["requests_confirmed_provider_response"],
+                "confirmed_tokens_before_failure": req_acct["confirmed_tokens"],
+                "partial_report_path": partial_report_path,
+                "diagnostics": extra_diag,
             }
 
             def _mark_fail(j: QueuedResearchJob) -> None:
-                j.status = "failed"
+                j.status = target_status
                 j.retry_eligible = False if effective_provider == "nvidia_nim" else j.retry_eligible
                 j.finished_at_utc = finished_iso
+                j.completed_agents = list(comp_roles)
+                j.agent_completion_details = dict(partial_details)
                 j.error_message = str(exc)[:400]
                 j.partial_evidence = partial
 
@@ -2213,7 +2346,7 @@ class BackgroundResearchWorker:
                 out_status = final_f.status
             except Exception:  # noqa: BLE001
                 applied_fail = False
-                out_status = "failed"
+                out_status = target_status
 
             per_call_reconciled = bool(
                 effective_provider == "nvidia_nim"
@@ -2224,8 +2357,8 @@ class BackgroundResearchWorker:
                 self.budget_ledger.commit_job_outcome(
                     reservation_id=reservation_id,
                     succeeded=False,
-                    actual_requests=int(provider.budget.requests_used if provider else 0),
-                    actual_tokens=int(provider.budget.tokens_used if provider else 0),
+                    actual_requests=req_acct["requests_confirmed_provider_response"],
+                    actual_tokens=req_acct["confirmed_tokens"],
                     requests_already_reconciled_per_call=per_call_reconciled,
                     record_failure_streak=applied_fail,
                 )
@@ -2248,6 +2381,8 @@ class BackgroundResearchWorker:
                 "processed": True,
                 "job_id": job_id,
                 "status": out_status,
+                "partial_report_path": partial_report_path,
+                "request_accounting": req_acct,
                 "error": str(exc)[:400],
                 "recovery": recovery_summary,
             }

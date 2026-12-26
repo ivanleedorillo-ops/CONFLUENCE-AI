@@ -197,6 +197,18 @@ def main(argv: list[str] | None = None) -> int:
     wig.add_argument("--max-requests", type=int, default=5)
     wig.add_argument("--max-tokens", type=int, default=12000)
     wig.add_argument("--ttl-seconds", type=int, default=900, help="Finite grant TTL in seconds [60..3600].")
+    wru = sub.add_parser(
+        "worker-resolve-unresolved",
+        help="Audited, idempotent operator-approved administrative write-off of an unresolved request reservation.",
+    )
+    wru.add_argument("--request-id", required=True)
+    wru.add_argument("--job-id", required=True)
+    wru.add_argument("--grant-id", default=None)
+    wru.add_argument("--day-utc", required=True)
+    wru.add_argument("--reason", required=True)
+    wru.add_argument("--evidence", required=True)
+    wru.add_argument("--operator", required=True)
+    wru.add_argument("--confirm-operator-writeoff", action="store_true")
     sub.add_parser("worker-reconcile-budget", help="Idempotently reconcile same-day NVIDIA telemetry with SharedBudgetLedger.")
     sub.add_parser("market-library-report", help="Inspect Historical Market Library coverage and period overlaps (read-only).")
     sub.add_parser("research-proposals", help="Inspect structured research registry summary and pending follow-up proposals.")
@@ -590,6 +602,31 @@ def main(argv: list[str] | None = None) -> int:
                 },
             }
         )
+
+    if args.command == "worker-resolve-unresolved":
+        if not args.confirm_operator_writeoff:
+            return _emit(
+                {
+                    "ok": False,
+                    "error": "Refusing administrative unresolved write-off without --confirm-operator-writeoff.",
+                },
+                exit_code=1,
+            )
+        ledger = SharedBudgetLedger(storage)
+        try:
+            res = ledger.resolve_unresolved_request_administratively(
+                request_id=args.request_id,
+                job_id=args.job_id,
+                grant_id=args.grant_id,
+                day_utc=args.day_utc,
+                resolution_reason=args.reason,
+                supporting_evidence=args.evidence,
+                operator_authorization=args.operator,
+                confirm_operator_writeoff=True,
+            )
+            return _emit({"ok": True, **res})
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
 
     if args.command == "worker-reconcile-budget":
         ledger = SharedBudgetLedger(storage)
