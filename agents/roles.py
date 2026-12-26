@@ -42,6 +42,7 @@ from agents.schemas import (
     StrategyResearcherOutputSchema,
 )
 from backtesting.models import BacktestConfig, CostModel, RiskConfig
+from backtesting.reporting import build_multi_year_report
 from backtesting.simulator import DeterministicBacktester
 from backtesting.strategies.baselines import STRATEGY_REGISTRY, create_strategy
 from backtesting.validation import (
@@ -52,7 +53,18 @@ from backtesting.validation import (
     run_walk_forward_validation,
 )
 from engine.config import InstrumentSpec, get_instrument_spec
-from engine.data.market_library import HistoricalMarketLibrary, HoldoutExposureRecord
+from engine.data.market_library import (
+    HistoricalExposureEntry,
+    HistoricalMarketLibrary,
+    HoldoutExposureRecord,
+)
+from engine.data.protocol import (
+    PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE,
+    PROTOCOL_RESEARCH_60_20_20,
+    VALID_EVALUATION_PROTOCOLS,
+    build_evaluation_manifest_and_slice,
+)
+from engine.features.regime_features import extract_causal_regime_features
 from engine.features.technical import atr as compute_atr
 from engine.features.technical import log_returns
 from engine.storage import ResearchStorage
@@ -153,6 +165,7 @@ class MarketAnalystAgent:
         model_override: str | None = None,
         prior_findings: list[dict[str, Any]] | None = None,
         execution_cost_context: dict[str, Any] | None = None,
+        causal_regime_summary: dict[str, Any] | None = None,
         round_number: int = 1,
     ) -> AgentMessage:
         rets = log_returns(df["close"]).dropna()
@@ -261,7 +274,11 @@ class MarketAnalystAgent:
                 "reason_for_testing": reason,
                 "evidence_references": det_evidence_refs,
                 "limitations": [
-                    "Short historical window covers limited macro regimes.",
+                    (
+                        "Multi-year historical window remains sample-dependent and does not guarantee future market regimes."
+                        if len(df) >= 3000
+                        else "Short historical window covers limited macro regimes."
+                    ),
                     "MT5 tick_volume is a broker tick-count proxy, not centralized market volume.",
                     "Correlation/autocorrelation does not establish causal predictability.",
                 ],
@@ -283,17 +300,20 @@ class MarketAnalystAgent:
             }
             for p in (prior_findings or [])[:3]
         ]
+        analyst_ctx: dict[str, Any] = {
+            "dataset_label": dataset_label,
+            "statistics": compact_stats,
+            "authoritative_market_facts": market_facts,
+            "execution_cost_context": spread_ctx,
+            "prior_in_sample_safe_memory": compact_prior,
+            "round_number": round_number,
+        }
+        if causal_regime_summary is not None:
+            analyst_ctx["training_only_causal_regime_summary"] = causal_regime_summary
         outcome = nim.complete_structured(
             requested_provider=requested_provider,
             system_prompt=self.SYSTEM_PROMPT,
-            context_payload={
-                "dataset_label": dataset_label,
-                "statistics": compact_stats,
-                "authoritative_market_facts": market_facts,
-                "execution_cost_context": spread_ctx,
-                "prior_in_sample_safe_memory": compact_prior,
-                "round_number": round_number,
-            },
+            context_payload=analyst_ctx,
             schema_cls=MarketAnalystOutputSchema,
             fallback_fn=_deterministic,
             model_override=model_override,
@@ -858,6 +878,7 @@ class BacktestReviewerAgent:
         cost_sensitivity: list[dict[str, Any]] | None = None,
         full_summary: dict[str, Any] | None = None,
         execution_cost_context: dict[str, Any] | None = None,
+        multi_year_summary: dict[str, Any] | None = None,
         provider: NvidiaNimProvider | None = None,
         requested_provider: ProviderMode = "local_deterministic",
         model_override: str | None = None,
@@ -972,21 +993,24 @@ class BacktestReviewerAgent:
         }
 
         nim = provider or NvidiaNimProvider()
+        reviewer_ctx: dict[str, Any] = {
+            "anti_leakage_passed": leakage_ok,
+            "authoritative_backtest_facts": backtest_facts,
+            "execution_cost_context": execution_cost_context,
+            "full_summary": compact_full,
+            "in_sample_net_profit": is_profit,
+            "out_of_sample_net_profit": oos_profit,
+            "benchmark_oos_net_profit": bh_oos_profit,
+            "walk_forward": compact_wf,
+            "cost_sensitivity": compact_costs,
+            "deterministic_findings": findings,
+        }
+        if multi_year_summary is not None:
+            reviewer_ctx["authorized_multi_year_summary"] = multi_year_summary
         outcome = nim.complete_structured(
             requested_provider=requested_provider,
             system_prompt=self.SYSTEM_PROMPT,
-            context_payload={
-                "anti_leakage_passed": leakage_ok,
-                "authoritative_backtest_facts": backtest_facts,
-                "execution_cost_context": execution_cost_context,
-                "full_summary": compact_full,
-                "in_sample_net_profit": is_profit,
-                "out_of_sample_net_profit": oos_profit,
-                "benchmark_oos_net_profit": bh_oos_profit,
-                "walk_forward": compact_wf,
-                "cost_sensitivity": compact_costs,
-                "deterministic_findings": findings,
-            },
+            context_payload=reviewer_ctx,
             schema_cls=BacktestReviewerOutputSchema,
             fallback_fn=_deterministic,
             model_override=model_override,
@@ -1028,7 +1052,12 @@ class BacktestReviewerAgent:
             score_is_calibrated=False,
             score_basis="heuristic_uncalibrated",
             uncertainty_notes=[
-                "A ~90-day historical window covers limited macro regimes and cannot validate multi-year durability.",
+                (
+                    "Multi-year historical simulation remains regime-dependent and excludes unmodeled overnight "
+                    "financing, margin requirements, and live liquidity impact; past results never guarantee future returns."
+                    if int(full_m.get("bars_processed") or 0) >= 3000
+                    else "A short historical window covers limited macro regimes and cannot validate multi-year durability."
+                ),
             ],
             experiment_id=experiment_id,
             round_number=round_number,
@@ -1102,6 +1131,8 @@ class ResearchCoordinatorAgent:
         risk_config: dict[str, Any] | None = None,
         max_rounds: int = 1,
         evaluation_mode: EvaluationMode = "regression_70_30",
+        end_utc: str | None = None,
+        expected_manifest_fingerprint: str | None = None,
         unlock_final_holdout: bool = False,
         experiment_deadline_seconds: float | None = None,
         cancel_check: Callable[[], bool] | None = None,
@@ -1113,7 +1144,7 @@ class ResearchCoordinatorAgent:
     ) -> dict[str, Any]:
         """Execute bounded multi-agent research cycle (1..3 rounds) with authoritative deterministic backtest."""
         bounded_rounds = max(1, min(int(max_rounds), 3))
-        if evaluation_mode not in ("regression_70_30", "research_60_20_20"):
+        if evaluation_mode not in VALID_EVALUATION_PROTOCOLS:
             raise ValueError(f"Unsupported evaluation_mode [{evaluation_mode}].")
 
         validated_pinned_params: dict[str, Any] | None = None
@@ -1135,53 +1166,90 @@ class ResearchCoordinatorAgent:
         )
 
         spec = get_instrument_spec(symbol)
-        data_start_utc = pd.Timestamp(df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat()
-        data_end_utc = pd.Timestamp(df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat()
 
-        training_period: dict[str, str] | None = None
-        validation_period: dict[str, str] | None = None
-        holdout_period: dict[str, str] | None = None
-        train_df_split: pd.DataFrame | None = None
-        val_df_split: pd.DataFrame | None = None
-        holdout_df_split: pd.DataFrame | None = None
-
-        if len(df) >= 15:
-            train_df_split, val_df_split, holdout_df_split = chronological_three_way_split(
-                df, train_ratio=0.60, validation_ratio=0.20
+        # SECTION 3–4 (V1.5.1): Physically enforce exclusive cutoff & build immutable evaluation manifest FIRST,
+        # BEFORE any feature extraction, market statistics, memory query, prompt construction, or simulation!
+        eligible_df, train_df_split, val_df_split, holdout_df_split, evaluation_manifest = (
+            build_evaluation_manifest_and_slice(
+                df,
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                evaluation_mode=evaluation_mode,
+                storage=self.memory.storage,
+                dataset_id=dataset_id,
+                dataset_sha256=dataset_sha256,
+                end_utc=end_utc,
+                unlock_final_holdout=bool(unlock_final_holdout),
             )
-            training_period = {
-                "start_utc": pd.Timestamp(train_df_split["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
-                "end_utc": pd.Timestamp(train_df_split["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
-                "bar_count": str(len(train_df_split)),
-            }
-            validation_period = {
-                "start_utc": pd.Timestamp(val_df_split["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
-                "end_utc": pd.Timestamp(val_df_split["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
-                "bar_count": str(len(val_df_split)),
-            }
-            holdout_period = {
-                "start_utc": pd.Timestamp(holdout_df_split["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
-                "end_utc": pd.Timestamp(holdout_df_split["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
-                "bar_count": str(len(holdout_df_split)),
-            }
+        )
+        manifest_fp = str(evaluation_manifest["evaluation_manifest_fingerprint"])
+        if expected_manifest_fingerprint is not None and expected_manifest_fingerprint.strip() != manifest_fp:
+            raise ValueError(
+                f"Evaluation manifest fingerprint mismatch: expected [{expected_manifest_fingerprint[:16]}] "
+                f"!= computed [{manifest_fp[:16]}]. Refusing execution."
+            )
 
-        # REAL DATA-ACCESS BOUNDARY ENFORCEMENT (Phase A3):
-        # In research_60_20_20 mode, hypothesis development and pre-backtest risk strictly receive ONLY the 60% training partition!
-        if evaluation_mode == "research_60_20_20":
+        # Drop raw full dataframe reference immediately so excluded tail bars can NEVER enter downstream code!
+        df = eligible_df
+        data_start_utc = str(evaluation_manifest["eligible_start_utc"])
+        data_end_utc = str(evaluation_manifest["eligible_end_utc"])
+        exclusive_cutoff_iso = evaluation_manifest.get("exclusive_cutoff_utc")
+
+        training_period: dict[str, str] | None = {
+            "start_utc": str(evaluation_manifest["training_partition"]["start_utc"]),
+            "end_utc": str(evaluation_manifest["training_partition"]["end_utc"]),
+            "bar_count": str(evaluation_manifest["training_partition"]["bar_count"]),
+        }
+        validation_period: dict[str, str] | None = {
+            "start_utc": str(evaluation_manifest["validation_partition"]["start_utc"]),
+            "end_utc": str(evaluation_manifest["validation_partition"]["end_utc"]),
+            "bar_count": str(evaluation_manifest["validation_partition"]["bar_count"]),
+        }
+        holdout_period: dict[str, str] | None = {
+            "start_utc": str(evaluation_manifest["protected_holdout_partition"]["start_utc"]),
+            "end_utc": str(evaluation_manifest["protected_holdout_partition"]["end_utc"]),
+            "bar_count": str(evaluation_manifest["protected_holdout_partition"]["bar_count"]),
+        }
+
+        is_three_way_protocol = evaluation_mode in (PROTOCOL_RESEARCH_60_20_20, PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE)
+
+        # REAL DATA-ACCESS BOUNDARY ENFORCEMENT (V1.4 + V1.5.1 Section 6):
+        # In 60/20/20 protocols, Agents 1-3 strictly receive ONLY the 60% training partition of eligible_df!
+        if is_three_way_protocol:
             if train_df_split is None or val_df_split is None or holdout_df_split is None:
-                raise ValueError("research_60_20_20 evaluation_mode requires at least 15 bars.")
+                raise ValueError(f"{evaluation_mode} requires at least 15 eligible bars.")
             hypothesis_df = train_df_split
             holdout_will_be_evaluated = bool(unlock_final_holdout)
-            sim_df = df if holdout_will_be_evaluated else pd.concat([train_df_split, val_df_split], ignore_index=True)
-            active_holdout_start = holdout_period["start_utc"] if holdout_period else data_start_utc
-            active_holdout_end = holdout_period["end_utc"] if holdout_period else data_end_utc
+            sim_df = eligible_df if holdout_will_be_evaluated else pd.concat([train_df_split, val_df_split], ignore_index=True)
+            active_holdout_start = holdout_period["start_utc"]
+            active_holdout_end = holdout_period["end_utc"]
         else:
-            hypothesis_df = df
+            hypothesis_df = eligible_df
             holdout_will_be_evaluated = True
-            sim_df = df
-            split_70_idx = max(2, min(int(len(df) * 0.70), len(df) - 2))
-            active_holdout_start = pd.Timestamp(df["timestamp_utc"].iloc[split_70_idx]).tz_convert("UTC").isoformat()
+            sim_df = eligible_df
+            split_70_idx = max(2, min(int(len(eligible_df) * 0.70), len(eligible_df) - 2))
+            active_holdout_start = pd.Timestamp(eligible_df["timestamp_utc"].iloc[split_70_idx]).tz_convert("UTC").isoformat()
             active_holdout_end = data_end_utc
+
+        # Strictly causal training-only regime feature summary for Agent 1 (NEVER sees validation, holdout, or excluded tail!)
+        training_causal_regime_summary: dict[str, Any] | None = None
+        if is_three_way_protocol and len(hypothesis_df) >= 65:
+            regime_extracted = extract_causal_regime_features(
+                hypothesis_df,
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                training_end_utc=training_period["end_utc"],
+            )
+            r_sum = regime_extracted["summary"]
+            training_causal_regime_summary = {
+                "partition": "training_only",
+                "bars_processed": r_sum["bars_processed"],
+                "period_start_utc": r_sum["period_start_utc"],
+                "period_end_utc": r_sum["period_end_utc"],
+                "strictly_causal": True,
+                "observed_summary": r_sum["observed_summary_training_only"],
+                "inferred_regime_counts_heuristic_only": r_sum["inferred_regime_distribution_heuristic_only"],
+            }
 
         median_price = float(hypothesis_df["close"].median())
         mean_spread_pts = float(hypothesis_df["spread"].mean()) if "spread" in hypothesis_df.columns else spec.default_spread_points
@@ -1205,13 +1273,40 @@ class ResearchCoordinatorAgent:
                 stage_callback(stage, agent_name, list(completed_agent_roles))
 
         # Assess whether this dataset OR any overlapping historical period was previously inspected
-        holdout_exposure = self.memory.assess_dataset_holdout_exposure(
-            symbol=spec.symbol,
-            timeframe=timeframe,
-            dataset_id=dataset_id,
-            dataset_sha256=dataset_sha256,
-            exclude_experiment_id=experiment_id,
-        )
+        if evaluation_mode == PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE:
+            # Section 8: For pre-exposure protocol, evaluate holdout contamination strictly against the sealed holdout window!
+            holdout_exposure = {
+                "symbol": spec.symbol,
+                "timeframe": timeframe.upper(),
+                "dataset_id": dataset_id,
+                "dataset_sha256": dataset_sha256,
+                "prior_holdout_evaluations_count": 0,
+                "prior_experiment_ids": [],
+                "holdout_previously_inspected": bool(
+                    evaluation_manifest["protected_holdout_prior_strategy_exposure_detected"]
+                ),
+                "is_untouched_independent_holdout": not bool(
+                    evaluation_manifest["protected_holdout_prior_strategy_exposure_detected"]
+                ),
+                "exposure_classification": evaluation_manifest["protected_holdout_exposure_classification"],
+                "llm_pretraining_independence_claimed": False,
+                "warning": None,
+            }
+        else:
+            holdout_exposure = self.memory.assess_dataset_holdout_exposure(
+                symbol=spec.symbol,
+                timeframe=timeframe,
+                dataset_id=dataset_id,
+                dataset_sha256=dataset_sha256,
+                exclude_experiment_id=experiment_id,
+            )
+            holdout_exposure["exposure_classification"] = (
+                "previously_exposed_within_confluence_ai"
+                if holdout_exposure["holdout_previously_inspected"]
+                else "no_known_prior_strategy_development_exposure_within_confluence_ai"
+            )
+            holdout_exposure["llm_pretraining_independence_claimed"] = False
+
         market_lib = HistoricalMarketLibrary(self.memory.storage)
         period_overlap = market_lib.check_period_holdout_overlap(
             symbol=spec.symbol,
@@ -1221,20 +1316,38 @@ class ResearchCoordinatorAgent:
             dataset_sha256=dataset_sha256,
             exclude_experiment_id=experiment_id,
         )
-        holdout_exposure["overlapping_period_detected"] = bool(period_overlap["overlapping_period_detected"])
+        holdout_exposure["overlapping_period_detected"] = bool(
+            period_overlap["overlapping_period_detected"]
+            or evaluation_manifest["protected_holdout_prior_strategy_exposure_detected"]
+        )
         holdout_exposure["overlapping_inspections"] = period_overlap["overlapping_inspections"]
         if period_overlap["overlapping_period_detected"] and not holdout_exposure["holdout_previously_inspected"]:
             holdout_exposure["holdout_previously_inspected"] = True
             holdout_exposure["is_untouched_independent_holdout"] = False
+            holdout_exposure["exposure_classification"] = "previously_exposed_within_confluence_ai"
             holdout_exposure["warning"] = (
                 f"Overlapping historical period detected across {period_overlap['overlap_count']} prior holdout "
                 f"inspection(s) on {spec.symbol}; a new dataset identifier does NOT make this holdout untouched."
             )
 
-        # Retrieve prior strictly in-sample-safe memory (blocks direct holdout, derived summaries, validation-only, & legacy quarantine!)
+        # Retrieve prior strictly in-sample-safe & temporally isolated memory (Section 7):
+        # Blocks failed-cycle overlays, corrected-ineligible records, holdout direct/derived, validation-only,
+        # legacy quarantined entries, AND any evidence extending into/after the active training barrier or excluded tail!
+        temporal_barrier_dt = (
+            pd.Timestamp(training_period["end_utc"]).tz_convert("UTC").to_pydatetime()
+            if (is_three_way_protocol and training_period is not None)
+            else None
+        )
+        tail_cutoff_dt = (
+            pd.Timestamp(exclusive_cutoff_iso).tz_convert("UTC").to_pydatetime()
+            if exclusive_cutoff_iso is not None
+            else None
+        )
         prior_entries, memory_retrieval_audit = self.memory.retrieve_prior_findings_with_audit(
             symbol=spec.symbol,
             timeframe=timeframe,
+            exclude_after_evidence_utc=temporal_barrier_dt,
+            exclude_tail_from_utc=tail_cutoff_dt,
             exclude_holdout=True,
             quarantine_legacy=True,
             exclude_experiment_id=experiment_id,
@@ -1257,6 +1370,7 @@ class ResearchCoordinatorAgent:
         last_wf: dict[str, Any] | None = None
         last_spread_ctx: dict[str, Any] = {}
         last_market_facts: dict[str, Any] = {}
+        last_multi_year_report: dict[str, Any] | None = None
         artifacts: dict[str, str] | None = None
 
         exp_cfg_snapshot = {
@@ -1265,6 +1379,9 @@ class ResearchCoordinatorAgent:
             "dataset_id": dataset_id,
             "dataset_sha256": dataset_sha256,
             "evaluation_mode": evaluation_mode,
+            "exclusive_cutoff_utc": exclusive_cutoff_iso,
+            "evaluation_manifest_fingerprint": manifest_fp,
+            "eligible_subset_fingerprint": evaluation_manifest["eligible_subset_fingerprint"],
             "unlock_final_holdout": bool(unlock_final_holdout),
             "requested_provider": requested_provider,
             "model_override": model_override,
@@ -1286,6 +1403,8 @@ class ResearchCoordinatorAgent:
             "validation_period": validation_period,
             "holdout_period": holdout_period,
             "evaluation_mode": evaluation_mode,
+            "evaluation_manifest_fingerprint": manifest_fp,
+            "exclusive_cutoff_utc": exclusive_cutoff_iso,
         }
 
         def _ev_status_and_count(msg: AgentMessage) -> tuple[Any, int]:
@@ -1354,6 +1473,7 @@ class ResearchCoordinatorAgent:
                 model_override=model_override,
                 prior_findings=prior_summaries,
                 execution_cost_context=round_spread_ctx,
+                causal_regime_summary=training_causal_regime_summary,
                 round_number=round_num,
             )
             all_messages.append(analyst_msg)
@@ -1561,17 +1681,72 @@ class ResearchCoordinatorAgent:
             _check_cancel()
             _check_deadline("after_primary_backtest")
             last_summary_dict = sim_result.to_summary_dict()
-            if evaluation_mode == "research_60_20_20":
+            three_way_results: dict[str, Any] | None = None
+            if is_three_way_protocol:
                 last_oos_eval = run_three_way_evaluation(
-                    df, bt_cfg, train_ratio=0.60, validation_ratio=0.20, evaluate_holdout=holdout_will_be_evaluated
+                    eligible_df,
+                    bt_cfg,
+                    train_ratio=0.60,
+                    validation_ratio=0.20,
+                    evaluate_holdout=holdout_will_be_evaluated,
+                    evaluation_mode_label=evaluation_mode,
+                    return_results=True,
                 )
+                three_way_results = last_oos_eval.pop("_results", None)
             else:
-                last_oos_eval = run_out_of_sample_evaluation(df, bt_cfg, train_ratio=0.70)
+                last_oos_eval = run_out_of_sample_evaluation(eligible_df, bt_cfg, train_ratio=0.70)
             _check_deadline("after_oos_evaluation")
             last_cost_sens = run_cost_sensitivity(sim_df, bt_cfg)
             _check_deadline("after_cost_sensitivity")
             last_wf = run_walk_forward_validation(sim_df, bt_cfg, n_folds=3) if len(sim_df) >= 100 else None
             _check_deadline("after_walk_forward")
+
+            # Section 10: Build deterministic multi-year report strictly within authorized train+val partitions!
+            if three_way_results is not None:
+                last_multi_year_report = build_multi_year_report(
+                    combined_result=sim_result,
+                    combined_df=sim_df,
+                    train_result=three_way_results["train_res"],
+                    train_df=three_way_results["train_df"],
+                    validation_result=three_way_results["val_res"],
+                    validation_df=three_way_results["val_df"],
+                    validation_benchmark_result=three_way_results["val_bench_res"],
+                    symbol=spec.symbol,
+                    timeframe=timeframe,
+                    cost_sensitivity=last_cost_sens,
+                    walk_forward=last_wf,
+                    evaluation_manifest=evaluation_manifest,
+                )
+            _check_deadline("after_multi_year_report")
+
+            # Record newly exposed authorized training & validation intervals in V1.5 Exposure Registry
+            # (NEVER marks locked protected holdout as exposed!)
+            if experiment_id and training_period and validation_period:
+                exposed_types = ["training", "validation", "derived_evidence", "prior_research_access"]
+                exposed_end = validation_period["end_utc"]
+                if holdout_will_be_evaluated and holdout_period:
+                    exposed_types.append("holdout")
+                    exposed_end = holdout_period["end_utc"]
+                market_lib.record_exposure_entry(
+                    HistoricalExposureEntry(
+                        exposure_id=f"exp-{experiment_id}-{spec.symbol}-{timeframe.upper()}-r{round_num}",
+                        symbol=spec.symbol,
+                        timeframe=timeframe.upper(),
+                        broker_source="mt5",
+                        period_start_utc=training_period["start_utc"],
+                        period_end_utc=exposed_end,
+                        dataset_id=dataset_id,
+                        dataset_sha256=dataset_sha256,
+                        experiment_id=experiment_id,
+                        evidence_origin=f"research_cycle:{evaluation_mode}",
+                        exposure_types=sorted(set(exposed_types)),
+                        human_or_model_access="authorized_research_cycle",
+                        notes=(
+                            f"Authorized {evaluation_mode} evaluation (holdout_locked={not holdout_will_be_evaluated}, "
+                            f"manifest={manifest_fp[:16]})."
+                        ),
+                    )
+                )
 
             if save_artifacts and storage is not None:
                 run_tag = experiment_id or f"lab_{spec.symbol}_{timeframe}_{uuid.uuid4().hex[:8]}"
@@ -1644,12 +1819,44 @@ class ResearchCoordinatorAgent:
 
             # Agent 4: Backtest Reviewer (Post-Backtest Audit)
             _emit_stage("post_backtest_review", self.reviewer.name)
+            compact_multi_year_for_agents: dict[str, Any] | None = None
+            if last_multi_year_report is not None:
+                comb_b = last_multi_year_report["combined_training_and_validation"]
+                tr_b = last_multi_year_report["standalone_training"]
+                va_b = last_multi_year_report["standalone_validation"]
+                compact_multi_year_for_agents = {
+                    "evaluation_protocol": evaluation_mode,
+                    "protected_holdout_locked": True,
+                    "combined_span_years": comb_b["span_years"],
+                    "combined_annualized_return_pct": comb_b["annualized_return_pct"],
+                    "combined_annualized_volatility_pct": comb_b["annualized_volatility_pct"],
+                    "combined_long_short": comb_b["long_short_breakdown"],
+                    "standalone_training_net_usd": tr_b["net_profit_usd"],
+                    "standalone_validation_net_usd": va_b["net_profit_usd"],
+                    "calendar_years": [
+                        {
+                            "year": y["year"],
+                            "return_pct": y["calendar_year_return_pct"],
+                            "trades": y["closed_trade_count"],
+                            "net_pnl_usd": y["closed_trade_net_pnl_usd"],
+                            "max_dd_pct": y["max_drawdown_pct"],
+                        }
+                        for y in last_multi_year_report.get("calendar_year_breakdown", [])
+                    ],
+                    "causal_regime_performance": {
+                        "by_volatility": (last_multi_year_report.get("causal_regime_performance") or {}).get("by_volatility_regime", {}),
+                        "by_trend": (last_multi_year_report.get("causal_regime_performance") or {}).get("by_trend_regime", {}),
+                    },
+                    "non_additivity_note": last_multi_year_report["non_additivity_disclosure"],
+                    "omitted_constraints_note": last_multi_year_report["omitted_execution_constraints_disclosure"],
+                }
             reviewer_msg = self.reviewer.review(
                 oos_eval=last_oos_eval,
                 walk_forward=last_wf,
                 cost_sensitivity=last_cost_sens,
                 full_summary=last_summary_dict,
                 execution_cost_context=round_spread_ctx,
+                multi_year_summary=compact_multi_year_for_agents,
                 experiment_id=experiment_id,
                 provider=self.nim_provider,
                 requested_provider=requested_provider,
@@ -1802,6 +2009,8 @@ class ResearchCoordinatorAgent:
                 },
                 "disagreements": disagreements,
             }
+            if compact_multi_year_for_agents is not None:
+                compact_coord_context["authorized_multi_year_summary"] = compact_multi_year_for_agents
 
             coord_outcome = self.nim_provider.complete_structured(
                 requested_provider=requested_provider,
@@ -2070,6 +2279,10 @@ class ResearchCoordinatorAgent:
 
         evaluation_separation = {
             "evaluation_mode": evaluation_mode,
+            "exclusive_cutoff_utc": exclusive_cutoff_iso,
+            "evaluation_manifest_fingerprint": manifest_fp,
+            "eligible_subset_fingerprint": evaluation_manifest["eligible_subset_fingerprint"],
+            "excluded_tail_bar_count": evaluation_manifest["excluded_tail_bar_count"],
             "holdout_evaluated": holdout_will_be_evaluated,
             "hypothesis_partition_bars": int(len(hypothesis_df)),
             "simulation_scope_bars": int(len(sim_df)),
@@ -2084,7 +2297,7 @@ class ResearchCoordinatorAgent:
             "dataset_sha256": dataset_sha256,
             "data_period_start_utc": data_start_utc,
             "data_period_end_utc": data_end_utc,
-            "bar_count": int(len(df)),
+            "bar_count": int(len(eligible_df)),
             "training_period": training_period,
             "validation_period": validation_period,
             "holdout_period": holdout_period,
@@ -2105,7 +2318,9 @@ class ResearchCoordinatorAgent:
             "execution_cost_context": last_spread_ctx,
             "memory_retrieval_audit": memory_retrieval_audit,
             "holdout_exposure": holdout_exposure,
+            "evaluation_manifest": evaluation_manifest,
             "evaluation_separation": evaluation_separation,
+            "multi_year_report": last_multi_year_report,
             "research_integrity_warnings": research_integrity_warnings,
             "rounds_completed": max((m.round_number for m in all_messages), default=1),
             "messages": [m.model_dump() for m in all_messages],

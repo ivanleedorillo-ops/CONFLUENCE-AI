@@ -120,11 +120,12 @@ def build_scope_aware_evidence_items(record: ResearchRegistryRecord) -> list[dic
     """Build explicit scope-labeled, signed evidence references for follow-up proposals."""
     out = record.experiment_outcome or {}
     eval_mode = record.evaluation_mode
+    is_three_way = eval_mode in ("research_60_20_20", "chronological_pre_exposure_60_20_20")
     combined_scope = (
-        "combined_training_and_validation" if eval_mode == "research_60_20_20" else "full_sample_regression"
+        "combined_training_and_validation" if is_three_way else "full_sample_regression"
     )
-    oos_scope = "validation_partition" if eval_mode == "research_60_20_20" else "out_of_sample_partition"
-    bench_scope = "validation_benchmark" if eval_mode == "research_60_20_20" else "out_of_sample_benchmark"
+    oos_scope = "validation_partition" if is_three_way else "out_of_sample_partition"
+    bench_scope = "validation_benchmark" if is_three_way else "out_of_sample_benchmark"
 
     items: list[dict[str, Any]] = []
     metric_specs = [
@@ -172,20 +173,22 @@ def build_experiment_fingerprint(
     parameters: dict[str, Any],
     evaluation_mode: str,
     random_seed: int,
+    end_utc: str | None = None,
+    evaluation_manifest_fingerprint: str | None = None,
 ) -> str:
-    canonical = json.dumps(
-        {
-            "symbol": symbol.upper(),
-            "timeframe": timeframe.upper(),
-            "dataset_id_or_sha": dataset_sha256 or Path(dataset_ref).name,
-            "strategy_family": strategy_family.lower(),
-            "parameters": parameters,
-            "evaluation_mode": evaluation_mode,
-            "random_seed": int(random_seed),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    payload: dict[str, Any] = {
+        "symbol": symbol.upper(),
+        "timeframe": timeframe.upper(),
+        "dataset_id_or_sha": dataset_sha256 or Path(dataset_ref).name,
+        "strategy_family": strategy_family.lower(),
+        "parameters": parameters,
+        "evaluation_mode": evaluation_mode,
+        "random_seed": int(random_seed),
+    }
+    if end_utc is not None or evaluation_manifest_fingerprint is not None:
+        payload["end_utc"] = end_utc
+        payload["evaluation_manifest_fingerprint"] = evaluation_manifest_fingerprint
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
@@ -363,6 +366,7 @@ class ResearchRegistryStore:
         oos_eval = cycle_output.get("out_of_sample_evaluation") or {}
         wf_info = cycle_output.get("walk_forward") or {}
         eval_sep = cycle_output.get("evaluation_separation") or {}
+        eval_man = cycle_output.get("evaluation_manifest") or {}
         holdout_exp = cycle_output.get("holdout_exposure") or {}
 
         symbol = str(bt_sum.get("symbol") or analyst_p.get("symbol") or "UNKNOWN").upper()
@@ -373,6 +377,10 @@ class ResearchRegistryStore:
         dataset_id = eval_sep.get("dataset_id")
         dataset_sha = eval_sep.get("dataset_sha256")
 
+        has_pre_exposure_manifest = (
+            eval_mode == "chronological_pre_exposure_60_20_20"
+            or eval_man.get("exclusive_cutoff_utc") is not None
+        )
         fingerprint = build_experiment_fingerprint(
             symbol=symbol,
             timeframe=timeframe,
@@ -382,6 +390,10 @@ class ResearchRegistryStore:
             parameters=parameters,
             evaluation_mode=eval_mode,
             random_seed=seed,
+            end_utc=eval_man.get("exclusive_cutoff_utc") if has_pre_exposure_manifest else None,
+            evaluation_manifest_fingerprint=(
+                eval_man.get("evaluation_manifest_fingerprint") if has_pre_exposure_manifest else None
+            ),
         )
 
         failure_cats, infra_fail, status = classify_failure_categories(cycle_output)

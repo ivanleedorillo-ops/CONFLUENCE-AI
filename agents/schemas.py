@@ -39,7 +39,11 @@ ExternalRequestState = Literal[
     "attempted_interrupted",
 ]
 CycleHealthStatus = Literal["completed", "completed_degraded", "failed"]
-EvaluationMode = Literal["regression_70_30", "research_60_20_20"]
+EvaluationMode = Literal[
+    "regression_70_30",
+    "research_60_20_20",
+    "chronological_pre_exposure_60_20_20",
+]
 AutocorrDirection = Literal["positive", "negative", "near_zero"]
 ProfitabilityStatus = Literal["profitable", "unprofitable", "flat"]
 BenchmarkComparisonStatus = Literal[
@@ -261,6 +265,9 @@ class ResearchMemoryEntry(BaseModel):
     holdout_period: dict[str, str] | None = None
     historical_partition_boundaries: dict[str, Any] | None = None
     evaluation_mode: EvaluationMode = "regression_70_30"
+    evaluation_manifest_fingerprint: str | None = None
+    exclusive_cutoff_utc: str | None = None
+    partition_classification: str | None = None
     evaluation_stage: EvaluationStage = "legacy_unclassified"
     evidence_origin: EvidenceOrigin = "legacy_unknown"
     evidence_classification: EvidenceClassification = "quarantined_legacy"

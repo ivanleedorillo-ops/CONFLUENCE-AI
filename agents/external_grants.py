@@ -55,11 +55,16 @@ class SingleJobExternalGrant:
     consumed_requests: int = 0
     consumed_tokens: int = 0
     ever_started: bool = False
+    # V1.5.1 protocol & evaluation manifest binding (defaults None for backward compatibility with prior grants)
+    authorized_evaluation_mode: str | None = None
+    authorized_end_utc: str | None = None
+    authorized_evaluation_manifest_fingerprint: str | None = None
+    authorized_eligible_subset_fingerprint: str | None = None
 
 
 def compute_job_config_fingerprint(config: dict[str, Any]) -> str:
     """Compute an immutable SHA-256 fingerprint over every safety-relevant job configuration parameter."""
-    normalized = {
+    normalized: dict[str, Any] = {
         "experiment_name": str(config.get("experiment_name") or ""),
         "dataset_id": config.get("dataset_id"),
         "dataset_sha256": str(config.get("dataset_sha256") or ""),
@@ -84,6 +89,16 @@ def compute_job_config_fingerprint(config: dict[str, Any]) -> str:
         "cost_model_config": config.get("cost_model_config") or {},
         "risk_config": config.get("risk_config") or {},
     }
+    # Bind V1.5.1 pre-exposure cutoff & immutable evaluation manifest whenever present
+    # (omitted only when all three are None to preserve exact fingerprints of pre-V1.5.1 historical jobs).
+    if (
+        config.get("end_utc") is not None
+        or config.get("evaluation_manifest_fingerprint") is not None
+        or config.get("eligible_subset_fingerprint") is not None
+    ):
+        normalized["end_utc"] = config.get("end_utc")
+        normalized["evaluation_manifest_fingerprint"] = config.get("evaluation_manifest_fingerprint")
+        normalized["eligible_subset_fingerprint"] = config.get("eligible_subset_fingerprint")
     raw = json.dumps(normalized, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -179,6 +194,10 @@ class ExternalGrantStore:
         max_requests: int = 5,
         max_tokens: int = 12000,
         ttl_seconds: int = 900,
+        evaluation_mode: str | None = None,
+        end_utc: str | None = None,
+        evaluation_manifest_fingerprint: str | None = None,
+        eligible_subset_fingerprint: str | None = None,
     ) -> SingleJobExternalGrant:
         """Issue one non-transferable, bounded authorization grant scoped strictly to `job_id`."""
         if provider != "nvidia_nim":
@@ -219,6 +238,10 @@ class ExternalGrantStore:
                 issued_at_utc=now.isoformat(),
                 expires_at_utc=(now + timedelta(seconds=bounded_ttl)).isoformat(),
                 status="active",
+                authorized_evaluation_mode=evaluation_mode,
+                authorized_end_utc=end_utc,
+                authorized_evaluation_manifest_fingerprint=evaluation_manifest_fingerprint,
+                authorized_eligible_subset_fingerprint=eligible_subset_fingerprint,
             )
             grants.append(grant)
             self._write_grants_unlocked(grants)
@@ -244,6 +267,9 @@ class ExternalGrantStore:
         require_remaining_requests: int = 1,
         require_remaining_tokens: int = 1,
         forbid_if_ever_started: bool = False,
+        evaluation_manifest_fingerprint: str | None = None,
+        eligible_subset_fingerprint: str | None = None,
+        end_utc: str | None = None,
     ) -> SingleJobExternalGrant:
         """Strictly validate a single-job grant at every enforcement checkpoint. Auto-revokes on expiration or tampering."""
         if not grant_id:
@@ -314,6 +340,45 @@ class ExternalGrantStore:
                 self._write_grants_unlocked(grants)
                 raise ExternalGrantError(
                     f"External grant [{grant_id}] revoked: immutable job configuration fingerprint mismatch."
+                )
+
+            if (
+                grant.authorized_evaluation_manifest_fingerprint is not None
+                and evaluation_manifest_fingerprint is not None
+                and grant.authorized_evaluation_manifest_fingerprint != evaluation_manifest_fingerprint
+            ):
+                grant.status = "revoked"
+                grant.revoked_at_utc = now.isoformat()
+                grant.revocation_reason = "unauthorized_configuration_change:evaluation_manifest_mismatch"
+                self._write_grants_unlocked(grants)
+                raise ExternalGrantError(
+                    f"External grant [{grant_id}] revoked: evaluation manifest fingerprint mismatch."
+                )
+
+            if (
+                grant.authorized_eligible_subset_fingerprint is not None
+                and eligible_subset_fingerprint is not None
+                and grant.authorized_eligible_subset_fingerprint != eligible_subset_fingerprint
+            ):
+                grant.status = "revoked"
+                grant.revoked_at_utc = now.isoformat()
+                grant.revocation_reason = "unauthorized_configuration_change:eligible_subset_mismatch"
+                self._write_grants_unlocked(grants)
+                raise ExternalGrantError(
+                    f"External grant [{grant_id}] revoked: eligible subset fingerprint mismatch."
+                )
+
+            if (
+                grant.authorized_end_utc is not None
+                and end_utc is not None
+                and grant.authorized_end_utc != end_utc
+            ):
+                grant.status = "revoked"
+                grant.revoked_at_utc = now.isoformat()
+                grant.revocation_reason = "unauthorized_configuration_change:cutoff_mismatch"
+                self._write_grants_unlocked(grants)
+                raise ExternalGrantError(
+                    f"External grant [{grant_id}] revoked: exclusive cutoff mismatch ({end_utc} != {grant.authorized_end_utc})."
                 )
 
             if grant.consumed_requests + max(0, int(require_remaining_requests)) > grant.max_requests:

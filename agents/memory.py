@@ -114,6 +114,9 @@ class ResearchMemoryStore:
         validation_period: dict[str, str] | None = None,
         holdout_period: dict[str, str] | None = None,
         evaluation_mode: EvaluationMode = "regression_70_30",
+        evaluation_manifest_fingerprint: str | None = None,
+        exclusive_cutoff_utc: str | None = None,
+        partition_classification: str | None = None,
         evaluation_stage: EvaluationStage | None = None,
         evidence_origin: EvidenceOrigin | None = None,
         evidence_classification: EvidenceClassification | None = None,
@@ -226,6 +229,8 @@ class ResearchMemoryStore:
         now_iso = datetime.now(_tz.utc).isoformat()
         partition_bounds = {
             "evaluation_mode": evaluation_mode,
+            "exclusive_cutoff_utc": exclusive_cutoff_utc,
+            "evaluation_manifest_fingerprint": evaluation_manifest_fingerprint,
             "data_period_start_utc": data_period_start_utc,
             "data_period_end_utc": data_period_end_utc,
             "training_period": training_period,
@@ -285,6 +290,9 @@ class ResearchMemoryStore:
             holdout_period=holdout_period,
             historical_partition_boundaries=partition_bounds,
             evaluation_mode=evaluation_mode,
+            evaluation_manifest_fingerprint=evaluation_manifest_fingerprint,
+            exclusive_cutoff_utc=exclusive_cutoff_utc,
+            partition_classification=partition_classification or eff_classification,
             evaluation_stage=eff_stage,
             evidence_origin=resolved_origin,
             evidence_classification=eff_classification,
@@ -612,18 +620,66 @@ class ResearchMemoryStore:
             items = [e for e in items if e.category == category]
         return items
 
+    @staticmethod
+    def _extract_underlying_evidence_bounds_utc(entry: ResearchMemoryEntry) -> tuple[datetime | None, datetime | None]:
+        """Extract earliest & latest underlying market-evidence timestamps (NOT merely record creation time)."""
+        starts: list[datetime] = []
+        ends: list[datetime] = []
+
+        def _add_dt(raw: Any, bucket: list[datetime]) -> None:
+            if not isinstance(raw, str) or not raw.strip():
+                return
+            try:
+                dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is not None:
+                    bucket.append(dt)
+            except ValueError:
+                return
+
+        _add_dt(entry.data_period_start_utc, starts)
+        _add_dt(entry.data_period_end_utc, ends)
+
+        for part in (entry.training_period, entry.validation_period, entry.holdout_period):
+            if isinstance(part, dict):
+                _add_dt(part.get("start_utc"), starts)
+                _add_dt(part.get("end_utc"), ends)
+
+        if isinstance(entry.historical_partition_boundaries, dict):
+            hpb = entry.historical_partition_boundaries
+            _add_dt(hpb.get("data_period_start_utc"), starts)
+            _add_dt(hpb.get("data_period_end_utc"), ends)
+            for k in ("training_period", "validation_period", "holdout_period"):
+                sub = hpb.get(k)
+                if isinstance(sub, dict):
+                    _add_dt(sub.get("start_utc"), starts)
+                    _add_dt(sub.get("end_utc"), ends)
+
+        if isinstance(entry.evidence, dict):
+            _add_dt(entry.evidence.get("period_start_utc"), starts)
+            _add_dt(entry.evidence.get("period_end_utc"), ends)
+            _add_dt(entry.evidence.get("data_period_start_utc"), starts)
+            _add_dt(entry.evidence.get("data_period_end_utc"), ends)
+
+        return (min(starts) if starts else None, max(ends) if ends else None)
+
     def retrieve_prior_findings_with_audit(
         self,
         *,
         symbol: str,
         timeframe: str | None = None,
         before_utc: datetime | None = None,
+        exclude_after_evidence_utc: datetime | None = None,
+        exclude_tail_from_utc: datetime | None = None,
         exclude_holdout: bool = True,
         quarantine_legacy: bool = True,
         exclude_experiment_id: str | None = None,
         limit: int = 8,
     ) -> tuple[list[ResearchMemoryEntry], dict[str, Any]]:
-        """Retrieve prior memory entries while strictly blocking direct holdout, derived holdout, and unverified legacy entries."""
+        """Retrieve prior memory entries while strictly blocking holdout, derived, failed-cycle, and temporally invalid entries.
+
+        Section 7 (V1.5.1): Uses actual underlying market evidence intervals (not creation timestamp alone)
+        and enforces temporal barriers across timeframes and instruments.
+        """
         sym = symbol.upper()
         tf = timeframe.upper() if timeframe else None
         results: list[ResearchMemoryEntry] = []
@@ -634,20 +690,39 @@ class ResearchMemoryStore:
         excl_validation = 0
         excl_legacy = 0
         excl_temporal = 0
+        excl_tail_overlap = 0
+        excl_missing_temporal_prov = 0
         excl_corrected_ineligible = 0
+        excl_cross_scope_temporal = 0
         corrections_by_entry = self.get_effective_corrections_by_entry()
 
+        strict_temporal_barrier = exclude_after_evidence_utc is not None or exclude_tail_from_utc is not None
+
         for entry in reversed(self.read_all()):
-            if entry.symbol != sym:
-                continue
-            if tf and entry.timeframe and entry.timeframe != tf:
-                continue
             if exclude_experiment_id and entry.experiment_id == exclude_experiment_id:
+                continue
+
+            # Check cross-timeframe / cross-instrument temporal boundary violations transparently before symbol skip
+            ev_start, ev_end = self._extract_underlying_evidence_bounds_utc(entry)
+            same_symbol = entry.symbol == sym
+            same_tf = (tf is None) or (entry.timeframe is None) or (entry.timeframe == tf)
+
+            if not (same_symbol and same_tf):
+                if strict_temporal_barrier:
+                    if (
+                        (exclude_tail_from_utc is not None and ev_end is not None and ev_end >= exclude_tail_from_utc)
+                        or (
+                            exclude_after_evidence_utc is not None
+                            and ev_end is not None
+                            and ev_end >= exclude_after_evidence_utc
+                        )
+                    ):
+                        excl_cross_scope_temporal += 1
                 continue
 
             scanned += 1
 
-            # Correction-aware retrieval: exclude historical entries marked superseded/ineligible by append-only overlay
+            # Correction-aware retrieval: exclude historical entries marked superseded/ineligible/failed_cycle
             entry_corrs = corrections_by_entry.get(entry.entry_id) or []
             if entry_corrs and any(not c.retrieval_eligible for c in entry_corrs):
                 excl_corrected_ineligible += 1
@@ -675,16 +750,31 @@ class ResearchMemoryStore:
                     excl_legacy += 1
                     continue
 
+            # Strict underlying market-evidence temporal barrier (never relies on creation timestamp alone!)
+            if exclude_tail_from_utc is not None:
+                if ev_end is None:
+                    excl_missing_temporal_prov += 1
+                    continue
+                if ev_end >= exclude_tail_from_utc:
+                    excl_tail_overlap += 1
+                    continue
+
+            if exclude_after_evidence_utc is not None:
+                if ev_end is None:
+                    excl_missing_temporal_prov += 1
+                    continue
+                if ev_end >= exclude_after_evidence_utc:
+                    excl_temporal += 1
+                    continue
+
             if before_utc is not None:
                 entry_ts = datetime.fromisoformat(entry.timestamp_utc.replace("Z", "+00:00"))
                 if entry_ts >= before_utc:
                     excl_temporal += 1
                     continue
-                if entry.data_period_end_utc:
-                    end_ts = datetime.fromisoformat(entry.data_period_end_utc.replace("Z", "+00:00"))
-                    if end_ts >= before_utc:
-                        excl_temporal += 1
-                        continue
+                if ev_end is not None and ev_end >= before_utc:
+                    excl_temporal += 1
+                    continue
 
             if len(results) < limit:
                 results.append(entry)
@@ -695,6 +785,8 @@ class ResearchMemoryStore:
             + excl_validation
             + excl_legacy
             + excl_temporal
+            + excl_tail_overlap
+            + excl_missing_temporal_prov
             + excl_corrected_ineligible
         )
         audit = {
@@ -706,10 +798,20 @@ class ResearchMemoryStore:
             "excluded_validation_count": excl_validation,
             "excluded_legacy_quarantined_count": excl_legacy,
             "excluded_temporal_count": excl_temporal,
+            "excluded_tail_overlap_count": excl_tail_overlap,
+            "excluded_missing_temporal_provenance_count": excl_missing_temporal_prov,
             "excluded_corrected_ineligible_count": excl_corrected_ineligible,
+            "excluded_cross_scope_temporal_count": excl_cross_scope_temporal,
+            "temporal_evidence_barrier_utc": (
+                exclude_after_evidence_utc.isoformat() if exclude_after_evidence_utc is not None else None
+            ),
+            "excluded_tail_cutoff_utc": (
+                exclude_tail_from_utc.isoformat() if exclude_tail_from_utc is not None else None
+            ),
             "holdout_protection_enforced": bool(exclude_holdout),
             "legacy_quarantine_enforced": bool(exclude_holdout and quarantine_legacy),
             "correction_overlay_enforced": True,
+            "underlying_interval_temporal_isolation_enforced": strict_temporal_barrier,
         }
         return results, audit
 

@@ -45,6 +45,7 @@ from engine.adapters.mt5_readonly import MT5ReadOnlyAdapter
 from engine.config import PRIMARY_RESEARCH_TIMEFRAMES, ResearchConfig, get_instrument_spec
 from engine.data.acquisition import HistoricalAcquisitionManager
 from engine.data.market_library import HistoricalMarketLibrary
+from engine.data.protocol import VALID_EVALUATION_PROTOCOLS, build_evaluation_manifest_and_slice
 from engine.data.validation import validate_ohlcv
 from engine.pipeline import sync_mt5_dataset
 from engine.storage import ResearchStorage
@@ -120,7 +121,8 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--no-retries", action="store_true")
     rc.add_argument("--timeout-seconds", type=float, default=None)
     rc.add_argument("--experiment-deadline-seconds", type=float, default=DEFAULT_EXPERIMENT_DEADLINE_SECONDS)
-    rc.add_argument("--evaluation-mode", choices=["regression_70_30", "research_60_20_20"], default="regression_70_30")
+    rc.add_argument("--evaluation-mode", choices=list(VALID_EVALUATION_PROTOCOLS), default="regression_70_30")
+    rc.add_argument("--end-utc", default=None, help="Exclusive UTC upper cutoff timestamp (required for chronological_pre_exposure_60_20_20).")
     rc.add_argument("--unlock-holdout", action="store_true")
     rc.add_argument("--approve-external", action="store_true")
     rc.add_argument("--save-artifacts", action="store_true")
@@ -172,7 +174,8 @@ def main(argv: list[str] | None = None) -> int:
     we.add_argument("--deadline-seconds", type=float, default=None)
     we.add_argument("--max-requests", type=int, default=None)
     we.add_argument("--token-budget", type=int, default=None)
-    we.add_argument("--evaluation-mode", choices=["regression_70_30", "research_60_20_20"], default="research_60_20_20")
+    we.add_argument("--evaluation-mode", choices=list(VALID_EVALUATION_PROTOCOLS), default="research_60_20_20")
+    we.add_argument("--end-utc", default=None, help="Exclusive UTC upper cutoff timestamp (required for chronological_pre_exposure_60_20_20).")
     we.add_argument("--unlock-holdout", action="store_true")
     we.add_argument("--reconsideration-reason", default=None)
 
@@ -236,6 +239,13 @@ def main(argv: list[str] | None = None) -> int:
     vd.add_argument("--expected-sha256", default=None)
     er = sub.add_parser("exposure-registry-report", help="Inspect (and optionally seed) V1.5 Historical Exposure Registry.")
     er.add_argument("--seed-existing", action="store_true")
+    bm = sub.add_parser("build-evaluation-manifest", help="Inspect deterministic evaluation manifest & partition boundaries (read-only).")
+    bm.add_argument("--dataset-path", required=True)
+    bm.add_argument("--dataset-id", default=None)
+    bm.add_argument("--symbol", required=True)
+    bm.add_argument("--timeframe", required=True)
+    bm.add_argument("--evaluation-mode", choices=list(VALID_EVALUATION_PROTOCOLS), default="chronological_pre_exposure_60_20_20")
+    bm.add_argument("--end-utc", default=None)
     sub.add_parser("research-proposals", help="Inspect structured research registry summary and pending follow-up proposals.")
 
     args = parser.parse_args(argv)
@@ -454,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
                 fixed_lots=args.fixed_lots,
                 max_rounds=args.max_rounds,
                 evaluation_mode=args.evaluation_mode,
+                end_utc=args.end_utc,
                 unlock_final_holdout=bool(args.unlock_holdout),
                 experiment_deadline_seconds=bounded_deadline,
                 storage=storage,
@@ -555,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_requests=args.max_requests,
                 token_budget=args.token_budget,
                 evaluation_mode=args.evaluation_mode,
+                end_utc=args.end_utc,
                 unlock_final_holdout=bool(args.unlock_holdout),
                 reconsideration_reason=args.reconsideration_reason,
             )
@@ -619,6 +631,10 @@ def main(argv: list[str] | None = None) -> int:
                     "authorized_dataset_sha256": grant.authorized_dataset_sha256,
                     "authorized_strategy": grant.authorized_strategy,
                     "authorized_params": grant.authorized_params,
+                    "authorized_evaluation_mode": grant.authorized_evaluation_mode,
+                    "authorized_end_utc": grant.authorized_end_utc,
+                    "authorized_evaluation_manifest_fingerprint": grant.authorized_evaluation_manifest_fingerprint,
+                    "authorized_eligible_subset_fingerprint": grant.authorized_eligible_subset_fingerprint,
                     "max_requests": grant.max_requests,
                     "max_tokens": grant.max_tokens,
                     "issued_at_utc": grant.issued_at_utc,
@@ -749,6 +765,26 @@ def main(argv: list[str] | None = None) -> int:
                 "entries": entries,
             }
         )
+
+    if args.command == "build-evaluation-manifest":
+        try:
+            safe_p = storage.resolve_safe_path(Path(args.dataset_path))
+            sha = storage.compute_sha256(safe_p)
+            df_bm = storage.read_parquet(safe_p)
+            _, _, _, _, man = build_evaluation_manifest_and_slice(
+                df_bm,
+                symbol=args.symbol,
+                timeframe=args.timeframe,
+                evaluation_mode=args.evaluation_mode,
+                storage=storage,
+                dataset_id=args.dataset_id,
+                dataset_sha256=sha,
+                end_utc=args.end_utc,
+                unlock_final_holdout=False,
+            )
+            return _emit({"ok": True, "evaluation_manifest": man})
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
 
     if args.command == "research-proposals":
         reg = ResearchRegistryStore(storage)

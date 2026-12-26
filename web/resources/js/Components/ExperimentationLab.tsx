@@ -187,7 +187,37 @@ export interface LabAndWorkerState {
             timeframe: string;
             strategy_override: string | null;
             requested_provider: string;
+            model_override?: string | null;
             evaluation_mode?: string;
+            end_utc?: string | null;
+            evaluation_manifest_fingerprint?: string | null;
+            evaluation_manifest?: {
+                eligible_start_utc?: string;
+                eligible_end_utc?: string;
+                eligible_bar_count?: number;
+                excluded_tail_bar_count?: number;
+                protected_holdout_locked?: boolean;
+                training_partition?: { start_utc: string; end_utc: string; bar_count: number };
+                validation_partition?: { start_utc: string; end_utc: string; bar_count: number };
+                protected_holdout_partition?: { start_utc: string; end_utc: string; bar_count: number };
+            } | null;
+            result_summary?: {
+                cycle_status?: string;
+                research_status?: string;
+                net_profit?: number;
+                max_drawdown_pct?: number;
+                trade_count?: number;
+                grant_id?: string | null;
+                multi_year_summary?: {
+                    combined_span_years?: number;
+                    combined_annualized_return_pct?: number | null;
+                    standalone_training_net_usd?: number;
+                    standalone_validation_net_usd?: number;
+                    validation_benchmark_net_usd?: number;
+                } | null;
+                api_usage?: { requests_used?: number; tokens_used?: number } | null;
+            } | null;
+            completed_agents?: string[];
             current_stage?: string | null;
             status: string;
             deadline_exceeded?: boolean;

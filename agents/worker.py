@@ -78,6 +78,12 @@ from backtesting.models import CostModel, RiskConfig
 from backtesting.strategies.baselines import STRATEGY_REGISTRY, create_strategy
 from engine.config import get_instrument_spec
 from engine.data.market_library import HistoricalMarketLibrary
+from engine.data.protocol import (
+    PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE,
+    VALID_EVALUATION_PROTOCOLS,
+    build_evaluation_manifest_and_slice,
+    parse_strict_utc_timestamp,
+)
 from engine.storage import ResearchStorage
 
 WorkerJobStatus = Literal[
@@ -209,6 +215,10 @@ class QueuedResearchJob:
     max_requests: int = 5
     token_budget: int = 12000
     evaluation_mode: str = "research_60_20_20"
+    end_utc: str | None = None
+    evaluation_manifest: dict[str, Any] | None = None
+    evaluation_manifest_fingerprint: str | None = None
+    eligible_subset_fingerprint: str | None = None
     unlock_final_holdout: bool = False
     cost_model_config: dict[str, Any] = field(default_factory=dict)
     risk_config: dict[str, Any] = field(default_factory=dict)
@@ -301,8 +311,14 @@ def derive_completed_agent_outcomes(
     return completed, details
 
 
-def _job_config_dict(job: QueuedResearchJob, *, dataset_sha256: str | None = None) -> dict[str, Any]:
-    return {
+def _job_config_dict(
+    job: QueuedResearchJob,
+    *,
+    dataset_sha256: str | None = None,
+    evaluation_manifest_fingerprint: str | None = None,
+    eligible_subset_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    d: dict[str, Any] = {
         "experiment_name": job.experiment_name,
         "dataset_id": job.dataset_id,
         "dataset_sha256": dataset_sha256 if dataset_sha256 is not None else (job.dataset_sha256 or ""),
@@ -327,6 +343,22 @@ def _job_config_dict(job: QueuedResearchJob, *, dataset_sha256: str | None = Non
         "cost_model_config": job.cost_model_config,
         "risk_config": job.risk_config,
     }
+    eff_end = job.end_utc
+    eff_man_fp = (
+        evaluation_manifest_fingerprint
+        if evaluation_manifest_fingerprint is not None
+        else job.evaluation_manifest_fingerprint
+    )
+    eff_sub_fp = (
+        eligible_subset_fingerprint
+        if eligible_subset_fingerprint is not None
+        else job.eligible_subset_fingerprint
+    )
+    if eff_end is not None or eff_man_fp is not None or eff_sub_fp is not None:
+        d["end_utc"] = eff_end
+        d["evaluation_manifest_fingerprint"] = eff_man_fp
+        d["eligible_subset_fingerprint"] = eff_sub_fp
+    return d
 
 
 def validate_job_configuration(
@@ -348,6 +380,7 @@ def validate_job_configuration(
     max_requests: int,
     token_budget: int,
     evaluation_mode: str,
+    end_utc: str | None = None,
     cost_model_config: dict[str, Any] | None = None,
     risk_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -357,8 +390,16 @@ def validate_job_configuration(
         raise ValueError("timeframe is required.")
     if requested_provider not in ("local_deterministic", "nvidia_nim"):
         raise ValueError(f"Unsupported requested_provider [{requested_provider}].")
-    if evaluation_mode not in ("regression_70_30", "research_60_20_20"):
+    if evaluation_mode not in VALID_EVALUATION_PROTOCOLS:
         raise ValueError(f"Unsupported evaluation_mode [{evaluation_mode}].")
+    if evaluation_mode == PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE:
+        if end_utc is None or not str(end_utc).strip():
+            raise ValueError(
+                f"Evaluation protocol [{PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE}] requires an explicit UTC --end-utc cutoff."
+            )
+        parse_strict_utc_timestamp(end_utc, field_name="end_utc")
+    elif end_utc is not None and str(end_utc).strip() != "":
+        parse_strict_utc_timestamp(end_utc, field_name="end_utc")
     if reasoning_mode not in VALID_REASONING_MODES:
         raise ValueError(f"Unsupported reasoning_mode [{reasoning_mode}]; allowed: {', '.join(VALID_REASONING_MODES)}.")
 
@@ -691,11 +732,13 @@ class BackgroundResearchWorker:
         random_seed: int,
         evaluation_mode: str = "research_60_20_20",
         pinned_params: dict[str, Any] | None = None,
+        end_utc: str | None = None,
     ) -> str:
         params_part = json.dumps(pinned_params, sort_keys=True, separators=(",", ":")) if pinned_params else ""
+        end_part = f"|{end_utc}" if end_utc else ""
         raw = (
             f"{dataset_path}|{symbol.upper()}|{timeframe.upper()}|{strategy_override or 'auto'}|"
-            f"{params_part}|{requested_provider}|{model_override or 'default'}|{random_seed}|{evaluation_mode}"
+            f"{params_part}|{requested_provider}|{model_override or 'default'}|{random_seed}|{evaluation_mode}{end_part}"
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -837,10 +880,43 @@ class BackgroundResearchWorker:
             max_requests=job.max_requests,
             token_budget=job.token_budget,
             evaluation_mode=job.evaluation_mode,
+            end_utc=job.end_utc,
             cost_model_config=job.cost_model_config,
             risk_config=job.risk_config,
         )
-        recomputed_fp = compute_job_config_fingerprint(_job_config_dict(job, dataset_sha256=actual_sha))
+        # Re-verify immutable evaluation manifest & eligible subset against disk before issuing external grant!
+        live_man_fp: str | None = None
+        live_sub_fp: str | None = None
+        if job.evaluation_mode == PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE or job.end_utc is not None or job.evaluation_manifest_fingerprint is not None:
+            df_grant_check = self.storage.read_parquet(safe_ds)
+            _, _, _, _, live_manifest = build_evaluation_manifest_and_slice(
+                df_grant_check,
+                symbol=job.symbol,
+                timeframe=job.timeframe,
+                evaluation_mode=job.evaluation_mode,
+                storage=self.storage,
+                dataset_id=job.dataset_id,
+                dataset_sha256=actual_sha,
+                end_utc=job.end_utc,
+                unlock_final_holdout=job.unlock_final_holdout,
+            )
+            live_man_fp = str(live_manifest["evaluation_manifest_fingerprint"])
+            live_sub_fp = str(live_manifest["eligible_subset_fingerprint"])
+            if job.evaluation_manifest_fingerprint and job.evaluation_manifest_fingerprint != live_man_fp:
+                raise ExternalGrantError(
+                    "Evaluation manifest fingerprint mismatch before grant issuance (dataset, cutoff, or exposure registry changed)."
+                )
+            if job.eligible_subset_fingerprint and job.eligible_subset_fingerprint != live_sub_fp:
+                raise ExternalGrantError("Eligible subset fingerprint mismatch before grant issuance.")
+
+        recomputed_fp = compute_job_config_fingerprint(
+            _job_config_dict(
+                job,
+                dataset_sha256=actual_sha,
+                evaluation_manifest_fingerprint=live_man_fp,
+                eligible_subset_fingerprint=live_sub_fp,
+            )
+        )
         if job.config_fingerprint and job.config_fingerprint != recomputed_fp:
             raise ExternalGrantError("Job configuration fingerprint mismatch before grant issuance.")
         if expected_config_fingerprint is not None and expected_config_fingerprint.strip() != recomputed_fp:
@@ -864,7 +940,7 @@ class BackgroundResearchWorker:
                 f"Insufficient available daily token budget ({acct['available_tokens']}) for grant ({eff_toks})."
             )
 
-        # Level 4: issue persistent bounded single-job grant
+        # Level 4: issue persistent bounded single-job grant (bound to evaluation manifest & eligible subset!)
         grant = self.grant_store.issue_grant(
             job_id=job.job_id,
             config_fingerprint=recomputed_fp,
@@ -877,6 +953,10 @@ class BackgroundResearchWorker:
             max_requests=eff_reqs,
             max_tokens=eff_toks,
             ttl_seconds=ttl_seconds,
+            evaluation_mode=job.evaluation_mode,
+            end_utc=job.end_utc,
+            evaluation_manifest_fingerprint=live_man_fp,
+            eligible_subset_fingerprint=live_sub_fp,
         )
 
         # Level 2: attach grant_id atomically (re-verifying job is still queued!)
@@ -1062,6 +1142,7 @@ class BackgroundResearchWorker:
         max_requests: int | None = None,
         token_budget: int | None = None,
         evaluation_mode: str = "research_60_20_20",
+        end_utc: str | None = None,
         unlock_final_holdout: bool = False,
         cost_model_config: dict[str, Any] | None = None,
         risk_config: dict[str, Any] | None = None,
@@ -1116,6 +1197,7 @@ class BackgroundResearchWorker:
             max_requests=eff_max_reqs,
             token_budget=eff_tok_budget,
             evaluation_mode=evaluation_mode,
+            end_utc=end_utc,
             cost_model_config=cost_model_config,
             risk_config=risk_config,
         )
@@ -1128,6 +1210,28 @@ class BackgroundResearchWorker:
             )
         resolved_sha = computed_sha
 
+        # Build & verify immutable evaluation manifest at enqueue time whenever pre-exposure protocol or end_utc is used!
+        eval_manifest: dict[str, Any] | None = None
+        eval_manifest_fp: str | None = None
+        elig_subset_fp: str | None = None
+        canonical_end_utc: str | None = None
+        if evaluation_mode == PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE or (end_utc is not None and str(end_utc).strip() != ""):
+            df_enq = self.storage.read_parquet(safe_ds)
+            _, _, _, _, eval_manifest = build_evaluation_manifest_and_slice(
+                df_enq,
+                symbol=symbol,
+                timeframe=timeframe,
+                evaluation_mode=evaluation_mode,
+                storage=self.storage,
+                dataset_id=dataset_id,
+                dataset_sha256=resolved_sha,
+                end_utc=end_utc,
+                unlock_final_holdout=bool(unlock_final_holdout),
+            )
+            eval_manifest_fp = str(eval_manifest["evaluation_manifest_fingerprint"])
+            elig_subset_fp = str(eval_manifest["eligible_subset_fingerprint"])
+            canonical_end_utc = eval_manifest.get("exclusive_cutoff_utc")
+
         job_key = self.build_job_key(
             str(safe_ds),
             symbol,
@@ -1138,6 +1242,7 @@ class BackgroundResearchWorker:
             random_seed,
             evaluation_mode,
             validated_pinned,
+            end_utc=canonical_end_utc,
         )
 
         if validated_pinned is not None:
@@ -1156,6 +1261,8 @@ class BackgroundResearchWorker:
             parameters=resolved_params,
             evaluation_mode=evaluation_mode,
             random_seed=random_seed,
+            end_utc=canonical_end_utc,
+            evaluation_manifest_fingerprint=eval_manifest_fp,
         )
         allowed, dup_reason, _ = self.registry.check_duplicate_or_reconsideration(
             fingerprint, reconsideration_reason=reconsideration_reason
@@ -1191,6 +1298,10 @@ class BackgroundResearchWorker:
             max_requests=eff_max_reqs,
             token_budget=eff_tok_budget,
             evaluation_mode=evaluation_mode,
+            end_utc=canonical_end_utc,
+            evaluation_manifest=eval_manifest,
+            evaluation_manifest_fingerprint=eval_manifest_fp,
+            eligible_subset_fingerprint=elig_subset_fp,
             unlock_final_holdout=bool(unlock_final_holdout),
             cost_model_config=dict(cost_model_config or {}),
             risk_config=dict(risk_config or {}),
@@ -1199,7 +1310,14 @@ class BackgroundResearchWorker:
             reconsideration_reason=reconsideration_reason,
             retry_eligible=(requested_provider != "nvidia_nim"),
         )
-        job.config_fingerprint = compute_job_config_fingerprint(_job_config_dict(job, dataset_sha256=resolved_sha))
+        job.config_fingerprint = compute_job_config_fingerprint(
+            _job_config_dict(
+                job,
+                dataset_sha256=resolved_sha,
+                evaluation_manifest_fingerprint=eval_manifest_fp,
+                eligible_subset_fingerprint=elig_subset_fp,
+            )
+        )
 
         # Level 2 atomic read-modify-write transaction prevents lost concurrent enqueues!
         with self._queue_transaction() as jobs:
@@ -1625,10 +1743,56 @@ class BackgroundResearchWorker:
                 max_requests=target.max_requests,
                 token_budget=target.token_budget,
                 evaluation_mode=target.evaluation_mode,
+                end_utc=target.end_utc,
                 cost_model_config=target.cost_model_config,
                 risk_config=target.risk_config,
             )
-            recomputed_fp = compute_job_config_fingerprint(_job_config_dict(target, dataset_sha256=actual_sha))
+            exec_man_fp: str | None = None
+            exec_sub_fp: str | None = None
+            if (
+                target.evaluation_mode == PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE
+                or target.end_utc is not None
+                or target.evaluation_manifest_fingerprint is not None
+            ):
+                df_pre = self.storage.read_parquet(safe_ds)
+                _, _, _, _, pre_manifest = build_evaluation_manifest_and_slice(
+                    df_pre,
+                    symbol=target.symbol,
+                    timeframe=target.timeframe,
+                    evaluation_mode=target.evaluation_mode,
+                    storage=self.storage,
+                    dataset_id=target.dataset_id,
+                    dataset_sha256=actual_sha,
+                    end_utc=target.end_utc,
+                    unlock_final_holdout=target.unlock_final_holdout,
+                )
+                exec_man_fp = str(pre_manifest["evaluation_manifest_fingerprint"])
+                exec_sub_fp = str(pre_manifest["eligible_subset_fingerprint"])
+                if target.evaluation_manifest_fingerprint and target.evaluation_manifest_fingerprint != exec_man_fp:
+                    if authorized_grant_id or target.grant_id:
+                        self.grant_store.revoke_grant(
+                            str(authorized_grant_id or target.grant_id),
+                            reason="unauthorized_configuration_change:evaluation_manifest_tampered",
+                        )
+                    raise ExternalGrantError(
+                        "Immutable evaluation manifest fingerprint mismatch before execution; job cutoff, dataset, or exposure state changed."
+                    )
+                if target.eligible_subset_fingerprint and target.eligible_subset_fingerprint != exec_sub_fp:
+                    if authorized_grant_id or target.grant_id:
+                        self.grant_store.revoke_grant(
+                            str(authorized_grant_id or target.grant_id),
+                            reason="unauthorized_configuration_change:eligible_subset_tampered",
+                        )
+                    raise ExternalGrantError("Eligible subset fingerprint mismatch before execution.")
+
+            recomputed_fp = compute_job_config_fingerprint(
+                _job_config_dict(
+                    target,
+                    dataset_sha256=actual_sha,
+                    evaluation_manifest_fingerprint=exec_man_fp,
+                    eligible_subset_fingerprint=exec_sub_fp,
+                )
+            )
             if target.config_fingerprint and target.config_fingerprint != recomputed_fp:
                 if authorized_grant_id or target.grant_id:
                     self.grant_store.revoke_grant(
@@ -1653,6 +1817,9 @@ class BackgroundResearchWorker:
                         require_remaining_requests=1,
                         require_remaining_tokens=1,
                         forbid_if_ever_started=True,
+                        evaluation_manifest_fingerprint=exec_man_fp,
+                        eligible_subset_fingerprint=exec_sub_fp,
+                        end_utc=target.end_utc,
                     )
                 except ExternalGrantError as grant_err:
                     err_msg = f"Blocked unauthorized external NVIDIA background job: {grant_err}"
@@ -1975,6 +2142,8 @@ class BackgroundResearchWorker:
                 risk_config=claimed_target.risk_config or None,
                 max_rounds=claimed_target.max_rounds,
                 evaluation_mode=claimed_target.evaluation_mode,  # type: ignore[arg-type]
+                end_utc=claimed_target.end_utc,
+                expected_manifest_fingerprint=claimed_target.evaluation_manifest_fingerprint,
                 unlock_final_holdout=claimed_target.unlock_final_holdout,
                 experiment_deadline_seconds=float(claimed_target.deadline_seconds),
                 cancel_check=_should_cancel,
@@ -2009,6 +2178,12 @@ class BackgroundResearchWorker:
                 "degraded": is_degraded,
                 "degraded_reason": output.get("degraded_reason"),
                 "evaluation_mode": claimed_target.evaluation_mode,
+                "exclusive_cutoff_utc": claimed_target.end_utc,
+                "evaluation_manifest_fingerprint": (output.get("evaluation_manifest") or {}).get("evaluation_manifest_fingerprint"),
+                "eligible_subset_fingerprint": (output.get("evaluation_manifest") or {}).get("eligible_subset_fingerprint"),
+                "eligible_bar_count": (output.get("evaluation_manifest") or {}).get("eligible_bar_count"),
+                "excluded_tail_bar_count": (output.get("evaluation_manifest") or {}).get("excluded_tail_bar_count"),
+                "protected_holdout_locked": (output.get("evaluation_manifest") or {}).get("protected_holdout_locked", True),
                 "parameters_pinned": claimed_target.pinned_params is not None,
                 "completed_agents": list(derived_completed_agents),
                 "agent_completion_details": dict(derived_completion_details),
@@ -2019,6 +2194,18 @@ class BackgroundResearchWorker:
                 "net_profit": output["backtest_summary"]["metrics"]["net_profit"],
                 "max_drawdown_pct": output["backtest_summary"]["metrics"]["max_drawdown_pct"],
                 "trade_count": output["backtest_summary"]["metrics"]["trade_count"],
+                "multi_year_summary": (
+                    {
+                        "combined_span_years": (output.get("multi_year_report") or {}).get("combined_training_and_validation", {}).get("span_years"),
+                        "combined_annualized_return_pct": (output.get("multi_year_report") or {}).get("combined_training_and_validation", {}).get("annualized_return_pct"),
+                        "combined_annualized_volatility_pct": (output.get("multi_year_report") or {}).get("combined_training_and_validation", {}).get("annualized_volatility_pct"),
+                        "standalone_training_net_usd": (output.get("multi_year_report") or {}).get("standalone_training", {}).get("net_profit_usd"),
+                        "standalone_validation_net_usd": (output.get("multi_year_report") or {}).get("standalone_validation", {}).get("net_profit_usd"),
+                        "validation_benchmark_net_usd": (output.get("multi_year_report") or {}).get("validation_benchmark", {}).get("net_profit_usd"),
+                    }
+                    if output.get("multi_year_report")
+                    else None
+                ),
                 "api_usage": api_u,
                 "heartbeat_beats": hb_thread.beat_count,
             }

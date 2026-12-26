@@ -43,7 +43,8 @@ export function BackgroundResearchControlCenter({
     const [busy, setBusy] = useState<string | null>(null);
     const [dsUuid, setDsUuid] = useState(validDatasets[0]?.uuid ?? '');
     const [strategyName, setStrategyName] = useState('ma_crossover');
-    const [evalMode, setEvalMode] = useState<'research_60_20_20' | 'regression_70_30'>('research_60_20_20');
+    const [evalMode, setEvalMode] = useState<'chronological_pre_exposure_60_20_20' | 'research_60_20_20' | 'regression_70_30'>('chronological_pre_exposure_60_20_20');
+    const [endUtc, setEndUtc] = useState('2026-09-28T00:00:00Z');
     const [seed, setSeed] = useState('42');
     const [reconsiderationReason, setReconsiderationReason] = useState('');
 
@@ -117,6 +118,7 @@ export function BackgroundResearchControlCenter({
                 random_seed: Number(seed),
                 max_rounds: 1,
                 evaluation_mode: evalMode,
+                end_utc: evalMode === 'chronological_pre_exposure_60_20_20' ? endUtc.trim() : undefined,
                 reconsideration_reason: reconsiderationReason.trim() || undefined,
             },
             {
@@ -574,13 +576,27 @@ export function BackgroundResearchControlCenter({
                                 <label className="block text-slate-400">Evaluation Protocol</label>
                                 <select
                                     value={evalMode}
-                                    onChange={(e) => setEvalMode(e.target.value as 'research_60_20_20' | 'regression_70_30')}
+                                    onChange={(e) => setEvalMode(e.target.value as 'chronological_pre_exposure_60_20_20' | 'research_60_20_20' | 'regression_70_30')}
                                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
                                 >
+                                    <option value="chronological_pre_exposure_60_20_20">Pre-Exposure 60/20/20 (Exclusive Cutoff + Holdout Locked)</option>
                                     <option value="research_60_20_20">Strict 60/20/20 (Holdout Locked)</option>
                                     <option value="regression_70_30">Legacy 70/30 Regression</option>
                                 </select>
                             </div>
+                            {evalMode === 'chronological_pre_exposure_60_20_20' && (
+                                <div>
+                                    <label className="block text-slate-400">Exclusive Upper Cutoff (UTC)</label>
+                                    <input
+                                        type="text"
+                                        required
+                                        value={endUtc}
+                                        onChange={(e) => setEndUtc(e.target.value)}
+                                        placeholder="2026-09-28T00:00:00Z"
+                                        className="mt-1 w-full rounded-lg border border-cyan-800 bg-slate-950 px-2.5 py-1.5 font-mono text-cyan-200"
+                                    />
+                                </div>
+                            )}
                             <div>
                                 <label className="block text-slate-400">Reconsideration Reason (Optional)</label>
                                 <input
@@ -637,9 +653,33 @@ export function BackgroundResearchControlCenter({
                                             ) : null}
                                         </div>
                                         <div className="text-[11px] text-slate-400">
-                                            provider={j.requested_provider} · mode={j.evaluation_mode ?? 'research_60_20_20'} ·{' '}
+                                            provider={j.requested_provider}{j.model_override ? ` (${j.model_override})` : ''} · mode={j.evaluation_mode ?? 'research_60_20_20'}
+                                            {j.end_utc ? ` · cutoff<${j.end_utc}` : ''} ·{' '}
                                             {j.current_stage ? `stage=${j.current_stage}` : formatUtc(j.created_at_utc)}
                                         </div>
+                                        {j.evaluation_manifest && (
+                                            <div className="text-[10px] font-mono text-slate-400">
+                                                eligible={j.evaluation_manifest.eligible_bar_count?.toLocaleString()} bars
+                                                ({j.evaluation_manifest.eligible_start_utc?.slice(0, 10)} → {j.evaluation_manifest.eligible_end_utc?.slice(0, 10)})
+                                                · excluded_tail={j.evaluation_manifest.excluded_tail_bar_count?.toLocaleString()}
+                                                · holdout={j.evaluation_manifest.protected_holdout_locked ? 'LOCKED' : 'unlocked'}
+                                                {j.evaluation_manifest_fingerprint ? ` · mf=${j.evaluation_manifest_fingerprint.slice(0, 10)}` : ''}
+                                            </div>
+                                        )}
+                                        {j.result_summary && (
+                                            <div className="text-[10px] font-mono text-emerald-300/90">
+                                                verdict={j.result_summary.research_status ?? j.result_summary.cycle_status}
+                                                · combined={j.result_summary.net_profit?.toFixed(2)} USD ({j.result_summary.trade_count} trades, maxDD {j.result_summary.max_drawdown_pct?.toFixed(2)}%)
+                                                {j.result_summary.multi_year_summary ? (
+                                                    <>
+                                                        {' '}· train={j.result_summary.multi_year_summary.standalone_training_net_usd?.toFixed(2)}
+                                                        {' '}· val={j.result_summary.multi_year_summary.standalone_validation_net_usd?.toFixed(2)}
+                                                        {' '}· bench={j.result_summary.multi_year_summary.validation_benchmark_net_usd?.toFixed(2)}
+                                                    </>
+                                                ) : null}
+                                                {j.result_summary.api_usage ? ` · ${j.result_summary.api_usage.requests_used ?? 0} req / ${j.result_summary.api_usage.tokens_used ?? 0} tok` : ''}
+                                            </div>
+                                        )}
                                         {j.error_message && (
                                             <div className="text-[11px] text-amber-300">{j.error_message}</div>
                                         )}

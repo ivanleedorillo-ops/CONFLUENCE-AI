@@ -236,4 +236,57 @@ class MarketLibraryV15Test extends TestCase
                 && ($process->environment['NVIDIA_NIM_ENABLED'] ?? 'false') === 'false';
         });
     }
+
+    public function test_v151_pre_exposure_protocol_enforces_end_utc_and_forwards_cutoff(): void
+    {
+        $parquetPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'market_data'.DIRECTORY_SEPARATOR.'processed'.DIRECTORY_SEPARATOR.'XAUUSD_H1_v2.parquet';
+        file_put_contents($parquetPath, 'synthetic-v2-xauusd-h1');
+        $sha = hash_file('sha256', $parquetPath);
+
+        $dataset = app(MarketDatasetRegistry::class)->register([
+            'symbol' => 'XAUUSD',
+            'timeframe' => 'H1',
+            'source' => 'mt5',
+            'status' => MarketDataset::STATUS_VALIDATED,
+            'period_start' => '2021-12-27T01:00:00Z',
+            'period_end' => '2026-12-25T01:00:00Z',
+            'bar_count' => 29396,
+            'storage_path' => $parquetPath,
+            'sha256' => $sha,
+        ]);
+
+        // 1. Missing end_utc for chronological_pre_exposure_60_20_20 must be rejected before calling Python!
+        Process::fake();
+        $this->post('/research/worker/enqueue', [
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_name' => 'ma_crossover',
+            'provider' => 'local_deterministic',
+            'evaluation_mode' => 'chronological_pre_exposure_60_20_20',
+        ])->assertRedirect()
+            ->assertSessionHas('flash.type', 'error');
+        Process::assertNothingRan();
+
+        // 2. Valid end_utc forwards exact --evaluation-mode and --end-utc flags cleanly
+        Process::fake([
+            '*' => Process::result(output: json_encode([
+                'ok' => true,
+                'job' => ['job_id' => 'job-v151-test'],
+            ], JSON_THROW_ON_ERROR)),
+        ]);
+        $this->post('/research/worker/enqueue', [
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_name' => 'ma_crossover',
+            'provider' => 'local_deterministic',
+            'evaluation_mode' => 'chronological_pre_exposure_60_20_20',
+            'end_utc' => '2026-09-28T00:00:00Z',
+        ])->assertRedirect()
+            ->assertSessionHas('flash.type', 'success');
+
+        Process::assertRan(function ($process) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, '--evaluation-mode chronological_pre_exposure_60_20_20')
+                && str_contains($cmd, '--end-utc 2026-09-28T00:00:00Z');
+        });
+    }
 }

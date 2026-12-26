@@ -618,9 +618,14 @@ class PythonEngineBridge
                 $args[] = '--no-retries';
             }
             $evalMode = (string) ($options['evaluation_mode'] ?? $cfg['evaluation_mode'] ?? '');
-            if ($evalMode === 'research_60_20_20' || $evalMode === 'regression_70_30') {
+            if (in_array($evalMode, ['research_60_20_20', 'regression_70_30', 'chronological_pre_exposure_60_20_20'], true)) {
                 $args[] = '--evaluation-mode';
                 $args[] = $evalMode;
+            }
+            $endUtc = isset($options['end_utc']) ? trim((string) $options['end_utc']) : (isset($cfg['end_utc']) ? trim((string) $cfg['end_utc']) : '');
+            if ($endUtc !== '') {
+                $args[] = '--end-utc';
+                $args[] = $endUtc;
             }
             if ((bool) ($options['unlock_final_holdout'] ?? $cfg['unlock_final_holdout'] ?? false)) {
                 $args[] = '--unlock-holdout';
@@ -959,6 +964,7 @@ class PythonEngineBridge
             'deadline_seconds' => '--deadline-seconds',
             'max_requests' => '--max-requests',
             'token_budget' => '--token-budget',
+            'end_utc' => '--end-utc',
         ] as $optKey => $cliFlag) {
             if (isset($extraOptions[$optKey]) && $extraOptions[$optKey] !== null && $extraOptions[$optKey] !== '') {
                 $args[] = $cliFlag;

@@ -191,6 +191,8 @@ def run_three_way_evaluation(
     train_ratio: float = 0.60,
     validation_ratio: float = 0.20,
     evaluate_holdout: bool = False,
+    evaluation_mode_label: str = "research_60_20_20",
+    return_results: bool = False,
 ) -> dict[str, Any]:
     """Execute strict 60/20/20 chronological protocol enforcing real partition boundaries.
 
@@ -236,8 +238,8 @@ def run_three_way_evaluation(
     active_eval = holdout_summary if holdout_summary is not None else val_res.to_summary_dict()
     active_bench = holdout_bench_summary if holdout_bench_summary is not None else val_bench_res.to_summary_dict()
 
-    return {
-        "evaluation_mode": "research_60_20_20",
+    payload: dict[str, Any] = {
+        "evaluation_mode": evaluation_mode_label,
         "train_ratio": train_ratio,
         "validation_ratio": validation_ratio,
         "holdout_ratio": round(1.0 - train_ratio - validation_ratio, 4),
@@ -255,11 +257,20 @@ def run_three_way_evaluation(
             float(active_eval["metrics"]["net_profit"]) > float(active_bench["metrics"]["net_profit"])
         ),
         "methodology_note": (
-            "Strict 60/20/20 chronological split enforced: hypothesis development reads ONLY the 60% training "
+            f"Strict {evaluation_mode_label} chronological split enforced: hypothesis development reads ONLY the 60% training "
             "partition; validation runs on the 20% middle partition; the final 20% holdout remains locked "
             "unless explicitly unlocked."
         ),
     }
+    if return_results:
+        payload["_results"] = {
+            "train_res": train_res,
+            "val_res": val_res,
+            "val_bench_res": val_bench_res,
+            "train_df": train_df,
+            "val_df": val_df,
+        }
+    return payload
 
 
 def run_cost_sensitivity(

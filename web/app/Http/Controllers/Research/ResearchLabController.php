@@ -74,7 +74,8 @@ class ResearchLabController extends Controller
             'reasoning_mode' => ['sometimes', 'string', 'in:auto,default,disable_thinking,reasoning_budget'],
             'pin_strategy' => ['sometimes', 'boolean'],
             'pin_params' => ['sometimes', 'boolean'],
-            'evaluation_mode' => ['sometimes', 'string', 'in:regression_70_30,research_60_20_20'],
+            'evaluation_mode' => ['sometimes', 'string', 'in:regression_70_30,research_60_20_20,chronological_pre_exposure_60_20_20'],
+            'end_utc' => ['nullable', 'string', 'max:64'],
             'unlock_final_holdout' => ['sometimes', 'boolean'],
             'approve_external' => ['sometimes', 'boolean'],
             'execution_mode' => ['sometimes', 'string', 'in:sync,async'],
@@ -130,6 +131,7 @@ class ResearchLabController extends Controller
                 'pin_strategy' => (bool) ($validated['pin_strategy'] ?? true),
                 'pin_params' => (bool) ($validated['pin_params'] ?? false),
                 'evaluation_mode' => $validated['evaluation_mode'] ?? 'regression_70_30',
+                'end_utc' => isset($validated['end_utc']) && trim((string) $validated['end_utc']) !== '' ? trim((string) $validated['end_utc']) : null,
                 'unlock_final_holdout' => (bool) ($validated['unlock_final_holdout'] ?? false),
                 'approve_external' => $approveExternal,
             ];
@@ -148,6 +150,8 @@ class ResearchLabController extends Controller
                     'token_budget' => $options['token_budget'],
                     'pin_strategy' => $options['pin_strategy'],
                     'pin_params' => $options['pin_params'],
+                    'evaluation_mode' => $options['evaluation_mode'],
+                    'end_utc' => $options['end_utc'],
                 ],
             ]);
 
@@ -435,9 +439,18 @@ class ResearchLabController extends Controller
             'model' => ['nullable', 'string', 'max:128'],
             'random_seed' => ['sometimes', 'integer', 'min:0', 'max:2147483647'],
             'max_rounds' => ['sometimes', 'integer', 'min:1', 'max:3'],
-            'evaluation_mode' => ['sometimes', 'string', 'in:regression_70_30,research_60_20_20'],
+            'evaluation_mode' => ['sometimes', 'string', 'in:regression_70_30,research_60_20_20,chronological_pre_exposure_60_20_20'],
+            'end_utc' => ['nullable', 'string', 'max:64'],
             'reconsideration_reason' => ['nullable', 'string', 'max:300'],
         ]);
+
+        if (($validated['evaluation_mode'] ?? 'research_60_20_20') === 'chronological_pre_exposure_60_20_20'
+            && empty(trim((string) ($validated['end_utc'] ?? '')))) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'Protocol chronological_pre_exposure_60_20_20 requires an explicit exclusive UTC cutoff (end_utc).',
+            ]);
+        }
 
         if ($validated['provider'] === 'nvidia_nim') {
             return back()->with('flash', [
@@ -449,6 +462,10 @@ class ResearchLabController extends Controller
         $dataset = MarketDataset::query()->where('uuid', $validated['dataset_uuid'])->firstOrFail();
 
         try {
+            $extraOptions = [];
+            if (! empty(trim((string) ($validated['end_utc'] ?? '')))) {
+                $extraOptions['end_utc'] = trim((string) $validated['end_utc']);
+            }
             $res = $this->engineBridge->workerEnqueue(
                 dataset: $dataset,
                 strategyOverride: $validated['strategy_name'] ?? null,
@@ -458,6 +475,7 @@ class ResearchLabController extends Controller
                 maxRounds: (int) ($validated['max_rounds'] ?? 1),
                 evaluationMode: $validated['evaluation_mode'] ?? 'research_60_20_20',
                 reconsiderationReason: $validated['reconsideration_reason'] ?? null,
+                extraOptions: $extraOptions,
             );
 
             return back()->with('flash', [
