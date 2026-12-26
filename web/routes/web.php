@@ -9,6 +9,10 @@ Route::get('/', [DashboardController::class, 'index'])->name('dashboard');
 
 Route::prefix('research')->name('research.')->group(function () {
     Route::post('/datasets/sync', [ResearchActionController::class, 'syncDatasets'])->name('datasets.sync');
+    Route::post('/datasets/discover', [ResearchActionController::class, 'discoverMt5Coverage'])->name('datasets.discover');
+    Route::post('/datasets/acquire', [ResearchActionController::class, 'acquireHistoricalDatasets'])->name('datasets.acquire');
+    Route::post('/datasets/acquisition/control', [ResearchActionController::class, 'controlAcquisition'])->name('datasets.acquisition.control');
+    Route::post('/datasets/{marketDataset:uuid}/verify', [ResearchActionController::class, 'verifyDataset'])->name('datasets.verify');
     Route::post('/strategies', [ResearchActionController::class, 'storeStrategy'])->name('strategies.store');
     Route::post('/experiments', [ResearchActionController::class, 'storeAndRunExperiment'])->name('experiments.store');
     Route::post('/experiments/{experiment:uuid}/run', [ResearchActionController::class, 'runExperiment'])->name('experiments.run');
@@ -24,6 +28,8 @@ Route::prefix('research')->name('research.')->group(function () {
 
 Route::prefix('api/research')->name('api.research.')->group(function () {
     Route::get('/health', [DashboardController::class, 'health'])->name('health');
+    Route::get('/datasets/library', [DashboardController::class, 'marketLibraryApi'])->name('datasets.library');
+    Route::get('/datasets/{marketDataset:uuid}/quality', [ResearchActionController::class, 'showDatasetQualityReport'])->name('datasets.quality');
     Route::get('/worker/status', [ResearchLabController::class, 'workerStatusApi'])->name('worker.status');
     Route::get('/backtests/{backtestRun:uuid}', [ResearchActionController::class, 'showBacktestRun'])->name('backtests.show');
     Route::get('/lab/experiments/{experiment:uuid}', [ResearchLabController::class, 'showLabExperiment'])->name('lab.experiments.show');

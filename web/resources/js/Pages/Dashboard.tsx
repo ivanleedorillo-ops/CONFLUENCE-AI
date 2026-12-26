@@ -3,6 +3,7 @@ import { Head, router, usePage } from '@inertiajs/react';
 import { BacktestDetailPayload, BacktestVisualizerPanel } from '../Components/BacktestCharts';
 import { BackgroundResearchControlCenter } from '../Components/BackgroundResearchControlCenter';
 import { ExperimentationLab, LabAndWorkerState } from '../Components/ExperimentationLab';
+import { MarketLibraryPanel, MarketLibraryState } from '../Components/MarketLibraryPanel';
 
 interface FlashMessage {
     type: 'success' | 'warning' | 'error';
@@ -178,6 +179,7 @@ interface SystemHealth {
 interface DashboardProps {
     overview: OverviewProps;
     datasets: DatasetItem[];
+    marketLibrary: MarketLibraryState;
     agents: AgentItem[];
     strategies: StrategyItem[];
     experiments: ExperimentItem[];
@@ -257,6 +259,7 @@ function statusBadgeClass(status: string): string {
 export default function Dashboard({
     overview,
     datasets,
+    marketLibrary,
     agents,
     strategies,
     experiments,
@@ -586,80 +589,13 @@ export default function Dashboard({
                         />
                     )}
 
-                    {/* MARKET DATASETS TAB */}
+                    {/* MARKET DATASETS TAB (V1.5 Historical Market Library) */}
                     {activeTab === 'datasets' && (
-                        <div className="space-y-6">
-                            <div className="flex flex-wrap items-center justify-between gap-4">
-                                <div>
-                                    <h1 className="text-2xl font-bold">Market Datasets</h1>
-                                    <p className="text-sm text-slate-400">
-                                        Historical OHLCV Parquet datasets stored on E:\CONFLUENCE-DATA with SHA-256 provenance.
-                                    </p>
-                                </div>
-                                <button
-                                    type="button"
-                                    disabled={busyAction !== null}
-                                    onClick={handleMt5Sync}
-                                    className="rounded-lg border border-cyan-700 bg-cyan-950 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
-                                >
-                                    {busyAction === 'sync' ? 'Syncing MT5...' : 'Fetch 90d Historical Bars (Read-Only MT5)'}
-                                </button>
-                            </div>
-
-                            {datasets.length === 0 ? (
-                                <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
-                                    No market datasets registered in MariaDB yet. Click "Fetch 90d Historical Bars" above.
-                                </div>
-                            ) : (
-                                <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
-                                    <table className="w-full text-left text-xs">
-                                        <thead className="border-b border-slate-800 text-slate-400">
-                                            <tr>
-                                                <th className="p-3">Instrument</th>
-                                                <th className="p-3">Source</th>
-                                                <th className="p-3">Status</th>
-                                                <th className="p-3">Bars</th>
-                                                <th className="p-3">UTC Period</th>
-                                                <th className="p-3">Quality Audit</th>
-                                                <th className="p-3">SHA-256</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody className="divide-y divide-slate-800/70">
-                                            {datasets.map((d) => (
-                                                <tr key={d.uuid} className="hover:bg-slate-800/40">
-                                                    <td className="p-3 font-semibold text-slate-100">
-                                                        {d.symbol} <span className="text-cyan-400">{d.timeframe}</span>
-                                                    </td>
-                                                    <td className="p-3 uppercase text-slate-400">{d.source}</td>
-                                                    <td className="p-3">
-                                                        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(d.status)}`}>
-                                                            {d.status}
-                                                        </span>
-                                                    </td>
-                                                    <td className="p-3 font-mono">{d.bar_count.toLocaleString()}</td>
-                                                    <td className="p-3 text-slate-300">
-                                                        <div>{formatDate(d.period_start)}</div>
-                                                        <div className="text-slate-500">→ {formatDate(d.period_end)}</div>
-                                                    </td>
-                                                    <td className="p-3 text-slate-400">
-                                                        {d.validation ? (
-                                                            <>
-                                                                dup:{d.validation.duplicate_timestamp_count ?? 0} ·
-                                                                ohlcErr:{d.validation.invalid_ohlc_count ?? 0} ·
-                                                                gaps:{d.validation.unexpected_gap_count ?? 0}
-                                                            </>
-                                                        ) : (
-                                                            '—'
-                                                        )}
-                                                    </td>
-                                                    <td className="p-3 font-mono text-slate-500">{d.sha256_short ?? '—'}</td>
-                                                </tr>
-                                            ))}
-                                        </tbody>
-                                    </table>
-                                </div>
-                            )}
-                        </div>
+                        <MarketLibraryPanel
+                            marketLibrary={marketLibrary}
+                            busyAction={busyAction}
+                            setBusyAction={setBusyAction}
+                        />
                     )}
 
                     {/* STRATEGIES TAB */}

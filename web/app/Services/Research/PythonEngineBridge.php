@@ -161,6 +161,219 @@ class PythonEngineBridge
     }
 
     /**
+     * V1.5 Read-only MT5 historical coverage discovery (separate from AI research grants; never forwards NVIDIA env).
+     *
+     * @param  list<string>  $symbols
+     * @param  list<string>  $timeframes
+     * @return array<string, mixed>
+     */
+    public function discoverMt5Coverage(
+        array $symbols = ['XAUUSD', 'EURUSD'],
+        array $timeframes = ['M15', 'H1', 'H4'],
+        int $years = 5
+    ): array {
+        $args = array_merge(
+            ['mt5-discover-coverage', '--years', (string) max(1, min($years, 10)), '--symbols'],
+            array_values($symbols),
+            ['--timeframes'],
+            array_values($timeframes)
+        );
+
+        $payload = $this->invokeCli($args, timeoutSeconds: 180, forwardNimEnv: false);
+
+        $this->audit->record(
+            eventType: 'market_library.mt5_discovery',
+            context: [
+                'ok' => (bool) ($payload['ok'] ?? false),
+                'symbols' => array_values($symbols),
+                'timeframes' => array_values($timeframes),
+                'requested_max_years' => $years,
+                'server' => $payload['broker_account']['server'] ?? null,
+                'terminal_maxbars' => $payload['terminal']['maxbars'] ?? null,
+            ],
+            severity: ($payload['ok'] ?? false) ? AuditEvent::SEVERITY_INFO : AuditEvent::SEVERITY_WARNING,
+        );
+
+        return $payload;
+    }
+
+    /**
+     * Idempotently register a validated V1.5 historical manifest in MariaDB by SHA-256 without overwriting prior versions.
+     *
+     * @param  array<string, mixed>  $manifest
+     */
+    public function registerManifestDataset(array $manifest, ?string $correlationId = null): ?MarketDataset
+    {
+        if (($manifest['quality_status'] ?? '') === 'quarantined') {
+            return null;
+        }
+        $sha = strtolower(trim((string) ($manifest['sha256'] ?? '')));
+        if ($sha === '' || MarketDataset::query()->where('sha256', $sha)->exists()) {
+            return null;
+        }
+
+        return $this->datasetRegistry->register([
+            'symbol' => $manifest['symbol'],
+            'timeframe' => $manifest['timeframe'],
+            'source' => $manifest['source'] ?? 'mt5',
+            'source_server' => (string) ($manifest['broker_server'] ?? 'MT5-ReadOnly'),
+            'status' => MarketDataset::STATUS_VALIDATED,
+            'period_start' => $manifest['period_start_utc'] ?? $manifest['period_start'],
+            'period_end' => $manifest['period_end_utc'] ?? $manifest['period_end'],
+            'bar_count' => (int) ($manifest['bar_count'] ?? 0),
+            'storage_path' => $manifest['storage_path'],
+            'sha256' => $sha,
+            'metadata' => [
+                'schema_version' => $manifest['schema_version'] ?? 'v1.5',
+                'dataset_uuid' => $manifest['dataset_uuid'] ?? null,
+                'dataset_version' => $manifest['dataset_version'] ?? 1,
+                'dataset_role' => $manifest['dataset_role'] ?? 'expanded_historical_archive',
+                'coverage_tier' => $manifest['coverage_tier'] ?? null,
+                'span_days' => $manifest['span_days'] ?? null,
+                'span_years' => $manifest['span_years'] ?? null,
+                'maxbars_cap_reached' => (bool) ($manifest['maxbars_cap_reached'] ?? false),
+                'raw_path' => $manifest['raw_path'] ?? null,
+                'raw_sha256' => $manifest['raw_sha256'] ?? null,
+                'file_size_bytes' => $manifest['file_size_bytes'] ?? null,
+                'compression' => $manifest['compression'] ?? 'zstd',
+                'quality_status' => $manifest['quality_status'] ?? 'validated',
+                'quality_report_path' => $manifest['quality_report_path'] ?? null,
+                'spread_quality_grade' => $manifest['spread_quality_grade'] ?? null,
+                'gap_summary' => $manifest['gap_summary'] ?? null,
+                'validation' => $manifest['validation'] ?? null,
+                'symbol_spec' => $manifest['instrument_metadata'] ?? null,
+                'parent_dataset_sha256s' => $manifest['parent_dataset_sha256s'] ?? [],
+                'exposure_status' => $manifest['exposure_status'] ?? null,
+                'research_eligibility' => $manifest['research_eligibility'] ?? null,
+            ],
+        ], $correlationId);
+    }
+
+    /**
+     * V1.5 Chunked, resumable read-only MT5 multi-year acquisition (NEVER forwards NVIDIA env or triggers AI research).
+     *
+     * @param  list<string>  $symbols
+     * @param  list<string>  $timeframes
+     * @return array{ok: bool, job_id: ?string, status: string, registered: list<MarketDataset>, skipped_duplicates: list<mixed>, quarantined: list<mixed>, errors: list<mixed>, payload: array<string, mixed>}
+     */
+    public function acquireHistoricalDatasets(
+        array $symbols = ['XAUUSD', 'EURUSD'],
+        array $timeframes = ['M15', 'H1', 'H4'],
+        int $years = 5,
+        ?string $resumeJobId = null,
+        ?string $correlationId = null
+    ): array {
+        $args = array_merge(
+            ['acquire-historical', '--years', (string) max(1, min($years, 10)), '--symbols'],
+            array_values($symbols),
+            ['--timeframes'],
+            array_values($timeframes)
+        );
+        if ($resumeJobId !== null && trim($resumeJobId) !== '') {
+            $args[] = '--resume-job-id';
+            $args[] = trim($resumeJobId);
+        }
+
+        // Strictly read-only MT5 historical download — NEVER forwards NVIDIA credentials!
+        $payload = $this->invokeCli($args, timeoutSeconds: 600, forwardNimEnv: false);
+
+        $registered = [];
+        foreach (($payload['published_datasets'] ?? []) as $manifest) {
+            if (! is_array($manifest)) {
+                continue;
+            }
+            $ds = $this->registerManifestDataset($manifest, $correlationId);
+            if ($ds !== null) {
+                $registered[] = $ds;
+            }
+        }
+
+        $this->audit->record(
+            eventType: 'market_library.acquisition_finished',
+            context: [
+                'ok' => (bool) ($payload['ok'] ?? false),
+                'job_id' => $payload['job_id'] ?? null,
+                'status' => $payload['status'] ?? 'unknown',
+                'registered_count' => count($registered),
+                'quarantined_count' => count($payload['quarantined_datasets'] ?? []),
+                'duplicate_skipped_count' => count($payload['duplicate_datasets_skipped'] ?? []),
+                'error_count' => count($payload['errors'] ?? []),
+                'auto_research_triggered' => false,
+            ],
+            severity: ($payload['ok'] ?? false) ? AuditEvent::SEVERITY_INFO : AuditEvent::SEVERITY_WARNING,
+            correlationId: $correlationId,
+        );
+
+        return [
+            'ok' => (bool) ($payload['ok'] ?? false),
+            'job_id' => $payload['job_id'] ?? null,
+            'status' => (string) ($payload['status'] ?? 'unknown'),
+            'registered' => $registered,
+            'skipped_duplicates' => $payload['duplicate_datasets_skipped'] ?? [],
+            'quarantined' => $payload['quarantined_datasets'] ?? [],
+            'errors' => $payload['errors'] ?? [],
+            'payload' => $payload,
+        ];
+    }
+
+    /**
+     * Control an acquisition job (pause, cancel, resume) without touching AI worker state.
+     *
+     * @return array<string, mixed>
+     */
+    public function acquisitionControl(string $jobId, string $action): array
+    {
+        $res = $this->invokeCli(
+            ['acquisition-control', '--job-id', trim($jobId), '--action', trim($action)],
+            timeoutSeconds: 30,
+            forwardNimEnv: false,
+        );
+        $this->audit->record(
+            eventType: 'market_library.acquisition_control',
+            context: ['job_id' => $jobId, 'action' => $action, 'ok' => (bool) ($res['ok'] ?? false)],
+        );
+
+        return $res;
+    }
+
+    /**
+     * Re-verify SHA-256 checksum and OHLCV integrity of a registered MarketDataset (read-only).
+     *
+     * @return array<string, mixed>
+     */
+    public function verifyDatasetIntegrity(MarketDataset $dataset): array
+    {
+        $args = [
+            'verify-dataset',
+            '--path', $dataset->storage_path,
+            '--symbol', $dataset->symbol,
+            '--timeframe', $dataset->timeframe,
+        ];
+        if (! empty($dataset->sha256)) {
+            $args[] = '--expected-sha256';
+            $args[] = (string) $dataset->sha256;
+        }
+
+        $res = $this->invokeCli($args, timeoutSeconds: 120, forwardNimEnv: false);
+        $this->audit->record(
+            eventType: 'market_library.dataset_verified',
+            context: [
+                'dataset_uuid' => $dataset->uuid,
+                'symbol' => $dataset->symbol,
+                'timeframe' => $dataset->timeframe,
+                'ok' => (bool) ($res['ok'] ?? false),
+                'checksum_verified' => (bool) ($res['checksum_verified'] ?? false),
+                'quality_status' => $res['quality_status'] ?? null,
+            ],
+            severity: ($res['ok'] ?? false) ? AuditEvent::SEVERITY_INFO : AuditEvent::SEVERITY_WARNING,
+            subjectType: MarketDataset::class,
+            subjectIdentifier: $dataset->uuid,
+        );
+
+        return $res;
+    }
+
+    /**
      * Execute a pending Experiment using the deterministic Python backtesting engine.
      *
      * @param  array<string, mixed>  $options

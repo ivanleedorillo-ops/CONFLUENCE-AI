@@ -168,6 +168,7 @@ class DashboardController extends Controller
         $researchMemory = $this->readResearchMemoryEntries(40);
         $systemHealth = $this->collectSystemHealth();
         $labState = $this->collectLabAndWorkerState();
+        $marketLibrary = $this->collectMarketLibraryState($labState['worker']['budget']['storage'] ?? null);
 
         $overview = [
             'datasets_total' => MarketDataset::count(),
@@ -185,6 +186,7 @@ class DashboardController extends Controller
         return Inertia::render('Dashboard', [
             'overview' => $overview,
             'datasets' => $datasets,
+            'marketLibrary' => $marketLibrary,
             'agents' => $agents,
             'strategies' => $strategies,
             'experiments' => $experiments,
@@ -199,6 +201,11 @@ class DashboardController extends Controller
     public function health(): JsonResponse
     {
         return response()->json($this->collectSystemHealth());
+    }
+
+    public function marketLibraryApi(): JsonResponse
+    {
+        return response()->json($this->collectMarketLibraryState());
     }
 
     /**
@@ -732,6 +739,265 @@ class DashboardController extends Controller
             'nvidia_nim_enabled' => (bool) config('confluence.nvidia_nim.enabled', false),
             'nvidia_nim_key_configured' => ! empty(config('confluence.nvidia_nim.api_key')),
             'checked_at_utc' => now()->utc()->toIso8601String(),
+        ];
+    }
+
+    /**
+     * Collect V1.5 Historical Market Library inventory, exposure summary, acquisition progress,
+     * and disk usage with strict redaction of protected-period distribution statistics & charts.
+     *
+     * @param  array<string, mixed>|null  $storageSummary
+     * @return array<string, mixed>
+     */
+    private function collectMarketLibraryState(?array $storageSummary = null): array
+    {
+        $root = $this->pathValidator->dataRoot();
+
+        // 1. Load V1.5 manifests indexed by SHA-256 (plus list quarantined manifests separately)
+        $manifestsBySha = [];
+        $quarantinedManifests = [];
+        $unregisteredManifests = [];
+        $manifestsDir = $root.DIRECTORY_SEPARATOR.'market_data'.DIRECTORY_SEPARATOR.'manifests';
+        if (is_dir($manifestsDir)) {
+            foreach (glob($manifestsDir.DIRECTORY_SEPARATOR.'*.json') ?: [] as $mFile) {
+                $doc = json_decode((string) @file_get_contents($mFile), true);
+                if (! is_array($doc)) {
+                    continue;
+                }
+                // Strip any protected-period distribution stats before surfacing to UI
+                unset($doc['protected_distribution_stats']);
+                if (($doc['quality_status'] ?? '') === 'quarantined') {
+                    $quarantinedManifests[] = [
+                        'dataset_uuid' => $doc['dataset_uuid'] ?? null,
+                        'symbol' => $doc['symbol'] ?? null,
+                        'timeframe' => $doc['timeframe'] ?? null,
+                        'dataset_version' => $doc['dataset_version'] ?? 1,
+                        'quality_status' => 'quarantined',
+                        'quarantine_reason' => $doc['quarantine_reason'] ?? 'Failed fatal validation',
+                        'sha256_short' => isset($doc['sha256']) ? substr((string) $doc['sha256'], 0, 12) : null,
+                        'acquired_at_utc' => $doc['acquired_at_utc'] ?? null,
+                        'research_eligibility' => 'quarantined',
+                    ];
+                    continue;
+                }
+                $sha = strtolower((string) ($doc['sha256'] ?? ''));
+                if ($sha !== '') {
+                    $manifestsBySha[$sha] = $doc;
+                }
+            }
+        }
+
+        // 2. Load V1.5 Historical Exposure Registry summary (never exposes protected price stats)
+        $exposureEntries = [];
+        $expFile = $root.DIRECTORY_SEPARATOR.'market_data'.DIRECTORY_SEPARATOR.'exposure_registry'.DIRECTORY_SEPARATOR.'exposure_registry.json';
+        if (is_file($expFile) && is_readable($expFile)) {
+            $decoded = json_decode((string) file_get_contents($expFile), true);
+            if (is_array($decoded)) {
+                $exposureEntries = $decoded;
+            }
+        }
+
+        // 3. Load acquisition checkpoints & latest MT5 discovery snapshot
+        $checkpoints = [];
+        $lastDiscovery = null;
+        $cpDir = $root.DIRECTORY_SEPARATOR.'market_data'.DIRECTORY_SEPARATOR.'acquisition_checkpoints';
+        if (is_dir($cpDir)) {
+            $discFile = $cpDir.DIRECTORY_SEPARATOR.'last_mt5_discovery.json';
+            if (is_file($discFile) && is_readable($discFile)) {
+                $dDec = json_decode((string) file_get_contents($discFile), true);
+                if (is_array($dDec)) {
+                    $lastDiscovery = $dDec;
+                }
+            }
+            $cpFiles = glob($cpDir.DIRECTORY_SEPARATOR.'*.json') ?: [];
+            usort($cpFiles, fn ($a, $b) => (@filemtime($b) ?: 0) <=> (@filemtime($a) ?: 0));
+            foreach ($cpFiles as $cpFile) {
+                if (basename($cpFile) === 'last_mt5_discovery.json') {
+                    continue;
+                }
+                $cp = json_decode((string) @file_get_contents($cpFile), true);
+                if (! is_array($cp)) {
+                    continue;
+                }
+                $seriesSummaries = [];
+                foreach (($cp['series'] ?? []) as $s) {
+                    if (! is_array($s)) {
+                        continue;
+                    }
+                    $chunks = is_array($s['chunks'] ?? null) ? $s['chunks'] : [];
+                    $doneChunks = count(array_filter($chunks, fn ($c) => in_array($c['status'] ?? '', ['completed', 'skipped_beyond_history'], true)));
+                    $seriesSummaries[] = [
+                        'series_key' => $s['series_key'] ?? '',
+                        'symbol' => $s['symbol'] ?? '',
+                        'timeframe' => $s['timeframe'] ?? '',
+                        'status' => $s['status'] ?? 'pending',
+                        'chunks_done' => $doneChunks,
+                        'chunks_total' => count($chunks),
+                        'maxbars_cap_reached' => (bool) ($s['maxbars_cap_reached'] ?? false),
+                        'quality_status' => $s['quality_status'] ?? null,
+                        'research_eligibility' => $s['research_eligibility'] ?? null,
+                    ];
+                }
+                $checkpoints[] = [
+                    'job_id' => $cp['job_id'] ?? basename($cpFile, '.json'),
+                    'status' => $cp['status'] ?? 'unknown',
+                    'target_years' => $cp['target_years'] ?? 5,
+                    'created_at_utc' => $cp['created_at_utc'] ?? null,
+                    'updated_at_utc' => $cp['updated_at_utc'] ?? null,
+                    'completed_at_utc' => $cp['completed_at_utc'] ?? null,
+                    'published_count' => count($cp['published_datasets'] ?? []),
+                    'quarantined_count' => count($cp['quarantined_datasets'] ?? []),
+                    'duplicate_skipped_count' => count($cp['duplicate_datasets_skipped'] ?? []),
+                    'error_count' => count($cp['errors'] ?? []),
+                    'series' => $seriesSummaries,
+                ];
+                if (count($checkpoints) >= 10) {
+                    break;
+                }
+            }
+        }
+
+        // 4. Enrich MariaDB datasets with V1.5 manifest, version, gap, spread, exposure & protected-partition metadata
+        $registeredShas = [];
+        $enrichedDatasets = [];
+        $totalBars = 0;
+        $instrumentsSet = [];
+        $timeframesSet = [];
+        $regressionCount = 0;
+        $expandedCount = 0;
+
+        foreach (MarketDataset::query()->orderByDesc('created_at')->get() as $d) {
+            $sha = strtolower((string) ($d->sha256 ?? ''));
+            if ($sha !== '') {
+                $registeredShas[$sha] = true;
+            }
+            $man = $sha !== '' && isset($manifestsBySha[$sha]) ? $manifestsBySha[$sha] : null;
+            $meta = is_array($d->metadata) ? $d->metadata : [];
+            $val = is_array($meta['validation'] ?? null) ? $meta['validation'] : [];
+            $spanDays = ($d->period_start && $d->period_end)
+                ? round($d->period_start->diffInSeconds($d->period_end) / 86400.0, 2)
+                : (float) ($man['span_days'] ?? 0.0);
+            $spanYears = round($spanDays / 365.25, 2);
+            $isRegression = ($man['dataset_role'] ?? $meta['dataset_role'] ?? ($spanDays < 180.0 ? 'existing_regression_baseline' : 'expanded_historical_archive')) === 'existing_regression_baseline';
+            if ($isRegression) {
+                $regressionCount++;
+            } else {
+                $expandedCount++;
+            }
+            $totalBars += (int) $d->bar_count;
+            $instrumentsSet[$d->symbol] = true;
+            $timeframesSet[$d->timeframe] = true;
+
+            $fileSize = (int) ($man['file_size_bytes'] ?? $meta['file_size_bytes'] ?? (is_file((string) $d->storage_path) ? (@filesize((string) $d->storage_path) ?: 0) : 0));
+            $protectedPart = is_array($man['protected_partition'] ?? null) ? $man['protected_partition'] : null;
+
+            $spreadGrade = $man['spread_quality_grade'] ?? $meta['spread_quality_grade'] ?? null;
+            if ($spreadGrade === null && isset($val['zero_spread_bar_count'])) {
+                $zCount = (int) $val['zero_spread_bar_count'];
+                $spreadGrade = ($zCount > 0 && $zCount === (int) $d->bar_count)
+                    ? 'all_zero_fallback_required'
+                    : ($zCount > 0 ? 'partial_zero_fallback_required' : 'complete_recorded');
+            }
+
+            $gapSummary = $man['gap_summary'] ?? $meta['gap_summary'] ?? [
+                'weekend_gap_count' => (int) ($val['weekend_gap_count'] ?? 0),
+                'holiday_gap_count' => 0,
+                'daily_rollover_gap_count' => (int) ($val['daily_rollover_gap_count'] ?? 0),
+                'unexplained_gap_count' => (int) ($val['unexpected_gap_count'] ?? 0),
+            ];
+
+            $enrichedDatasets[] = [
+                'uuid' => $d->uuid,
+                'manifest_uuid' => $man['dataset_uuid'] ?? $meta['dataset_uuid'] ?? null,
+                'dataset_version' => (int) ($man['dataset_version'] ?? $meta['dataset_version'] ?? 1),
+                'dataset_role' => $isRegression ? 'existing_regression_baseline' : 'expanded_historical_archive',
+                'symbol' => $d->symbol,
+                'timeframe' => $d->timeframe,
+                'source' => $d->source,
+                'source_server' => $d->source_server ?? ($man['broker_server'] ?? null),
+                'status' => $d->status,
+                'quality_status' => $man['quality_status'] ?? $meta['quality_status'] ?? ($d->status === MarketDataset::STATUS_VALIDATED ? 'validated' : $d->status),
+                'period_start' => $d->period_start?->toIso8601String(),
+                'period_end' => $d->period_end?->toIso8601String(),
+                'span_days' => $spanDays,
+                'span_years' => $spanYears,
+                'coverage_tier' => $man['coverage_tier'] ?? $meta['coverage_tier'] ?? ($spanYears >= 4.5 ? 'extended_5y' : ($spanYears >= 3.0 ? 'preferred_3y' : ($spanYears >= 1.0 ? 'minimum_1y' : 'sub_1y'))),
+                'maxbars_cap_reached' => (bool) ($man['maxbars_cap_reached'] ?? $meta['maxbars_cap_reached'] ?? false),
+                'bar_count' => (int) $d->bar_count,
+                'file_size_bytes' => $fileSize,
+                'file_size_mb' => round($fileSize / (1024 * 1024), 3),
+                'sha256' => $d->sha256,
+                'sha256_short' => $d->sha256 ? substr($d->sha256, 0, 12) : null,
+                'spread_quality_grade' => $spreadGrade,
+                'gap_summary' => $gapSummary,
+                'exposure_status' => $man['exposure_status'] ?? $meta['exposure_status'] ?? ($isRegression ? 'previously_inspected_regression_window' : 'exposure_audit_pending'),
+                'protected_period_status' => $protectedPart['protected_period_status'] ?? ($man['exposure_status'] ?? ($isRegression ? 'previously_inspected_regression_window' : 'sealed_locked')),
+                'naive_final_20pct_overlaps_prior_exposure' => $protectedPart['naive_final_20pct_overlaps_prior_exposure'] ?? $isRegression,
+                'naive_final_20pct_independent' => $protectedPart['naive_final_20pct_independent'] ?? false,
+                'final_holdout_locked' => true,
+                'research_eligibility' => $man['research_eligibility'] ?? $meta['research_eligibility'] ?? ($isRegression ? 'regression_baseline_only' : 'research_ready_overlapping_tail_requires_protocol'),
+                'has_quality_report' => ! empty($man['quality_report_path'] ?? $meta['quality_report_path'] ?? null),
+                'protected_period_stats_redacted' => true,
+            ];
+        }
+
+        // Identify any validated v2 manifests on disk not yet registered in MariaDB
+        foreach ($manifestsBySha as $sha => $man) {
+            if (! isset($registeredShas[$sha])) {
+                $unregisteredManifests[] = [
+                    'dataset_uuid' => $man['dataset_uuid'] ?? null,
+                    'symbol' => $man['symbol'] ?? null,
+                    'timeframe' => $man['timeframe'] ?? null,
+                    'bar_count' => $man['bar_count'] ?? 0,
+                    'sha256_short' => substr($sha, 0, 12),
+                ];
+            }
+        }
+
+        // Disk usage specifically under market_data/ plus total E:\CONFLUENCE-DATA quota
+        $marketDataBytes = 0;
+        $mdDir = $root.DIRECTORY_SEPARATOR.'market_data';
+        if (is_dir($mdDir)) {
+            try {
+                $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($mdDir, \FilesystemIterator::SKIP_DOTS));
+                foreach ($it as $fi) {
+                    if ($fi->isFile()) {
+                        $marketDataBytes += $fi->getSize();
+                    }
+                }
+            } catch (Throwable) {
+                $marketDataBytes = 0;
+            }
+        }
+        $diskSummary = $storageSummary ?? ['used_bytes' => $marketDataBytes, 'used_mb' => round($marketDataBytes / (1024 * 1024), 2), 'quota_mb' => 2048, 'within_quota' => true];
+        $diskSummary['market_data_bytes'] = $marketDataBytes;
+        $diskSummary['market_data_mb'] = round($marketDataBytes / (1024 * 1024), 3);
+
+        $instruments = array_keys($instrumentsSet);
+        sort($instruments);
+        $timeframes = array_keys($timeframesSet);
+        sort($timeframes);
+
+        return [
+            'schema_version' => 'v1.5',
+            'total_datasets' => count($enrichedDatasets),
+            'existing_regression_count' => $regressionCount,
+            'expanded_archive_count' => $expandedCount,
+            'quarantined_count' => count($quarantinedManifests),
+            'unregistered_manifests_count' => count($unregisteredManifests),
+            'instruments' => $instruments,
+            'timeframes' => $timeframes,
+            'total_historical_bars' => $totalBars,
+            'disk_usage' => $diskSummary,
+            'exposure_registry_entries_count' => count($exposureEntries),
+            'datasets' => $enrichedDatasets,
+            'quarantined_datasets' => $quarantinedManifests,
+            'unregistered_manifests' => $unregisteredManifests,
+            'acquisition_checkpoints' => $checkpoints,
+            'last_discovery' => $lastDiscovery,
+            'protected_period_stats_redacted' => true,
+            'separate_from_ai_research_grants' => true,
+            'auto_research_on_acquisition_complete' => false,
         ];
     }
 }

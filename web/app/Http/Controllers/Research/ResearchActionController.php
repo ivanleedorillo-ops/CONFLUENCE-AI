@@ -58,6 +58,166 @@ class ResearchActionController extends Controller
         }
     }
 
+    public function discoverMt5Coverage(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'symbols' => ['sometimes', 'array', 'min:1'],
+            'symbols.*' => ['string', 'in:XAUUSD,EURUSD'],
+            'timeframes' => ['sometimes', 'array', 'min:1'],
+            'timeframes.*' => ['string', 'in:M15,H1,H4'],
+            'years' => ['sometimes', 'integer', 'min:1', 'max:5'],
+        ]);
+
+        try {
+            $res = $this->engineBridge->discoverMt5Coverage(
+                symbols: $validated['symbols'] ?? ['XAUUSD', 'EURUSD'],
+                timeframes: $validated['timeframes'] ?? ['M15', 'H1', 'H4'],
+                years: (int) ($validated['years'] ?? 5),
+            );
+            $server = $res['broker_account']['server'] ?? 'MT5';
+            $maxbars = $res['terminal']['maxbars'] ?? 'unknown';
+
+            return back()->with('flash', [
+                'type' => ($res['ok'] ?? false) ? 'success' : 'warning',
+                'message' => "Read-only MT5 coverage discovery completed on {$server} (terminal maxbars={$maxbars}).",
+            ]);
+        } catch (Throwable $e) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'MT5 read-only coverage discovery failed: '.$e->getMessage(),
+            ]);
+        }
+    }
+
+    public function acquireHistoricalDatasets(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'symbols' => ['sometimes', 'array', 'min:1'],
+            'symbols.*' => ['string', 'in:XAUUSD,EURUSD'],
+            'timeframes' => ['sometimes', 'array', 'min:1'],
+            'timeframes.*' => ['string', 'in:M15,H1,H4'],
+            'years' => ['sometimes', 'integer', 'min:1', 'max:5'],
+            'resume_job_id' => ['nullable', 'string', 'max:64'],
+        ]);
+
+        try {
+            $summary = $this->engineBridge->acquireHistoricalDatasets(
+                symbols: $validated['symbols'] ?? ['XAUUSD', 'EURUSD'],
+                timeframes: $validated['timeframes'] ?? ['M15', 'H1', 'H4'],
+                years: (int) ($validated['years'] ?? 5),
+                resumeJobId: $validated['resume_job_id'] ?? null,
+            );
+            $regCount = count($summary['registered']);
+            $qCount = count($summary['quarantined']);
+            $errCount = count($summary['errors']);
+
+            return back()->with('flash', [
+                'type' => $errCount === 0 && $qCount === 0 ? 'success' : 'warning',
+                'message' => "Read-only MT5 acquisition [{$summary['job_id']}] ({$summary['status']}): {$regCount} registered, {$qCount} quarantined, {$errCount} error(s). No research experiments were launched.",
+            ]);
+        } catch (Throwable $e) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'Historical acquisition failed: '.$e->getMessage(),
+            ]);
+        }
+    }
+
+    public function controlAcquisition(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'job_id' => ['required', 'string', 'max:64'],
+            'action' => ['required', 'string', 'in:pause,cancel,resume'],
+        ]);
+
+        try {
+            $res = $this->engineBridge->acquisitionControl($validated['job_id'], $validated['action']);
+
+            return back()->with('flash', [
+                'type' => ($res['ok'] ?? false) ? 'success' : 'warning',
+                'message' => "Acquisition [{$validated['job_id']}] action [{$validated['action']}] applied (status: ".($res['checkpoint']['status'] ?? 'updated').').',
+            ]);
+        } catch (Throwable $e) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'Acquisition control failed: '.$e->getMessage(),
+            ]);
+        }
+    }
+
+    public function verifyDataset(MarketDataset $marketDataset): RedirectResponse
+    {
+        try {
+            $res = $this->engineBridge->verifyDatasetIntegrity($marketDataset);
+            $ok = (bool) ($res['ok'] ?? false);
+
+            return back()->with('flash', [
+                'type' => $ok ? 'success' : 'error',
+                'message' => $ok
+                    ? "Dataset {$marketDataset->symbol} {$marketDataset->timeframe} verified: SHA-256 matches and OHLCV integrity passed ({$res['bar_count']} bars)."
+                    : "Dataset {$marketDataset->symbol} {$marketDataset->timeframe} verification FAILED: ".implode('; ', (array) ($res['fatal_errors'] ?? [$res['error'] ?? 'checksum or integrity mismatch'])),
+            ]);
+        } catch (Throwable $e) {
+            return back()->with('flash', [
+                'type' => 'error',
+                'message' => 'Dataset verification error: '.$e->getMessage(),
+            ]);
+        }
+    }
+
+    public function showDatasetQualityReport(MarketDataset $marketDataset): JsonResponse
+    {
+        $meta = is_array($marketDataset->metadata) ? $marketDataset->metadata : [];
+        $reportPath = isset($meta['quality_report_path']) ? (string) $meta['quality_report_path'] : null;
+        $quality = null;
+
+        if ($reportPath !== null && $reportPath !== '') {
+            try {
+                $safe = $this->pathValidator->assertExistingFileWithinRoot($reportPath);
+                $decoded = json_decode((string) file_get_contents($safe), true);
+                if (is_array($decoded)) {
+                    // STRICT SECTION 16/18 REDACTION: NEVER expose protected-period distribution stats or charts via UI API!
+                    if (isset($decoded['spread_integrity']) && is_array($decoded['spread_integrity'])) {
+                        unset($decoded['spread_integrity']['recorded_distribution_admin_only']);
+                        $decoded['spread_integrity']['protected_distribution_redacted'] = true;
+                    }
+                    if (isset($decoded['yearly_summaries']) && is_array($decoded['yearly_summaries'])) {
+                        $decoded['yearly_summaries'] = array_map(function ($yr) {
+                            if (is_array($yr) && ! empty($yr['overlaps_protected_partition'])) {
+                                unset($yr['median_spread_points'], $yr['max_spread_points']);
+                                $yr['distribution_stats_redacted'] = true;
+                            }
+
+                            return $yr;
+                        }, $decoded['yearly_summaries']);
+                    }
+                    $quality = $decoded;
+                }
+            } catch (Throwable) {
+                $quality = null;
+            }
+        }
+
+        return response()->json([
+            'uuid' => $marketDataset->uuid,
+            'symbol' => $marketDataset->symbol,
+            'timeframe' => $marketDataset->timeframe,
+            'status' => $marketDataset->status,
+            'bar_count' => $marketDataset->bar_count,
+            'period_start' => $marketDataset->period_start?->toIso8601String(),
+            'period_end' => $marketDataset->period_end?->toIso8601String(),
+            'sha256' => $marketDataset->sha256,
+            'dataset_version' => $meta['dataset_version'] ?? 1,
+            'dataset_role' => $meta['dataset_role'] ?? 'existing_regression_baseline',
+            'exposure_status' => $meta['exposure_status'] ?? null,
+            'research_eligibility' => $meta['research_eligibility'] ?? null,
+            'validation' => $meta['validation'] ?? null,
+            'quality_report' => $quality,
+            'protected_period_stats_redacted' => true,
+            'protected_charts_available' => false,
+        ]);
+    }
+
     public function storeStrategy(Request $request): RedirectResponse
     {
         $validated = $request->validate([

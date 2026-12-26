@@ -7,12 +7,13 @@ Order placement, position modification, and broker account mutation are strictly
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterator
 
 import pandas as pd
 
-from engine.config import ALLOWED_RESEARCH_TIMEFRAMES
+from engine.config import ALLOWED_RESEARCH_TIMEFRAMES, PRIMARY_RESEARCH_TIMEFRAMES
 
 
 APPROVED_READ_ONLY_MT5_CALLS: frozenset[str] = frozenset(
@@ -21,7 +22,9 @@ APPROVED_READ_ONLY_MT5_CALLS: frozenset[str] = frozenset(
         "shutdown",
         "version",
         "terminal_info",
+        "account_info",
         "symbol_info",
+        "symbols_get",
         "symbol_select",
         "copy_rates_range",
         "copy_rates_from_pos",
@@ -37,6 +40,11 @@ FORBIDDEN_TRADING_MT5_CALLS: frozenset[str] = frozenset(
         "order_calc_profit",
         "orders_get",
         "positions_get",
+        "orders_total",
+        "positions_total",
+        "history_orders_get",
+        "history_deals_get",
+        "login",
     }
 )
 
@@ -197,3 +205,271 @@ class MT5ReadOnlyAdapter:
             return raw_df, provenance
         finally:
             self._call("shutdown")
+
+    @contextmanager
+    def read_only_session(self) -> Iterator["MT5ReadOnlyAdapter"]:
+        """Open a single read-only MT5 terminal session and guarantee shutdown on exit."""
+        if not self._call("initialize"):
+            err = self._call("last_error")
+            raise MT5ReadOnlyError(f"Failed to initialize MT5 terminal: {err}")
+        try:
+            yield self
+        finally:
+            self._call("shutdown")
+
+    def _safe_terminal_and_account_metadata(self) -> dict[str, Any]:
+        """Collect strictly non-secret read-only terminal and broker server metadata."""
+        ver = self._call("version")
+        ti = self._call("terminal_info")
+        acct = self._call("account_info") if hasattr(self._mt5, "account_info") else None
+        return {
+            "mt5_version": list(ver) if ver is not None else None,
+            "terminal": {
+                "name": getattr(ti, "name", None),
+                "company": getattr(ti, "company", None),
+                "build": int(getattr(ti, "build", 0)) if ti is not None else None,
+                "maxbars": int(getattr(ti, "maxbars", 0)) if ti is not None else None,
+                "connected": bool(getattr(ti, "connected", False)) if ti is not None else False,
+                "trade_allowed": bool(getattr(ti, "trade_allowed", False)) if ti is not None else False,
+            }
+            if ti is not None
+            else None,
+            "broker_account": {
+                "server": getattr(acct, "server", None),
+                "currency": getattr(acct, "currency", None),
+                "leverage": int(getattr(acct, "leverage", 0)) if acct is not None else None,
+                "trade_mode": int(getattr(acct, "trade_mode", -1)) if acct is not None else None,
+            }
+            if acct is not None
+            else None,
+        }
+
+    def _symbol_spec_dict(self, sym: str, info: Any) -> dict[str, Any]:
+        return {
+            "symbol": sym,
+            "broker_symbol": str(getattr(info, "name", sym) or sym),
+            "path": getattr(info, "path", None),
+            "visible": bool(getattr(info, "visible", False)),
+            "digits": int(getattr(info, "digits", 0)),
+            "point": float(getattr(info, "point", 0.0)),
+            "contract_size": float(getattr(info, "trade_contract_size", 0.0)),
+            "tick_size": float(getattr(info, "trade_tick_size", 0.0)),
+            "tick_value": float(getattr(info, "trade_tick_value", 0.0)),
+            "currency_base": str(getattr(info, "currency_base", "")),
+            "currency_profit": str(getattr(info, "currency_profit", "")),
+            "volume_min": float(getattr(info, "volume_min", 0.0)),
+            "volume_max": float(getattr(info, "volume_max", 0.0)),
+            "volume_step": float(getattr(info, "volume_step", 0.0)),
+        }
+
+    def fetch_rates_chunk_in_session(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> dict[str, Any]:
+        """Fetch one bounded UTC chunk within an already-initialized read-only MT5 session.
+
+        Explicitly filters out MT5's `maxbars` boundary anchor artifact where copy_rates_range
+        returns a single bar whose timestamp lies strictly AFTER end_utc (or before start_utc).
+        """
+        sym = symbol.upper().strip()
+        tf = timeframe.upper().strip()
+        tf_const = self._resolve_timeframe_constant(tf)
+
+        s_utc = start_utc.astimezone(timezone.utc)
+        e_utc = end_utc.astimezone(timezone.utc)
+        if e_utc <= s_utc:
+            raise ValueError("end_utc must be strictly after start_utc.")
+
+        info = self._call("symbol_info", sym)
+        if info is None:
+            raise MT5ReadOnlyError(f"Symbol [{sym}] not found in MT5 terminal.")
+        if not getattr(info, "visible", False):
+            if not self._call("symbol_select", sym, True):
+                raise MT5ReadOnlyError(f"Unable to select symbol [{sym}] in MT5 Market Watch.")
+
+        rates = self._call("copy_rates_range", sym, tf_const, s_utc, e_utc)
+        if rates is None or len(rates) == 0:
+            err = self._call("last_error")
+            return {
+                "df": pd.DataFrame(),
+                "raw_rows": 0,
+                "in_window_rows": 0,
+                "out_of_window_anchor_detected": False,
+                "last_error": str(err) if err is not None else None,
+                "symbol_spec": self._symbol_spec_dict(sym, info),
+            }
+
+        raw_df = pd.DataFrame(rates)
+        ts_sec = pd.to_numeric(raw_df["time"], errors="coerce")
+        start_epoch = int(s_utc.timestamp())
+        end_epoch = int(e_utc.timestamp())
+        in_window_mask = (ts_sec >= start_epoch) & (ts_sec <= end_epoch)
+        filtered = raw_df.loc[in_window_mask].reset_index(drop=True)
+        out_of_window_anchor = len(raw_df) > 0 and len(filtered) == 0
+
+        return {
+            "df": filtered,
+            "raw_rows": int(len(raw_df)),
+            "in_window_rows": int(len(filtered)),
+            "out_of_window_anchor_detected": out_of_window_anchor,
+            "last_error": None,
+            "symbol_spec": self._symbol_spec_dict(sym, info),
+        }
+
+    def discover_historical_coverage(
+        self,
+        *,
+        symbols: tuple[str, ...] = ("XAUUSD", "EURUSD"),
+        timeframes: tuple[str, ...] = PRIMARY_RESEARCH_TIMEFRAMES,
+        max_years: int = 5,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Discover actual read-only MT5 historical coverage without modifying terminal settings."""
+        if max_years < 1 or max_years > 10:
+            raise ValueError("max_years must be between 1 and 10.")
+
+        ref_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        target_start = ref_now - timedelta(days=int(round(max_years * 365.25)) + 2)
+
+        with self.read_only_session():
+            meta = self._safe_terminal_and_account_metadata()
+            maxbars = (meta.get("terminal") or {}).get("maxbars")
+            coverage: dict[str, Any] = {}
+
+            for raw_sym in symbols:
+                sym = raw_sym.upper().strip()
+                info = self._call("symbol_info", sym)
+                aliases: list[str] = []
+                if hasattr(self._mt5, "symbols_get"):
+                    try:
+                        matched = self._call("symbols_get", f"*{sym}*") or []
+                        aliases = sorted(
+                            {str(getattr(m, "name", "")) for m in matched if getattr(m, "name", None)}
+                        )[:15]
+                    except Exception:  # noqa: BLE001
+                        aliases = []
+
+                if info is None:
+                    coverage[sym] = {
+                        "available": False,
+                        "aliases_detected": aliases,
+                        "timeframes": {},
+                    }
+                    continue
+
+                if not getattr(info, "visible", False):
+                    self._call("symbol_select", sym, True)
+                    info = self._call("symbol_info", sym) or info
+
+                sym_entry: dict[str, Any] = {
+                    "available": True,
+                    "aliases_detected": aliases,
+                    "symbol_spec": self._symbol_spec_dict(sym, info),
+                    "timeframes": {},
+                }
+
+                for raw_tf in timeframes:
+                    tf = raw_tf.upper().strip()
+                    tf_const = self._resolve_timeframe_constant(tf)
+                    # Probe chunked backward for M15 or when single-shot range hits terminal maxbars limit
+                    chunk_days = 90 if tf == "M15" else (180 if tf == "H1" else 365)
+                    cursor = ref_now
+                    earliest_epoch: int | None = None
+                    latest_epoch: int | None = None
+                    unique_times: set[int] = set()
+                    maxbars_cap_reached = False
+                    last_err: str | None = None
+                    chunks_probed = 0
+
+                    while cursor > target_start and chunks_probed < 40:
+                        chunks_probed += 1
+                        c_start = max(target_start, cursor - timedelta(days=chunk_days))
+                        rates = self._call("copy_rates_range", sym, tf_const, c_start, cursor)
+                        if rates is None or len(rates) == 0:
+                            err = self._call("last_error")
+                            last_err = str(err) if err is not None else None
+                            if earliest_epoch is not None:
+                                break
+                            cursor = c_start
+                            continue
+
+                        s_ep = int(c_start.timestamp())
+                        e_ep = int(cursor.timestamp())
+                        in_win = [int(r["time"]) for r in rates if s_ep <= int(r["time"]) <= e_ep]
+                        if not in_win:
+                            # MT5 returned only an anchor bar newer than cursor -> terminal maxbars/broker history floor reached
+                            maxbars_cap_reached = bool(maxbars and len(unique_times) >= int(maxbars) - 50)
+                            break
+
+                        for t_val in in_win:
+                            unique_times.add(t_val)
+                        c_min, c_max = min(in_win), max(in_win)
+                        earliest_epoch = c_min if earliest_epoch is None else min(earliest_epoch, c_min)
+                        latest_epoch = c_max if latest_epoch is None else max(latest_epoch, c_max)
+
+                        if maxbars and len(unique_times) >= int(maxbars):
+                            maxbars_cap_reached = True
+                            break
+
+                        cursor = c_start
+
+                    if earliest_epoch is not None and latest_epoch is not None:
+                        t0 = datetime.fromtimestamp(earliest_epoch, tz=timezone.utc)
+                        t1 = datetime.fromtimestamp(latest_epoch, tz=timezone.utc)
+                        span_days = round((t1 - t0).total_seconds() / 86400.0, 2)
+                        span_years = round(span_days / 365.25, 2)
+                        tier = (
+                            "extended_5y"
+                            if span_years >= 4.5
+                            else ("preferred_3y" if span_years >= 3.0 else ("minimum_1y" if span_years >= 1.0 else "sub_1y"))
+                        )
+                        limitation_note = None
+                        if maxbars_cap_reached:
+                            limitation_note = (
+                                f"Reached MT5 terminal maxbars cap ({maxbars} bars). "
+                                "Manual operator action required in MT5 (Tools -> Options -> Charts -> Max bars in chart -> Unlimited) "
+                                "if deeper history beyond this cap is needed; CONFLUENCE AI does not modify MT5 settings."
+                            )
+                        sym_entry["timeframes"][tf] = {
+                            "available": True,
+                            "estimated_bars": len(unique_times),
+                            "earliest_utc": t0.isoformat(),
+                            "latest_utc": t1.isoformat(),
+                            "span_days": span_days,
+                            "span_years": span_years,
+                            "coverage_tier": tier,
+                            "requested_years": max_years,
+                            "maxbars_cap_reached": maxbars_cap_reached,
+                            "limitation_note": limitation_note,
+                            "chunks_probed": chunks_probed,
+                        }
+                    else:
+                        sym_entry["timeframes"][tf] = {
+                            "available": False,
+                            "estimated_bars": 0,
+                            "earliest_utc": None,
+                            "latest_utc": None,
+                            "span_days": 0.0,
+                            "span_years": 0.0,
+                            "coverage_tier": "unavailable",
+                            "requested_years": max_years,
+                            "maxbars_cap_reached": False,
+                            "last_error": last_err,
+                            "chunks_probed": chunks_probed,
+                        }
+
+                coverage[sym] = sym_entry
+
+            return {
+                "ok": True,
+                "read_only_enforced": True,
+                "trading_enabled": False,
+                "discovered_at_utc": ref_now.isoformat(),
+                "requested_max_years": max_years,
+                **meta,
+                "coverage": coverage,
+            }

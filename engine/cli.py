@@ -43,6 +43,7 @@ from backtesting.validation import (
 from engine import __version__
 from engine.adapters.mt5_readonly import MT5ReadOnlyAdapter
 from engine.config import PRIMARY_RESEARCH_TIMEFRAMES, ResearchConfig, get_instrument_spec
+from engine.data.acquisition import HistoricalAcquisitionManager
 from engine.data.market_library import HistoricalMarketLibrary
 from engine.data.validation import validate_ohlcv
 from engine.pipeline import sync_mt5_dataset
@@ -211,6 +212,30 @@ def main(argv: list[str] | None = None) -> int:
     wru.add_argument("--confirm-operator-writeoff", action="store_true")
     sub.add_parser("worker-reconcile-budget", help="Idempotently reconcile same-day NVIDIA telemetry with SharedBudgetLedger.")
     sub.add_parser("market-library-report", help="Inspect Historical Market Library coverage and period overlaps (read-only).")
+    sub.add_parser("market-library-inventory", help="Inspect full V1.5 Historical Market Library inventory with redacted protected stats.")
+    mdc = sub.add_parser("mt5-discover-coverage", help="Read-only MT5 multi-year historical coverage discovery.")
+    mdc.add_argument("--symbols", nargs="+", default=["XAUUSD", "EURUSD"])
+    mdc.add_argument("--timeframes", nargs="+", default=list(PRIMARY_RESEARCH_TIMEFRAMES))
+    mdc.add_argument("--years", type=int, default=5)
+    ah = sub.add_parser("acquire-historical", help="Run chunked, resumable read-only MT5 historical dataset acquisition.")
+    ah.add_argument("--symbols", nargs="+", default=["XAUUSD", "EURUSD"])
+    ah.add_argument("--timeframes", nargs="+", default=list(PRIMARY_RESEARCH_TIMEFRAMES))
+    ah.add_argument("--years", type=int, default=5)
+    ah.add_argument("--job-id", default=None)
+    ah.add_argument("--resume-job-id", default=None)
+    ah.add_argument("--chunk-days-m15", type=int, default=90)
+    ah.add_argument("--chunk-days-h1", type=int, default=180)
+    ah.add_argument("--chunk-days-h4", type=int, default=365)
+    ac = sub.add_parser("acquisition-control", help="Pause, cancel, or mark resumable an acquisition job.")
+    ac.add_argument("--job-id", required=True)
+    ac.add_argument("--action", required=True, choices=["pause", "cancel", "resume"])
+    vd = sub.add_parser("verify-dataset", help="Re-verify SHA-256 checksum and OHLCV integrity of an existing dataset.")
+    vd.add_argument("--path", required=True)
+    vd.add_argument("--symbol", required=True)
+    vd.add_argument("--timeframe", required=True)
+    vd.add_argument("--expected-sha256", default=None)
+    er = sub.add_parser("exposure-registry-report", help="Inspect (and optionally seed) V1.5 Historical Exposure Registry.")
+    er.add_argument("--seed-existing", action="store_true")
     sub.add_parser("research-proposals", help="Inspect structured research registry summary and pending follow-up proposals.")
 
     args = parser.parse_args(argv)
@@ -639,6 +664,91 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "market-library-report":
         lib = HistoricalMarketLibrary(storage)
         return _emit({"ok": True, "library": lib.coverage_report()})
+
+    if args.command == "market-library-inventory":
+        lib = HistoricalMarketLibrary(storage)
+        mgr = HistoricalAcquisitionManager(storage, adapter=MT5ReadOnlyAdapter.__new__(MT5ReadOnlyAdapter))
+        return _emit(
+            {
+                "ok": True,
+                "inventory": lib.library_inventory(
+                    storage_quota_mb=mgr.effective_storage_quota_mb(),
+                    include_protected_stats=False,
+                ),
+            }
+        )
+
+    if args.command == "mt5-discover-coverage":
+        try:
+            adapter = MT5ReadOnlyAdapter()
+            discovery = adapter.discover_historical_coverage(
+                symbols=tuple(args.symbols),
+                timeframes=tuple(args.timeframes),
+                max_years=args.years,
+            )
+            # Persist latest non-secret discovery snapshot for the Market Datasets dashboard
+            storage.ensure_structure()
+            storage.atomic_write_json(
+                Path("market_data/acquisition_checkpoints/last_mt5_discovery.json"),
+                discovery,
+                overwrite=True,
+            )
+            return _emit(discovery)
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+    if args.command == "acquire-historical":
+        try:
+            mgr = HistoricalAcquisitionManager(storage)
+            res = mgr.acquire(
+                symbols=tuple(args.symbols),
+                timeframes=tuple(args.timeframes),
+                target_years=args.years,
+                chunk_days_overrides={
+                    "M15": args.chunk_days_m15,
+                    "H1": args.chunk_days_h1,
+                    "H4": args.chunk_days_h4,
+                },
+                job_id=args.job_id,
+                resume_job_id=args.resume_job_id,
+            )
+            return _emit(res, exit_code=0 if res.get("ok", False) else 1)
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+    if args.command == "acquisition-control":
+        try:
+            mgr = HistoricalAcquisitionManager(storage, adapter=MT5ReadOnlyAdapter.__new__(MT5ReadOnlyAdapter))
+            cp = mgr.control(args.job_id, args.action)
+            return _emit({"ok": True, "checkpoint": cp})
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+    if args.command == "verify-dataset":
+        try:
+            mgr = HistoricalAcquisitionManager(storage, adapter=MT5ReadOnlyAdapter.__new__(MT5ReadOnlyAdapter))
+            res = mgr.verify_existing_dataset(
+                storage_path=args.path,
+                symbol=args.symbol,
+                timeframe=args.timeframe,
+                expected_sha256=args.expected_sha256,
+            )
+            return _emit(res, exit_code=0 if res.get("ok", False) else 1)
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+    if args.command == "exposure-registry-report":
+        lib = HistoricalMarketLibrary(storage)
+        seed_res = lib.seed_exposure_registry_from_history() if args.seed_existing else None
+        entries = [asdict(e) for e in lib.load_v15_exposure_registry()]
+        return _emit(
+            {
+                "ok": True,
+                "seeded": seed_res,
+                "total_entries": len(entries),
+                "entries": entries,
+            }
+        )
 
     if args.command == "research-proposals":
         reg = ResearchRegistryStore(storage)

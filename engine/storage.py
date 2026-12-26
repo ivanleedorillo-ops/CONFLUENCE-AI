@@ -17,6 +17,11 @@ import pandas as pd
 REQUIRED_SUBDIRECTORIES: tuple[str, ...] = (
     "market_data/raw",
     "market_data/processed",
+    "market_data/manifests",
+    "market_data/quality_reports",
+    "market_data/acquisition_checkpoints",
+    "market_data/exposure_registry",
+    "market_data/quarantined",
     "research_memory",
     "experiments",
     "strategies",
@@ -125,7 +130,13 @@ class ResearchStorage:
         encoded = json.dumps(data, indent=2, sort_keys=True, default=str).encode("utf-8")
         return self.atomic_write_bytes(target, encoded, overwrite=overwrite)
 
-    def atomic_write_parquet(self, df: pd.DataFrame, target: str | Path, overwrite: bool = False) -> Path:
+    def atomic_write_parquet(
+        self,
+        df: pd.DataFrame,
+        target: str | Path,
+        overwrite: bool = False,
+        compression: str = "snappy",
+    ) -> Path:
         dest = self.resolve_safe_path(target)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -134,9 +145,9 @@ class ResearchStorage:
                 f"Refusing to overwrite existing dataset artifact [{dest}]."
             )
 
-        tmp_path = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp.parquet"
+        tmp_path = dest.parent / f".{dest.stem[:48]}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
-            df.to_parquet(tmp_path, engine="pyarrow", index=False)
+            df.to_parquet(tmp_path, engine="pyarrow", index=False, compression=compression)
             os.replace(tmp_path, dest)
         except Exception:
             if tmp_path.exists():
@@ -144,6 +155,36 @@ class ResearchStorage:
             raise
 
         return dest
+
+    def directory_usage_bytes(self, subdir: str | Path | None = None) -> int:
+        """Compute total recursive disk usage in bytes under data_root (or a safe subdirectory)."""
+        base = self.root if subdir is None else self.resolve_safe_path(subdir)
+        if not base.exists():
+            return 0
+        total = 0
+        for item in base.rglob("*"):
+            try:
+                if item.is_file():
+                    total += item.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    def check_storage_quota(self, *, quota_mb: int, additional_bytes: int = 0) -> dict[str, Any]:
+        """Verify storage usage against an explicit quota without ever increasing the quota."""
+        used_bytes = self.directory_usage_bytes()
+        quota_bytes = max(1, int(quota_mb)) * 1024 * 1024
+        projected_bytes = used_bytes + max(0, int(additional_bytes))
+        return {
+            "used_bytes": used_bytes,
+            "used_mb": round(used_bytes / (1024 * 1024), 3),
+            "projected_bytes": projected_bytes,
+            "projected_mb": round(projected_bytes / (1024 * 1024), 3),
+            "quota_mb": int(quota_mb),
+            "within_quota": projected_bytes <= quota_bytes,
+            "remaining_bytes": max(0, quota_bytes - used_bytes),
+            "remaining_mb": round(max(0, quota_bytes - used_bytes) / (1024 * 1024), 3),
+        }
 
     def read_parquet(self, path: str | Path) -> pd.DataFrame:
         safe = self.resolve_safe_path(path)
