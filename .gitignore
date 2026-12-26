@@ -16,9 +16,20 @@
 **/__pycache__/
 **/.pytest_cache/
 
-# Laravel generated files & runtime databases
-web/storage/logs/
-web/storage/framework/
+# Laravel generated files & runtime databases (preserve .gitignore directory placeholders!)
+web/storage/logs/*
+!web/storage/logs/.gitignore
+web/storage/framework/cache/*
+!web/storage/framework/cache/.gitignore
+!web/storage/framework/cache/data/
+web/storage/framework/cache/data/*
+!web/storage/framework/cache/data/.gitignore
+web/storage/framework/sessions/*
+!web/storage/framework/sessions/.gitignore
+web/storage/framework/testing/*
+!web/storage/framework/testing/.gitignore
+web/storage/framework/views/*
+!web/storage/framework/views/.gitignore
 web/bootstrap/cache/*.php
 web/public/build/
 web/public/hot
