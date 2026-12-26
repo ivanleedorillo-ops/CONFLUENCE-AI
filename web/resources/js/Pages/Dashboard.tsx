@@ -107,6 +107,11 @@ interface ExperimentItem {
     cycle_status?: string | null;
     degraded?: boolean;
     degraded_reason?: string | null;
+    evidence_validation_status?: string | null;
+    evidence_contradiction_count?: number;
+    parameters_pinned?: boolean;
+    hard_budget_maintained?: boolean | null;
+    holdout_previously_inspected?: boolean | null;
     latest_run: RunSummary | null;
 }
 
@@ -131,8 +136,16 @@ interface MemoryEntry {
     cycle_status?: string;
     degraded?: boolean;
     latency_ms?: number;
+    reserved_tokens?: number;
+    effective_max_tokens?: number;
     tokens_used?: number;
     outcome_status?: string;
+    is_holdout_result?: boolean;
+    derived_from_holdout?: boolean;
+    evaluation_stage?: string;
+    evidence_classification?: string;
+    evidence_validation_status?: string;
+    evidence_contradiction_count?: number;
     evidence?: Record<string, unknown>;
 }
 
@@ -1127,11 +1140,43 @@ export default function Dashboard({
                                                             DEGRADED CYCLE
                                                         </span>
                                                     )}
+                                                    <span
+                                                        className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                                                            m.evidence_classification === 'holdout_direct' || m.evidence_classification === 'holdout_derived' || m.derived_from_holdout || m.is_holdout_result
+                                                                ? 'border-purple-700 bg-purple-950/70 text-purple-200'
+                                                                : m.evidence_classification === 'in_sample_safe'
+                                                                ? 'border-emerald-800 bg-emerald-950/60 text-emerald-300'
+                                                                : 'border-slate-700 bg-slate-950 text-slate-400'
+                                                        }`}
+                                                    >
+                                                        {m.evidence_classification ?? 'quarantined_legacy'}
+                                                    </span>
+                                                    {m.evidence_validation_status && m.evidence_validation_status !== 'not_applicable' && (
+                                                        <span
+                                                            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                                                                m.evidence_validation_status === 'contradiction_rejected'
+                                                                    ? 'border-rose-700 bg-rose-950 text-rose-200'
+                                                                    : m.evidence_validation_status === 'flagged'
+                                                                    ? 'border-amber-700 bg-amber-950 text-amber-200'
+                                                                    : 'border-emerald-800 bg-emerald-950/60 text-emerald-300'
+                                                            }`}
+                                                        >
+                                                            {m.evidence_validation_status === 'contradiction_rejected'
+                                                                ? `EVIDENCE CONTRADICTION (${m.evidence_contradiction_count ?? 1})`
+                                                                : `EVIDENCE ${m.evidence_validation_status.toUpperCase()}`}
+                                                        </span>
+                                                    )}
                                                     <span className="text-xs font-semibold text-slate-200">{m.agent ?? 'system'}</span>
-                                                    <span className="text-xs text-slate-500">· {m.category ?? 'note'}</span>
+                                                    <span className="text-xs text-slate-500">
+                                                        · {m.category ?? 'note'}
+                                                        {m.evaluation_stage && m.evaluation_stage !== 'legacy_unclassified'
+                                                            ? ` (${m.evaluation_stage})`
+                                                            : ''}
+                                                    </span>
                                                 </div>
                                                 <span className="text-xs text-slate-500">
                                                     {m.latency_ms ? `${m.latency_ms}ms · ` : ''}
+                                                    {m.reserved_tokens ? `res ${m.reserved_tokens} · ` : ''}
                                                     {m.tokens_used ? `${m.tokens_used} tok · ` : ''}
                                                     {formatDate(m.timestamp_utc)}
                                                 </span>

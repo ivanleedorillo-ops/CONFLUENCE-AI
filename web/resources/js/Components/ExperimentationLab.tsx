@@ -27,6 +27,11 @@ export interface LabExperimentSummary {
     cycle_status?: string | null;
     degraded?: boolean;
     degraded_reason?: string | null;
+    evidence_validation_status?: string | null;
+    evidence_contradiction_count?: number;
+    parameters_pinned?: boolean;
+    hard_budget_maintained?: boolean | null;
+    holdout_previously_inspected?: boolean | null;
     agent_execution_summary?: {
         total_agents?: number;
         real_nvidia_count?: number;
@@ -35,6 +40,11 @@ export interface LabExperimentSummary {
         no_usable_output_count?: number;
         timeout_count?: number;
         schema_failure_count?: number;
+        evidence_contradiction_count?: number;
+        evidence_validation_status?: string;
+        transport_clean?: boolean;
+        analytical_integrity_passed?: boolean;
+        parameters_pinned?: boolean;
     } | null;
     strategy: { uuid: string; name: string; version: number } | null;
     dataset: { uuid: string; symbol: string; timeframe: string; bar_count: number } | null;
@@ -118,6 +128,25 @@ export interface LabAndWorkerState {
     };
 }
 
+interface EvidenceContradictionRecord {
+    rule_id: string;
+    severity: string;
+    field: string;
+    expected_fact: string;
+    observed_claim: string;
+    message: string;
+}
+
+interface EvidenceValidationRecord {
+    status: 'passed' | 'flagged' | 'contradiction_rejected' | 'not_applicable';
+    passed: boolean;
+    contradiction_count: number;
+    warning_count: number;
+    contradictions?: EvidenceContradictionRecord[];
+    warnings?: string[];
+    original_output_preserved?: boolean;
+}
+
 interface AgentMessageRecord {
     agent: string;
     role: string;
@@ -133,10 +162,13 @@ interface AgentMessageRecord {
     execution_outcome?: 'real_nvidia' | 'local_deterministic' | 'deterministic_fallback' | 'no_usable_output';
     finish_reason?: string | null;
     schema_validation_passed?: boolean;
+    evidence_validation?: EvidenceValidationRecord | null;
     used_fallback: boolean;
     fallback_category?: string | null;
     fallback_reason: string | null;
     latency_ms: number;
+    reserved_tokens?: number;
+    effective_max_tokens?: number;
     prompt_tokens?: number;
     completion_tokens?: number;
     tokens_used: number;
@@ -154,6 +186,37 @@ interface LabReportDetail {
     degraded_reason?: string | null;
     budget_violation_detected?: boolean;
     hard_budget_maintained?: boolean;
+    parameters_pinned?: boolean;
+    evidence_contradiction_count?: number;
+    evidence_validation_summary?: {
+        status?: string;
+        passed?: boolean;
+        agents_checked?: number;
+        passed_count?: number;
+        flagged_count?: number;
+        contradiction_rejected_count?: number;
+        total_contradictions?: number;
+        total_warnings?: number;
+        flagged_roles?: string[];
+    } | null;
+    holdout_exposure?: {
+        prior_holdout_evaluations_count?: number;
+        holdout_previously_inspected?: boolean;
+        is_untouched_independent_holdout?: boolean;
+        warning?: string | null;
+    } | null;
+    memory_retrieval_audit?: {
+        scanned_matching_symbol_timeframe?: number;
+        retrieved_count?: number;
+        excluded_total_count?: number;
+        excluded_holdout_direct_count?: number;
+        excluded_holdout_derived_count?: number;
+        excluded_legacy_quarantined_count?: number;
+        excluded_temporal_count?: number;
+        holdout_protection_enforced?: boolean;
+        legacy_quarantine_enforced?: boolean;
+    } | null;
+    research_integrity_warnings?: string[];
     latest_run_uuid: string | null;
     lab_report: {
         requested_provider?: string;
@@ -167,11 +230,48 @@ interface LabReportDetail {
             deterministic_fallback_count?: number;
             no_usable_output_count?: number;
             timeout_count?: number;
+            truncated_count?: number;
             schema_failure_count?: number;
+            budget_violation_detected?: boolean;
+            hard_budget_maintained?: boolean;
+            parameters_pinned?: boolean;
+            transport_clean?: boolean;
+            analytical_integrity_passed?: boolean;
+            evidence_validation_status?: string;
+            evidence_contradiction_count?: number;
         };
+        evidence_validation_summary?: {
+            status?: string;
+            passed?: boolean;
+            total_contradictions?: number;
+            total_warnings?: number;
+            flagged_roles?: string[];
+        };
+        holdout_exposure?: {
+            prior_holdout_evaluations_count?: number;
+            holdout_previously_inspected?: boolean;
+            is_untouched_independent_holdout?: boolean;
+            warning?: string | null;
+        };
+        memory_retrieval_audit?: {
+            retrieved_count?: number;
+            excluded_total_count?: number;
+            excluded_holdout_direct_count?: number;
+            excluded_holdout_derived_count?: number;
+            excluded_legacy_quarantined_count?: number;
+            holdout_protection_enforced?: boolean;
+        };
+        research_integrity_warnings?: string[];
         rounds_completed?: number;
         messages?: AgentMessageRecord[];
-        api_usage?: Record<string, unknown>;
+        api_usage?: {
+            requests_used?: number;
+            max_requests?: number;
+            tokens_used?: number;
+            token_budget?: number;
+            hard_budget_maintained?: boolean;
+            budget_violation_detected?: boolean;
+        };
         backtest_summary?: { metrics?: Record<string, unknown> };
     } | null;
 }
@@ -717,12 +817,22 @@ export function ExperimentationLab({
                                         </div>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-1.5">
+                                        {exp.evidence_contradiction_count && exp.evidence_contradiction_count > 0 ? (
+                                            <span className="rounded-full border border-rose-700 bg-rose-950 px-2 py-0.5 text-[10px] font-semibold uppercase text-rose-200">
+                                                EVIDENCE CONTRADICTION ({exp.evidence_contradiction_count})
+                                            </span>
+                                        ) : null}
+                                        {exp.parameters_pinned && (
+                                            <span className="rounded-full border border-cyan-800 bg-cyan-950 px-2 py-0.5 text-[10px] font-mono uppercase text-cyan-200">
+                                                PINNED
+                                            </span>
+                                        )}
                                         {exp.degraded && (
                                             <span
-                                                title={exp.degraded_reason ?? 'One or more agent calls fell back to local deterministic.'}
+                                                title={exp.degraded_reason ?? 'One or more agent calls fell back or failed evidence validation.'}
                                                 className="rounded-full border border-amber-700 bg-amber-950 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-200"
                                             >
-                                                DEGRADED (FALLBACK)
+                                                DEGRADED
                                             </span>
                                         )}
                                         <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] uppercase text-slate-300">
@@ -762,21 +872,54 @@ export function ExperimentationLab({
                         </div>
                     )}
 
-                    {inspectedLab && (
+                    {inspectedLab && (() => {
+                        const execSum = inspectedLab.lab_report?.agent_execution_summary;
+                        const evSum = inspectedLab.evidence_validation_summary ?? inspectedLab.lab_report?.evidence_validation_summary;
+                        const memAudit = inspectedLab.memory_retrieval_audit ?? inspectedLab.lab_report?.memory_retrieval_audit;
+                        const hoExp = inspectedLab.holdout_exposure ?? inspectedLab.lab_report?.holdout_exposure;
+                        const warnings = inspectedLab.research_integrity_warnings ?? inspectedLab.lab_report?.research_integrity_warnings ?? [];
+                        const usageObj = inspectedLab.lab_report?.api_usage;
+                        const totalAgents = execSum?.total_agents ?? inspectedLab.lab_report?.messages?.length ?? 0;
+                        const realNimCount = execSum?.real_nvidia_count ?? 0;
+                        const fbCount = execSum?.deterministic_fallback_count ?? 0;
+                        const evContradictions = inspectedLab.evidence_contradiction_count ?? evSum?.total_contradictions ?? 0;
+                        const transportClean = execSum?.transport_clean ?? (fbCount === 0 && !inspectedLab.budget_violation_detected);
+                        const paramsPinned = inspectedLab.parameters_pinned ?? execSum?.parameters_pinned ?? false;
+
+                        return (
                         <div className="rounded-xl border border-cyan-800/80 bg-slate-950 p-4 space-y-3">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex flex-wrap items-center gap-2">
                                     <h3 className="text-sm font-semibold text-cyan-300">
                                         Agent Timeline: {inspectedLab.name}
                                     </h3>
-                                    {inspectedLab.degraded ? (
-                                        <span className="rounded-full border border-amber-700 bg-amber-950 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-200">
-                                            {inspectedLab.cycle_status === 'failed' ? 'FAILED (NO USABLE OUTPUT)' : 'DEGRADED CYCLE (FALLBACK)'}
-                                        </span>
-                                    ) : inspectedLab.lab_report?.messages?.length ? (
-                                        <span className="rounded-full border border-emerald-700 bg-emerald-950 px-2 py-0.5 text-[10px] font-semibold uppercase text-emerald-200">
-                                            CLEAN CYCLE
-                                        </span>
+                                    {inspectedLab.lab_report?.messages?.length ? (
+                                        <>
+                                            <span
+                                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                                                    transportClean
+                                                        ? 'border-emerald-700 bg-emerald-950 text-emerald-200'
+                                                        : 'border-amber-700 bg-amber-950 text-amber-200'
+                                                }`}
+                                            >
+                                                {transportClean ? 'TRANSPORT CLEAN' : `TRANSPORT DEGRADED (${fbCount} FB)`}
+                                            </span>
+                                            <span
+                                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                                                    evContradictions > 0
+                                                        ? 'border-rose-700 bg-rose-950 text-rose-200'
+                                                        : evSum?.status === 'flagged'
+                                                        ? 'border-amber-700 bg-amber-950 text-amber-200'
+                                                        : 'border-emerald-700 bg-emerald-950 text-emerald-200'
+                                                }`}
+                                            >
+                                                {evContradictions > 0
+                                                    ? `EVIDENCE CONTRADICTIONS: ${evContradictions}`
+                                                    : evSum?.status === 'flagged'
+                                                    ? 'EVIDENCE FLAGGED'
+                                                    : 'EVIDENCE GUARD: PASS'}
+                                            </span>
+                                        </>
                                     ) : null}
                                 </div>
                                 <button
@@ -787,6 +930,53 @@ export function ExperimentationLab({
                                     Close
                                 </button>
                             </div>
+
+                            {inspectedLab.lab_report?.messages?.length ? (
+                                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 text-[11px] font-mono">
+                                    <div className="rounded border border-slate-800 bg-slate-900/80 p-2">
+                                        <div className="text-slate-500">Provider / Execution</div>
+                                        <div className="text-slate-200">
+                                            NVIDIA {realNimCount}/{totalAgents} · Fallback {fbCount}/{totalAgents}
+                                        </div>
+                                    </div>
+                                    <div className="rounded border border-slate-800 bg-slate-900/80 p-2">
+                                        <div className="text-slate-500">Params &amp; Token Budget</div>
+                                        <div className="text-slate-200">
+                                            {paramsPinned ? 'PARAMS PINNED' : 'FREE PARAMS'} ·{' '}
+                                            <span className={inspectedLab.budget_violation_detected ? 'text-rose-300' : 'text-emerald-300'}>
+                                                {inspectedLab.budget_violation_detected ? 'BUDGET VIOLATION' : 'BUDGET OK'}
+                                            </span>
+                                            {usageObj?.tokens_used !== undefined && usageObj?.token_budget !== undefined
+                                                ? ` (${usageObj.tokens_used}/${usageObj.token_budget})`
+                                                : ''}
+                                        </div>
+                                    </div>
+                                    <div className="rounded border border-slate-800 bg-slate-900/80 p-2">
+                                        <div className="text-slate-500">Holdout Protection</div>
+                                        <div className={hoExp?.holdout_previously_inspected ? 'text-amber-300' : 'text-emerald-300'}>
+                                            {memAudit?.holdout_protection_enforced ? 'PROTECTED' : 'UNVERIFIED'} ·{' '}
+                                            {hoExp
+                                                ? hoExp.holdout_previously_inspected
+                                                    ? `REPEATED (${hoExp.prior_holdout_evaluations_count ?? 0} prior)`
+                                                    : 'UNTOUCHED HOLDOUT'
+                                                : 'LEGACY RUN'}
+                                        </div>
+                                    </div>
+                                    <div className="rounded border border-slate-800 bg-slate-900/80 p-2">
+                                        <div className="text-slate-500">Prior Memory Filter</div>
+                                        <div className="text-slate-200">
+                                            {memAudit
+                                                ? `${memAudit.retrieved_count ?? 0} retrieved · ${memAudit.excluded_total_count ?? 0} excluded`
+                                                : 'Not recorded (pre-V1.3.2)'}
+                                        </div>
+                                    </div>
+                                </div>
+                            ) : null}
+
+                            <p className="text-[11px] text-slate-400">
+                                Scientific notice: Transport completion (HTTP 200 / schema pass) is independent from analytical validity and NEVER implies strategy profitability or future edge.
+                            </p>
+
                             {inspectedLab.degraded && inspectedLab.degraded_reason && (
                                 <div className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
                                     Degraded cycle notice: {inspectedLab.degraded_reason}
@@ -797,6 +987,18 @@ export function ExperimentationLab({
                                     Hard token budget violation recorded: provider-reported usage exceeded reserved allowance; subsequent NVIDIA calls were halted.
                                 </div>
                             )}
+                            {warnings.length > 0 && (
+                                <div className="rounded-lg border border-amber-800/80 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200 space-y-1">
+                                    <div className="font-semibold uppercase tracking-wide text-amber-300">
+                                        Research-Integrity Warnings ({warnings.length})
+                                    </div>
+                                    <ul className="list-disc pl-4 space-y-0.5">
+                                        {warnings.map((w, wIdx) => (
+                                            <li key={wIdx}>{w}</li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
                             {!inspectedLab.lab_report?.messages?.length ? (
                                 <p className="text-xs text-slate-400">
                                     This experiment ran in standalone backtest mode (no 5-agent lab timeline attached). Launch via AI Experimentation Lab above to record all 5 agents.
@@ -804,18 +1006,24 @@ export function ExperimentationLab({
                             ) : (
                                 <div className="space-y-2.5">
                                     {inspectedLab.lab_report.messages.map((m, idx) => (
-                                        <div key={`${m.role}-${idx}`} className="rounded-lg border border-slate-800 bg-slate-900 p-3 text-xs space-y-1">
+                                        <div key={`${m.role}-${idx}`} className="rounded-lg border border-slate-800 bg-slate-900 p-3 text-xs space-y-1.5">
                                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                                <div className="flex flex-wrap items-center gap-2">
+                                                <div className="flex flex-wrap items-center gap-1.5">
                                                     <span className="font-semibold uppercase text-cyan-300">
                                                         R{m.round_number} · {m.role.replace(/_/g, ' ')}
                                                     </span>
                                                     <span className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${providerBadge(m.provider_mode, m.used_fallback, m.execution_outcome)}`}>
                                                         {outcomeBadgeLabel(m)}
                                                     </span>
-                                                    {m.finish_reason === 'length' && (
-                                                        <span className="rounded border border-rose-800 bg-rose-950/70 px-1.5 py-0.5 text-[10px] font-mono text-rose-200">
-                                                            TRUNCATED (length)
+                                                    {m.finish_reason && (
+                                                        <span
+                                                            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                                                                m.finish_reason === 'length'
+                                                                    ? 'border-rose-800 bg-rose-950/70 text-rose-200'
+                                                                    : 'border-slate-700 bg-slate-950 text-slate-300'
+                                                            }`}
+                                                        >
+                                                            {m.finish_reason === 'length' ? 'TRUNCATED (length)' : `finish:${m.finish_reason}`}
                                                         </span>
                                                     )}
                                                     {m.schema_validation_passed !== undefined && (
@@ -829,9 +1037,27 @@ export function ExperimentationLab({
                                                             {m.schema_validation_passed ? 'SCHEMA PASS' : 'SCHEMA FAIL'}
                                                         </span>
                                                     )}
+                                                    {m.evidence_validation && (
+                                                        <span
+                                                            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                                                                m.evidence_validation.status === 'contradiction_rejected'
+                                                                    ? 'border-rose-700 bg-rose-950 text-rose-200'
+                                                                    : m.evidence_validation.status === 'flagged'
+                                                                    ? 'border-amber-700 bg-amber-950 text-amber-200'
+                                                                    : 'border-emerald-800 bg-emerald-950/60 text-emerald-300'
+                                                            }`}
+                                                        >
+                                                            {m.evidence_validation.status === 'contradiction_rejected'
+                                                                ? `EVIDENCE CONTRADICTION (${m.evidence_validation.contradiction_count})`
+                                                                : m.evidence_validation.status === 'flagged'
+                                                                ? `EVIDENCE FLAGGED (${m.evidence_validation.warning_count})`
+                                                                : 'EVIDENCE PASS'}
+                                                        </span>
+                                                    )}
                                                 </div>
-                                                <span className="font-mono text-[11px] text-slate-500">
+                                                <span className="font-mono text-[11px] text-slate-400">
                                                     {m.latency_ms}ms ·{' '}
+                                                    {m.reserved_tokens ? `res ${m.reserved_tokens} (max ${m.effective_max_tokens ?? 0}) · ` : ''}
                                                     {m.prompt_tokens || m.completion_tokens
                                                         ? `${m.tokens_used} tok (${m.prompt_tokens ?? 0} in / ${m.completion_tokens ?? 0} out)`
                                                         : `${m.tokens_used} tok`}{' '}
@@ -839,6 +1065,15 @@ export function ExperimentationLab({
                                                 </span>
                                             </div>
                                             <p className="text-slate-200">{m.hypothesis_or_result}</p>
+                                            {m.evidence_validation?.contradictions && m.evidence_validation.contradictions.length > 0 && (
+                                                <div className="rounded border border-rose-800/80 bg-rose-950/40 p-2 text-[11px] text-rose-200 space-y-1">
+                                                    {m.evidence_validation.contradictions.map((c, cIdx) => (
+                                                        <div key={cIdx}>
+                                                            <span className="font-mono font-semibold">[{c.rule_id}]</span> {c.message}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
                                             {m.fallback_reason && (
                                                 <p className="text-[11px] text-amber-300">
                                                     {m.fallback_category ? `[${m.fallback_category}] ` : ''}
@@ -850,7 +1085,8 @@ export function ExperimentationLab({
                                 </div>
                             )}
                         </div>
-                    )}
+                        );
+                    })()}
                 </section>
             </div>
 

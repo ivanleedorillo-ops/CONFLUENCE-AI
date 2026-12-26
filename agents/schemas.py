@@ -32,6 +32,40 @@ AgentExecutionOutcome = Literal[
     "no_usable_output",
 ]
 CycleHealthStatus = Literal["completed", "completed_degraded", "failed"]
+AutocorrDirection = Literal["positive", "negative", "near_zero"]
+ProfitabilityStatus = Literal["profitable", "unprofitable", "flat"]
+BenchmarkComparisonStatus = Literal[
+    "outperforms_benchmark_while_profitable",
+    "outperforms_benchmark_while_unprofitable",
+    "underperforms_benchmark",
+    "matches_benchmark",
+]
+EvaluationStage = Literal[
+    "hypothesis_development",
+    "in_sample_evaluation",
+    "validation_selection",
+    "protected_holdout",
+    "post_experiment_archival",
+    "legacy_unclassified",
+]
+EvidenceOrigin = Literal[
+    "market_data_stats",
+    "agent_hypothesis",
+    "strategy_specification",
+    "pre_backtest_risk",
+    "deterministic_backtest",
+    "post_backtest_review",
+    "coordinator_decision",
+    "legacy_unknown",
+]
+EvidenceClassification = Literal[
+    "in_sample_safe",
+    "validation_only",
+    "holdout_direct",
+    "holdout_derived",
+    "quarantined_legacy",
+]
+EvidenceGuardStatus = Literal["passed", "flagged", "contradiction_rejected", "not_applicable"]
 
 
 class MarketAnalystOutputSchema(BaseModel):
@@ -39,9 +73,11 @@ class MarketAnalystOutputSchema(BaseModel):
 
     hypothesis_id: str = Field(..., min_length=3, max_length=80)
     regime_hypothesis: str = Field(..., min_length=3, max_length=120)
+    autocorrelation_direction: AutocorrDirection | None = None
     proposed_mechanism: str = Field(..., min_length=10, max_length=600)
     falsification_criteria: str = Field(..., min_length=10, max_length=600)
     recommended_baseline_strategy: ApprovedStrategyName
+    evidence_references: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(..., min_length=1)
     summary: str = Field(..., min_length=10, max_length=800)
     heuristic_score: float = Field(..., ge=0.0, le=1.0)
@@ -56,6 +92,7 @@ class StrategyResearcherOutputSchema(BaseModel):
     exit_rule: str = Field(..., min_length=10, max_length=500)
     invalidation_criteria: str = Field(..., min_length=10, max_length=500)
     rationale: str = Field(..., min_length=10, max_length=1200)
+    evidence_references: list[str] = Field(default_factory=list)
 
 
 class RiskAnalystOutputSchema(BaseModel):
@@ -65,6 +102,7 @@ class RiskAnalystOutputSchema(BaseModel):
     flags: list[str] = Field(default_factory=list)
     assumption_challenges: list[str] = Field(default_factory=list)
     recommended_max_lots: float = Field(..., gt=0.0, le=10.0)
+    evidence_references: list[str] = Field(default_factory=list)
     summary: str = Field(..., min_length=10, max_length=700)
 
 
@@ -78,8 +116,11 @@ class BacktestReviewerOutputSchema(BaseModel):
         "invalid_methodology",
     ]
     findings: list[str] = Field(default_factory=list)
+    oos_profitability_status: ProfitabilityStatus | None = None
+    benchmark_comparison_status: BenchmarkComparisonStatus | None = None
     overfitting_risk: Literal["low", "moderate", "high", "critical"]
     unsupported_claims_rejected: list[str] = Field(default_factory=list)
+    evidence_references: list[str] = Field(default_factory=list)
     summary: str = Field(..., min_length=10, max_length=700)
 
 
@@ -94,6 +135,7 @@ class ResearchCoordinatorOutputSchema(BaseModel):
     ]
     disagreements: list[str] = Field(default_factory=list)
     next_bounded_experiment: str = Field(..., min_length=10, max_length=500)
+    evidence_references: list[str] = Field(default_factory=list)
     summary: str = Field(..., min_length=10, max_length=1500)
 
 
@@ -122,10 +164,13 @@ class AgentMessage(BaseModel):
     execution_outcome: AgentExecutionOutcome = "local_deterministic"
     finish_reason: str | None = None
     schema_validation_passed: bool = True
+    evidence_validation: dict[str, Any] | None = None
     used_fallback: bool = False
     fallback_category: str | None = None
     fallback_reason: str | None = None
     latency_ms: float = 0.0
+    reserved_tokens: int = 0
+    effective_max_tokens: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     tokens_used: int = 0
@@ -176,9 +221,24 @@ class ResearchMemoryEntry(BaseModel):
     cycle_status: CycleHealthStatus = "completed"
     degraded: bool = False
     latency_ms: float = 0.0
+    reserved_tokens: int = 0
+    effective_max_tokens: int = 0
     tokens_used: int = 0
     is_holdout_result: bool = False
+    derived_from_holdout: bool = False
+    dataset_id: str | None = None
+    dataset_sha256: str | None = None
+    data_period_start_utc: str | None = None
     data_period_end_utc: str | None = None
+    training_period: dict[str, str] | None = None
+    validation_period: dict[str, str] | None = None
+    holdout_period: dict[str, str] | None = None
+    evaluation_stage: EvaluationStage = "legacy_unclassified"
+    evidence_origin: EvidenceOrigin = "legacy_unknown"
+    evidence_classification: EvidenceClassification = "quarantined_legacy"
+    parent_evidence_refs: list[str] = Field(default_factory=list)
+    evidence_validation_status: EvidenceGuardStatus = "not_applicable"
+    evidence_contradiction_count: int = 0
     experiment_config: dict[str, Any] = Field(default_factory=dict)
     evidence: dict[str, Any] = Field(default_factory=dict)
     learning_note: str = (

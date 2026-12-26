@@ -37,6 +37,36 @@ def chronological_train_test_split(
     return train_df, test_df
 
 
+def chronological_three_way_split(
+    df: pd.DataFrame,
+    *,
+    train_ratio: float = 0.60,
+    validation_ratio: float = 0.20,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Split time-series strictly chronologically into training, validation, and protected holdout partitions."""
+    if not (0.3 <= train_ratio <= 0.8) or not (0.1 <= validation_ratio <= 0.4):
+        raise ValueError("train_ratio must be in [0.3, 0.8] and validation_ratio in [0.1, 0.4].")
+    if train_ratio + validation_ratio >= 0.95:
+        raise ValueError("train_ratio + validation_ratio must leave at least 5% for protected holdout.")
+    if len(df) < 15:
+        raise ValueError("Three-way chronological split requires at least 15 bars.")
+
+    train_end = max(3, int(len(df) * train_ratio))
+    val_end = max(train_end + 3, int(len(df) * (train_ratio + validation_ratio)))
+    val_end = min(val_end, len(df) - 3)
+
+    train_df = df.iloc[:train_end].reset_index(drop=True)
+    val_df = df.iloc[train_end:val_end].reset_index(drop=True)
+    holdout_df = df.iloc[val_end:].reset_index(drop=True)
+
+    if pd.Timestamp(train_df["timestamp_utc"].iloc[-1]) >= pd.Timestamp(val_df["timestamp_utc"].iloc[0]):
+        raise ValueError("Chronological integrity violated between train and validation partitions.")
+    if pd.Timestamp(val_df["timestamp_utc"].iloc[-1]) >= pd.Timestamp(holdout_df["timestamp_utc"].iloc[0]):
+        raise ValueError("Chronological integrity violated between validation and protected holdout partitions.")
+
+    return train_df, val_df, holdout_df
+
+
 def walk_forward_splits(
     df: pd.DataFrame,
     *,

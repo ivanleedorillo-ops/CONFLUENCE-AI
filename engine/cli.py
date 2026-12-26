@@ -87,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
 
     rc = sub.add_parser("run-research-cycle", help="Run the 5-agent collaborative research cycle and persist memory.")
     rc.add_argument("--dataset-path", required=True)
+    rc.add_argument("--dataset-id", default=None)
+    rc.add_argument("--dataset-sha256", default=None)
     rc.add_argument("--symbol", required=True)
     rc.add_argument("--timeframe", required=True)
     rc.add_argument("--experiment-id", default=None)
@@ -314,6 +316,8 @@ def main(argv: list[str] | None = None) -> int:
                 symbol=args.symbol,
                 timeframe=args.timeframe,
                 dataset_ref=str(args.dataset_path),
+                dataset_id=args.dataset_id,
+                dataset_sha256=args.dataset_sha256,
                 experiment_id=args.experiment_id,
                 seed=args.seed,
                 requested_provider=args.provider,

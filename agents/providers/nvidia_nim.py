@@ -517,6 +517,8 @@ class StructuredCompletionOutcome:
     fallback_category: str | None
     fallback_reason: str | None
     latency_ms: float
+    reserved_tokens: int
+    effective_max_tokens: int
     prompt_tokens: int
     completion_tokens: int
     tokens_used: int
@@ -1422,6 +1424,8 @@ class NvidiaNimProvider:
         fallback_reason: str,
         actual_latency_ms: float,
         finish_reason: str | None = None,
+        reserved_tokens: int = 0,
+        effective_max_tokens: int = 0,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         tokens_used: int = 0,
@@ -1444,6 +1448,8 @@ class NvidiaNimProvider:
                     fallback_category=fallback_category,
                     fallback_reason=fallback_reason,
                     latency_ms=actual_latency_ms,
+                    reserved_tokens=reserved_tokens,
+                    effective_max_tokens=effective_max_tokens,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     tokens_used=tokens_used,
@@ -1467,6 +1473,8 @@ class NvidiaNimProvider:
             fallback_category=fallback_category,
             fallback_reason=fallback_reason,
             latency_ms=actual_latency_ms,
+            reserved_tokens=reserved_tokens,
+            effective_max_tokens=effective_max_tokens,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             tokens_used=tokens_used,
@@ -1504,6 +1512,8 @@ class NvidiaNimProvider:
                 fallback_category=None,
                 fallback_reason=None,
                 latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                reserved_tokens=0,
+                effective_max_tokens=0,
                 prompt_tokens=0,
                 completion_tokens=0,
                 tokens_used=0,
@@ -1588,6 +1598,8 @@ class NvidiaNimProvider:
                     ),
                     actual_latency_ms=rec.latency_ms,
                     finish_reason=rec.finish_reason,
+                    reserved_tokens=rec.reserved_tokens,
+                    effective_max_tokens=rec.effective_max_tokens,
                     prompt_tokens=rec.prompt_tokens,
                     completion_tokens=rec.completion_tokens,
                     tokens_used=rec.total_tokens,
@@ -1609,6 +1621,8 @@ class NvidiaNimProvider:
                 fallback_category=None,
                 fallback_reason=None,
                 latency_ms=rec.latency_ms,
+                reserved_tokens=rec.reserved_tokens,
+                effective_max_tokens=rec.effective_max_tokens,
                 prompt_tokens=rec.prompt_tokens,
                 completion_tokens=rec.completion_tokens,
                 tokens_used=rec.total_tokens,
@@ -1630,6 +1644,8 @@ class NvidiaNimProvider:
                 fallback_reason=f"Invalid NVIDIA structured output rejected by schema guard: {sanitize_error_text(str(exc))}",
                 actual_latency_ms=actual_latency,
                 finish_reason=rec.finish_reason if rec is not None else None,
+                reserved_tokens=rec.reserved_tokens if rec is not None else self.budget.reserved_tokens_last_call,
+                effective_max_tokens=rec.effective_max_tokens if rec is not None else self.budget.effective_max_tokens_last_call,
                 prompt_tokens=rec.prompt_tokens if rec is not None else 0,
                 completion_tokens=rec.completion_tokens if rec is not None else 0,
                 tokens_used=rec.total_tokens if rec is not None else 0,
@@ -1676,6 +1692,8 @@ class NvidiaNimProvider:
                 fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
                 actual_latency_ms=actual_latency,
                 finish_reason=u_rec.finish_reason if u_rec is not None else None,
+                reserved_tokens=u_rec.reserved_tokens if u_rec is not None else self.budget.reserved_tokens_last_call,
+                effective_max_tokens=u_rec.effective_max_tokens if u_rec is not None else self.budget.effective_max_tokens_last_call,
                 prompt_tokens=u_rec.prompt_tokens if u_rec is not None else 0,
                 completion_tokens=u_rec.completion_tokens if u_rec is not None else 0,
                 tokens_used=u_rec.total_tokens if u_rec is not None else 0,

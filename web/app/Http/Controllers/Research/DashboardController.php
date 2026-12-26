@@ -121,6 +121,11 @@ class DashboardController extends Controller
                     ),
                     'degraded_reason' => $latestRun?->metrics['ai_lab']['degraded_reason'] ?? null,
                     'agent_execution_summary' => $latestRun?->metrics['ai_lab']['agent_execution_summary'] ?? null,
+                    'evidence_validation_status' => $latestRun?->metrics['ai_lab']['evidence_validation_summary']['status'] ?? null,
+                    'evidence_contradiction_count' => (int) ($latestRun?->metrics['ai_lab']['evidence_contradiction_count'] ?? 0),
+                    'parameters_pinned' => (bool) ($latestRun?->metrics['ai_lab']['parameters_pinned'] ?? ($e->configuration['pin_params'] ?? false)),
+                    'hard_budget_maintained' => $latestRun?->metrics['ai_lab']['hard_budget_maintained'] ?? null,
+                    'holdout_previously_inspected' => $latestRun?->metrics['ai_lab']['holdout_exposure']['holdout_previously_inspected'] ?? null,
                     'latest_run' => $latestRun ? $this->serializeRun($latestRun) : null,
                 ];
             })

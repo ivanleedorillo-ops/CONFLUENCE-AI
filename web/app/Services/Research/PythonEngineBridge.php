@@ -354,6 +354,7 @@ class PythonEngineBridge
             $args = [
                 'run-research-cycle',
                 '--dataset-path', $dataset->storage_path,
+                '--dataset-id', $dataset->uuid,
                 '--symbol', $dataset->symbol,
                 '--timeframe', $dataset->timeframe,
                 '--experiment-id', $runningExp->uuid,
@@ -368,6 +369,11 @@ class PythonEngineBridge
                 '--experiment-deadline-seconds', (string) $timeouts['experiment_deadline_seconds'],
                 '--save-artifacts',
             ];
+
+            if (! empty($dataset->sha256)) {
+                $args[] = '--dataset-sha256';
+                $args[] = (string) $dataset->sha256;
+            }
 
             if ($useStrategyOverride && $strategy?->name) {
                 $args[] = '--strategy-override';
@@ -425,7 +431,14 @@ class PythonEngineBridge
             $degraded = (bool) ($payload['degraded'] ?? false);
             $budgetViolation = (bool) ($payload['api_usage']['budget_violation_detected'] ?? false);
             $hardBudgetMaintained = (bool) ($payload['api_usage']['hard_budget_maintained'] ?? (! $budgetViolation));
-            $cycleStatus = (string) ($payload['cycle_status'] ?? (($degraded || $budgetViolation) ? 'completed_degraded' : 'completed'));
+            $evidenceValidationSummary = $payload['evidence_validation_summary'] ?? null;
+            $evidenceContradictions = (int) ($evidenceValidationSummary['total_contradictions'] ?? 0);
+            $holdoutExposure = $payload['holdout_exposure'] ?? null;
+            $memoryRetrievalAudit = $payload['memory_retrieval_audit'] ?? null;
+            $evaluationSeparation = $payload['evaluation_separation'] ?? null;
+            $integrityWarnings = $payload['research_integrity_warnings'] ?? [];
+            $isDegraded = $degraded || $budgetViolation || $evidenceContradictions > 0;
+            $cycleStatus = (string) ($payload['cycle_status'] ?? ($isDegraded ? 'completed_degraded' : 'completed'));
             $degradedReason = $payload['degraded_reason'] ?? null;
             $agentExecSummary = $payload['agent_execution_summary'] ?? null;
 
@@ -450,12 +463,18 @@ class PythonEngineBridge
                     'ai_lab' => [
                         'requested_provider' => $payload['requested_provider'] ?? $requestedProvider,
                         'cycle_status' => $cycleStatus,
-                        'degraded' => $degraded || $budgetViolation,
+                        'degraded' => $isDegraded,
                         'degraded_reason' => $degradedReason,
                         'budget_violation_detected' => $budgetViolation,
                         'hard_budget_maintained' => $hardBudgetMaintained,
                         'parameters_pinned' => ($pinParamsOption === true || is_array($pinParamsOption)),
                         'agent_execution_summary' => $agentExecSummary,
+                        'evidence_validation_summary' => $evidenceValidationSummary,
+                        'evidence_contradiction_count' => $evidenceContradictions,
+                        'holdout_exposure' => $holdoutExposure,
+                        'memory_retrieval_audit' => $memoryRetrievalAudit,
+                        'evaluation_separation' => $evaluationSeparation,
+                        'research_integrity_warnings' => $integrityWarnings,
                         'rounds_completed' => $payload['rounds_completed'] ?? 1,
                         'api_usage' => $payload['api_usage'] ?? null,
                         'agent_count' => count($payload['messages'] ?? []),
@@ -480,17 +499,22 @@ class PythonEngineBridge
                     'experiment_uuid' => $runningExp->uuid,
                     'requested_provider' => $requestedProvider,
                     'cycle_status' => $cycleStatus,
-                    'degraded' => $degraded || $budgetViolation,
+                    'degraded' => $isDegraded,
                     'degraded_reason' => $degradedReason,
                     'budget_violation_detected' => $budgetViolation,
                     'hard_budget_maintained' => $hardBudgetMaintained,
+                    'evidence_validation_status' => $evidenceValidationSummary['status'] ?? null,
+                    'evidence_contradiction_count' => $evidenceContradictions,
+                    'holdout_previously_inspected' => $holdoutExposure['holdout_previously_inspected'] ?? null,
+                    'memory_retrieved_count' => $memoryRetrievalAudit['retrieved_count'] ?? null,
+                    'memory_excluded_count' => $memoryRetrievalAudit['excluded_total_count'] ?? null,
                     'rounds_completed' => $payload['rounds_completed'] ?? 1,
                     'requests_used' => $payload['api_usage']['requests_used'] ?? 0,
                     'tokens_used' => $payload['api_usage']['tokens_used'] ?? 0,
                     'fallback_count' => $payload['api_usage']['fallback_count'] ?? 0,
                     'truncated_output_count' => $payload['api_usage']['truncated_output_count'] ?? 0,
                 ],
-                severity: ($degraded || $budgetViolation) ? AuditEvent::SEVERITY_WARNING : AuditEvent::SEVERITY_INFO,
+                severity: $isDegraded ? AuditEvent::SEVERITY_WARNING : AuditEvent::SEVERITY_INFO,
                 subjectType: Experiment::class,
                 subjectIdentifier: $runningExp->uuid,
                 correlationId: $correlationId,

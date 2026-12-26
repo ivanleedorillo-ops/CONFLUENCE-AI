@@ -160,11 +160,12 @@ class ResearchLabController extends Controller
             $payload = $result['payload'] ?? [];
             $degraded = (bool) ($payload['degraded'] ?? false);
             $degradedReason = $payload['degraded_reason'] ?? null;
+            $evidenceContradictions = (int) ($payload['evidence_validation_summary']['total_contradictions'] ?? 0);
 
-            if ($degraded) {
+            if ($degraded || $evidenceContradictions > 0) {
                 return back()->with('flash', [
                     'type' => 'warning',
-                    'message' => "5-Agent Lab experiment completed in DEGRADED fallback mode ({$run->trade_count} trades, net {$run->net_profit} USD): ".($degradedReason ?? 'one or more agent calls fell back to local deterministic.'),
+                    'message' => "5-Agent Lab experiment completed with integrity/degraded warning ({$run->trade_count} trades, net {$run->net_profit} USD): ".($degradedReason ?? 'fallback or analytical contradiction detected.'),
                 ]);
             }
 
@@ -227,16 +228,47 @@ class ResearchLabController extends Controller
         $hardBudgetMaintained = is_array($labReport['api_usage'] ?? null)
             ? (bool) ($labReport['api_usage']['hard_budget_maintained'] ?? (! $budgetViolation))
             : true;
+        $evidenceValidationSummary = is_array($labReport['evidence_validation_summary'] ?? null)
+            ? $labReport['evidence_validation_summary']
+            : ($latestRun?->metrics['ai_lab']['evidence_validation_summary'] ?? null);
+        $evidenceContradictionCount = is_array($evidenceValidationSummary)
+            ? (int) ($evidenceValidationSummary['total_contradictions'] ?? 0)
+            : 0;
+        $holdoutExposure = is_array($labReport['holdout_exposure'] ?? null)
+            ? $labReport['holdout_exposure']
+            : ($latestRun?->metrics['ai_lab']['holdout_exposure'] ?? null);
+        $memoryRetrievalAudit = is_array($labReport['memory_retrieval_audit'] ?? null)
+            ? $labReport['memory_retrieval_audit']
+            : ($latestRun?->metrics['ai_lab']['memory_retrieval_audit'] ?? null);
+        $evaluationSeparation = is_array($labReport['evaluation_separation'] ?? null)
+            ? $labReport['evaluation_separation']
+            : ($latestRun?->metrics['ai_lab']['evaluation_separation'] ?? null);
+        $integrityWarnings = is_array($labReport['research_integrity_warnings'] ?? null)
+            ? $labReport['research_integrity_warnings']
+            : ($latestRun?->metrics['ai_lab']['research_integrity_warnings'] ?? []);
+        $parametersPinned = (bool) (
+            $labReport['agent_execution_summary']['parameters_pinned']
+            ?? $latestRun?->metrics['ai_lab']['parameters_pinned']
+            ?? ($experiment->configuration['pin_params'] ?? false)
+        );
+        $isDegraded = $degraded || $budgetViolation || $evidenceContradictionCount > 0;
 
         return response()->json([
             'uuid' => $experiment->uuid,
             'name' => $experiment->name,
             'status' => $experiment->status,
             'cycle_status' => $labReport ? $cycleStatus : null,
-            'degraded' => $labReport ? ($degraded || $budgetViolation) : false,
+            'degraded' => $labReport ? $isDegraded : false,
             'degraded_reason' => $labReport ? $degradedReason : null,
             'budget_violation_detected' => $budgetViolation,
             'hard_budget_maintained' => $hardBudgetMaintained,
+            'parameters_pinned' => $parametersPinned,
+            'evidence_validation_summary' => $evidenceValidationSummary,
+            'evidence_contradiction_count' => $evidenceContradictionCount,
+            'holdout_exposure' => $holdoutExposure,
+            'memory_retrieval_audit' => $memoryRetrievalAudit,
+            'evaluation_separation' => $evaluationSeparation,
+            'research_integrity_warnings' => $integrityWarnings,
             'random_seed' => $experiment->random_seed,
             'configuration' => $experiment->configuration,
             'started_at' => $experiment->started_at?->toIso8601String(),

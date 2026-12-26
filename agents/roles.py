@@ -20,6 +20,11 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
+from agents.evidence_guard import (
+    DeterministicEvidenceGuard,
+    build_backtest_evidence_facts,
+    build_market_evidence_facts,
+)
 from agents.memory import ResearchMemoryStore
 from agents.providers.nvidia_nim import NvidiaNimProvider
 from agents.schemas import (
@@ -35,6 +40,7 @@ from backtesting.models import BacktestConfig, CostModel, RiskConfig
 from backtesting.simulator import DeterministicBacktester
 from backtesting.strategies.baselines import STRATEGY_REGISTRY, create_strategy
 from backtesting.validation import (
+    chronological_three_way_split,
     run_cost_sensitivity,
     run_out_of_sample_evaluation,
     run_walk_forward_validation,
@@ -116,11 +122,13 @@ class MarketAnalystAgent:
     role = "market_analyst"
     SYSTEM_PROMPT = (
         "You are Agent 1 (Market Analyst) in CONFLUENCE AI, a historical market research platform. "
-        "Analyze ONLY the provided historical summary statistics. Never equate MT5 tick_volume with centralized "
-        "market volume. Never infer causation from correlation alone. Produce a falsifiable hypothesis "
-        "selecting one approved baseline strategy (buy_and_hold, ma_crossover, rsi_signal, breakout). "
-        "Treat heuristic_score strictly as an uncalibrated score in [0,1]. "
-        "Keep every field concise and comfortably below its maxLength cap (summary <= 500 chars)."
+        "Analyze ONLY the authoritative historical statistics provided. Never equate MT5 tick_volume with centralized "
+        "market volume. Never infer causation from correlation alone. Set autocorrelation_direction strictly to match "
+        "authoritative_market_facts.autocorr_direction: positive lag-1 autocorrelation implies directional persistence "
+        "(NEVER mean reversion); negative implies mean reversion; near_zero implies weak/noise. "
+        "Select one approved baseline strategy (buy_and_hold, ma_crossover, rsi_signal, breakout) and cite compact "
+        "evidence_references. Treat heuristic_score strictly as an uncalibrated score in [0,1], never a calibrated "
+        "probability. Keep every field concise and comfortably below its maxLength cap (summary <= 500 chars)."
     )
 
     def analyze(
@@ -166,6 +174,14 @@ class MarketAnalystAgent:
             "tick_volume_caveat": "MT5 tick_volume counts broker price ticks, NOT centralized exchange volume.",
             "prior_memory_count": len(prior_findings or []),
         }
+        market_facts = build_market_evidence_facts(evidence)
+        dataset_label = Path(dataset_ref).name
+        det_evidence_refs = [
+            f"dataset:{dataset_label}",
+            f"lag1_return_autocorr={evidence['lag1_return_autocorr']}",
+            f"mean_atr_pct={evidence['mean_atr_pct_of_price']}",
+            f"bar_count={evidence['bar_count']}",
+        ]
 
         hyp_id = f"HYP-{symbol.upper()}-{timeframe.upper()}-{uuid.uuid4().hex[:6]}"
 
@@ -193,10 +209,14 @@ class MarketAnalystAgent:
             else:
                 regime = "weak_linear_autocorrelation_regime"
                 rec = "ma_crossover"
-                mechanism = "Near-zero single-lag linear autocorrelation implies short-term noise dominates; slower moving average filters test multi-bar trend drift."
+                dir_label = market_facts["autocorr_direction"]
+                mechanism = (
+                    f"Weak {dir_label} single-lag linear autocorrelation implies short-term noise dominates; "
+                    "slower moving average filters test multi-bar trend drift."
+                )
                 falsification = "Falsified if whipsaw losses and transaction costs yield negative OOS returns or fail to beat buy-and-hold."
                 summary = (
-                    f"{symbol.upper()} {timeframe.upper()} shows near-zero lag-1 autocorrelation ({autocorr_1:.4f}) "
+                    f"{symbol.upper()} {timeframe.upper()} shows weak {dir_label} lag-1 autocorrelation ({autocorr_1:.4f}) "
                     f"with mean ATR {mean_atr_pct:.3f}% of price; evaluate SMA crossover benchmark conservatively."
                 )
                 score = 0.35
@@ -204,9 +224,11 @@ class MarketAnalystAgent:
             return {
                 "hypothesis_id": hyp_id,
                 "regime_hypothesis": regime,
+                "autocorrelation_direction": market_facts["autocorr_direction"],
                 "proposed_mechanism": mechanism,
                 "falsification_criteria": falsification,
                 "recommended_baseline_strategy": rec,
+                "evidence_references": det_evidence_refs,
                 "limitations": [
                     "Short ~90-day historical window covers limited macro regimes.",
                     "MT5 tick_volume is a broker tick-count proxy, not centralized market volume.",
@@ -234,9 +256,10 @@ class MarketAnalystAgent:
             requested_provider=requested_provider,
             system_prompt=self.SYSTEM_PROMPT,
             context_payload={
-                "dataset_label": Path(dataset_ref).name,
+                "dataset_label": dataset_label,
                 "statistics": compact_stats,
-                "prior_non_holdout_memory": compact_prior,
+                "authoritative_market_facts": market_facts,
+                "prior_in_sample_safe_memory": compact_prior,
                 "round_number": round_number,
             },
             schema_cls=MarketAnalystOutputSchema,
@@ -245,6 +268,7 @@ class MarketAnalystAgent:
         )
 
         payload = dict(outcome.payload)
+        ev_report = DeterministicEvidenceGuard.validate_market_analyst(payload, market_facts)
         payload["symbol"] = symbol.upper()
         payload["timeframe"] = timeframe.upper()
         payload["dataset_reference"] = dataset_ref
@@ -258,7 +282,7 @@ class MarketAnalystAgent:
             input_references=[dataset_ref],
             hypothesis_or_result=str(payload.get("summary", "No usable output returned by Market Analyst.")),
             structured_payload=payload,
-            evidence=evidence,
+            evidence={**evidence, "authoritative_market_facts": market_facts},
             confidence=float(payload.get("heuristic_score", 0.0)),
             score_is_calibrated=False,
             score_basis="heuristic_uncalibrated",
@@ -272,10 +296,13 @@ class MarketAnalystAgent:
             execution_outcome=outcome.execution_outcome,
             finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
+            evidence_validation=ev_report.to_dict(),
             used_fallback=outcome.used_fallback,
             fallback_category=outcome.fallback_category,
             fallback_reason=outcome.fallback_reason,
             latency_ms=outcome.latency_ms,
+            reserved_tokens=outcome.reserved_tokens,
+            effective_max_tokens=outcome.effective_max_tokens,
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
@@ -288,11 +315,11 @@ class StrategyResearcherAgent:
     name = "strategy-researcher-agent"
     role = "strategy_researcher"
     SYSTEM_PROMPT = (
-        "You are Agent 2 (Strategy Researcher) in CONFLUENCE AI. Translate the Market Analyst hypothesis "
-        "into a declarative strategy specification using ONLY one approved baseline template: "
-        "buy_and_hold, ma_crossover, rsi_signal, or breakout. NEVER write executable code. "
-        "Use conservative, valid parameter keys and explicit entry, exit, and invalidation rules. "
-        "Stay concisely below every character cap (rationale <= 900 chars, hard max 1200; rules <= 350 chars)."
+        "You are Agent 2 (Strategy Researcher) in CONFLUENCE AI. Specify ONE approved baseline template "
+        "(buy_and_hold, ma_crossover, rsi_signal, or breakout) with valid parameters; NEVER output executable code. "
+        "Write rationale in 2-4 concise sentences targeting <= 700 chars (strict schema cap 1200) and cite compact "
+        "evidence_references instead of repeating analyst prose. Keep entry_rule, exit_rule, and "
+        "invalidation_criteria concise (<= 300 chars each)."
     )
 
     def specify(
@@ -352,33 +379,45 @@ class StrategyResearcherAgent:
             },
         }
 
+        source_hyp_id = str(analyst_msg.structured_payload.get("hypothesis_id") or "hypothesis")
+
         def _deterministic() -> dict[str, Any]:
             base = dict(defaults[rec])
             if validated_pinned_params is not None:
                 base["parameters"] = dict(validated_pinned_params)
+            base["evidence_references"] = [
+                f"hypothesis:{source_hyp_id}",
+                f"template:{rec}",
+                "params:pinned" if validated_pinned_params is not None else "params:template_defaults",
+            ]
             return base
 
         nim = provider or NvidiaNimProvider()
-        compact_hypothesis = {
-            "hypothesis_id": analyst_msg.structured_payload.get("hypothesis_id"),
+        # Compact digest prevents Agent 2 from echoing redundant analyst prose and keeps rationale concise (<= 700 chars).
+        analyst_digest = {
+            "hypothesis_id": source_hyp_id,
             "symbol": analyst_msg.structured_payload.get("symbol"),
             "timeframe": analyst_msg.structured_payload.get("timeframe"),
             "regime_hypothesis": analyst_msg.structured_payload.get("regime_hypothesis"),
-            "proposed_mechanism": analyst_msg.structured_payload.get("proposed_mechanism"),
-            "falsification_criteria": analyst_msg.structured_payload.get("falsification_criteria"),
+            "autocorrelation_direction": analyst_msg.structured_payload.get("autocorrelation_direction"),
             "recommended_baseline_strategy": analyst_msg.structured_payload.get("recommended_baseline_strategy"),
+            "evidence_references": list(analyst_msg.structured_payload.get("evidence_references") or [])[:4],
         }
+        template_defaults = (
+            {strategy_override: defaults[strategy_override]["parameters"]}
+            if strategy_override and strategy_override in defaults
+            else {k: v["parameters"] for k, v in defaults.items()}
+        )
         spec_context: dict[str, Any] = {
-            "analyst_hypothesis": compact_hypothesis,
+            "analyst_digest": analyst_digest,
             "forced_strategy_template": strategy_override,
-            "approved_template_default_parameters": {k: v["parameters"] for k, v in defaults.items()},
+            "template_parameters": template_defaults,
+            "rationale_target": "2-4 sentences, <= 700 chars (hard cap 1200)",
             "round_number": round_number,
         }
         if validated_pinned_params is not None:
             spec_context["pinned_strategy_parameters"] = dict(validated_pinned_params)
-            spec_context["parameter_lock_note"] = (
-                "Parameters are strictly pinned for controlled experimentation; use these exact parameters."
-            )
+            spec_context["parameter_lock_note"] = "Parameters are locked; echo these exact pinned values."
 
         outcome = nim.complete_structured(
             requested_provider=requested_provider,
@@ -390,6 +429,10 @@ class StrategyResearcherAgent:
         )
 
         payload = dict(outcome.payload)
+        ev_report = DeterministicEvidenceGuard.validate_coordinator_or_risk(
+            role="strategy_researcher",
+            payload={"summary": f"{payload.get('rationale', '')} {payload.get('entry_rule', '')}"},
+        )
         if strategy_override and strategy_override in STRATEGY_REGISTRY:
             payload["strategy_name"] = strategy_override
         strat_name_clean = str(payload.get("strategy_name", rec))
@@ -416,7 +459,7 @@ class StrategyResearcherAgent:
                 f"{payload.get('rationale', '')}"
             ),
             structured_payload=payload,
-            evidence={"source_hypothesis_id": analyst_msg.structured_payload.get("hypothesis_id")},
+            evidence={"source_hypothesis_id": source_hyp_id},
             confidence=0.50,
             score_is_calibrated=False,
             score_basis="heuristic_uncalibrated",
@@ -433,10 +476,13 @@ class StrategyResearcherAgent:
             execution_outcome=outcome.execution_outcome,
             finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
+            evidence_validation=ev_report.to_dict(),
             used_fallback=outcome.used_fallback,
             fallback_category=outcome.fallback_category,
             fallback_reason=outcome.fallback_reason,
             latency_ms=outcome.latency_ms,
+            reserved_tokens=outcome.reserved_tokens,
+            effective_max_tokens=outcome.effective_max_tokens,
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
@@ -524,6 +570,13 @@ class RiskAnalystAgent:
                 "flags": flags,
                 "assumption_challenges": challenges or ["Verify sensitivity across 0.5x to 2.0x transaction costs."],
                 "recommended_max_lots": recommended_max_lots,
+                "evidence_references": [
+                    f"strategy:{spec_msg.structured_payload.get('strategy_name')}",
+                    f"leverage:{leverage:.2f}x",
+                    f"max_spread_pts:{max_spread_points:.0f}",
+                    f"slippage_pts:{effective_cost.slippage_points}",
+                    f"commission_usd:{effective_cost.commission_per_lot_round_turn}",
+                ],
                 "summary": (
                     f"Pre-backtest risk audit for {instrument.symbol} ({proposed_lots:.2f} lots, "
                     f"{leverage:.2f}x notional leverage): verdict={verdict}, {len(flags)} warning(s)."
@@ -584,6 +637,10 @@ class RiskAnalystAgent:
         )
 
         payload = dict(outcome.payload)
+        ev_report = DeterministicEvidenceGuard.validate_coordinator_or_risk(
+            role="risk_analyst",
+            payload=payload,
+        )
         # Hard guardrail: LLM cannot erase deterministic high-leverage or spread-spike warnings!
         merged_flags = list(dict.fromkeys(flags + list(payload.get("flags", []))))
         payload["flags"] = merged_flags
@@ -619,10 +676,13 @@ class RiskAnalystAgent:
             execution_outcome=outcome.execution_outcome,
             finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
+            evidence_validation=ev_report.to_dict(),
             used_fallback=outcome.used_fallback,
             fallback_category=outcome.fallback_category,
             fallback_reason=outcome.fallback_reason,
             latency_ms=outcome.latency_ms,
+            reserved_tokens=outcome.reserved_tokens,
+            effective_max_tokens=outcome.effective_max_tokens,
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
@@ -695,9 +755,12 @@ class BacktestReviewerAgent:
     role = "backtest_reviewer"
     SYSTEM_PROMPT = (
         "You are Agent 4 (Backtest Reviewer) in CONFLUENCE AI. Audit ONLY the authoritative deterministic "
-        "backtest results provided. NEVER invent or alter numerical metrics. Flag overfitting (in-sample >> OOS), "
-        "small sample sizes, underperformance versus buy-and-hold, drawdown halts, and methodology leakage. "
-        "Keep every field concise and comfortably below its maxLength cap (summary <= 500 chars)."
+        "backtest results provided; NEVER invent or alter numerical metrics. Set oos_profitability_status to match "
+        "authoritative_backtest_facts.out_of_sample_profitability and benchmark_comparison_status to match "
+        "authoritative_backtest_facts.oos_relative_to_benchmark. Compare signed P&L accurately: a smaller loss "
+        "(e.g. -140.80 vs -235.60) is relative outperformance while STILL unprofitable — never call a smaller loss "
+        "underperformance and never conflate relative outperformance with profitability. Cite compact "
+        "evidence_references and keep summary concise (<= 500 chars)."
     )
 
     def review(
@@ -721,6 +784,12 @@ class BacktestReviewerAgent:
         is_profit = float(oos_eval["in_sample"]["metrics"]["net_profit"])
         oos_profit = float(oos_eval["out_of_sample"]["metrics"]["net_profit"])
         bh_oos_profit = float(oos_eval["out_of_sample_benchmark"]["metrics"]["net_profit"])
+        backtest_facts = build_backtest_evidence_facts(
+            full_summary=full_summary,
+            oos_eval=oos_eval,
+            walk_forward=walk_forward,
+            cost_sensitivity=cost_sensitivity,
+        )
 
         if is_profit > 0 and oos_profit < 0:
             findings.append(
@@ -759,14 +828,32 @@ class BacktestReviewerAgent:
             overfit_risk = "low"
 
         def _deterministic() -> dict[str, Any]:
+            bench_note = (
+                f"Out-of-sample ({oos_profit:.2f} USD) had a smaller loss than buy-and-hold ({bh_oos_profit:.2f} USD) "
+                "but remained unprofitable."
+                if backtest_facts["oos_relative_to_benchmark"] == "outperforms_benchmark_while_unprofitable"
+                else f"Out-of-sample ({oos_profit:.2f} USD) vs benchmark ({bh_oos_profit:.2f} USD): "
+                f"{backtest_facts['oos_relative_to_benchmark']}."
+            )
             return {
                 "review_verdict": det_verdict,
                 "findings": findings,
+                "oos_profitability_status": backtest_facts["out_of_sample_profitability"],
+                "benchmark_comparison_status": backtest_facts["oos_relative_to_benchmark"],
                 "overfitting_risk": overfit_risk,
                 "unsupported_claims_rejected": (
                     ["Rejected assumption of positive edge due to non-positive OOS evidence."] if oos_profit <= 0 else []
                 ),
-                "summary": f"Methodology review verdict: {det_verdict}. Identified {len(findings)} deterministic audit finding(s).",
+                "evidence_references": [
+                    f"experiment:{experiment_id}" if experiment_id else "oos_evaluation",
+                    f"oos_net={oos_profit:.2f}",
+                    f"benchmark_oos_net={bh_oos_profit:.2f}",
+                    f"anti_leakage={leakage_ok}",
+                ],
+                "summary": (
+                    f"Methodology review verdict: {det_verdict}. {bench_note} "
+                    f"Identified {len(findings)} deterministic audit finding(s)."
+                ),
             }
 
         compact_wf = (
@@ -803,6 +890,7 @@ class BacktestReviewerAgent:
             system_prompt=self.SYSTEM_PROMPT,
             context_payload={
                 "anti_leakage_passed": leakage_ok,
+                "authoritative_backtest_facts": backtest_facts,
                 "full_summary": compact_full,
                 "in_sample_net_profit": is_profit,
                 "out_of_sample_net_profit": oos_profit,
@@ -816,14 +904,21 @@ class BacktestReviewerAgent:
             model_override=model_override,
         )
 
-        payload = dict(outcome.payload)
+        # Audit raw payload BEFORE applying hard deterministic safety guardrails so contradictions are honestly flagged.
+        raw_payload = dict(outcome.payload)
+        ev_report = DeterministicEvidenceGuard.validate_backtest_reviewer(raw_payload, backtest_facts)
+
+        payload = dict(raw_payload)
         # Non-negotiable guardrail: LLM can NEVER override failed anti-leakage or clear deterministic red flags!
         payload["anti_leakage_passed"] = leakage_ok
         payload["findings"] = list(dict.fromkeys(findings + list(payload.get("findings", []))))
         if not leakage_ok:
+            if payload.get("review_verdict") != "invalid_methodology":
+                payload["original_review_verdict_before_guardrail"] = payload.get("review_verdict")
             payload["review_verdict"] = "invalid_methodology"
             payload["overfitting_risk"] = "critical"
         elif oos_profit <= 0 and payload.get("review_verdict") == "promising_requires_longer_history":
+            payload["original_review_verdict_before_guardrail"] = payload.get("review_verdict")
             payload["review_verdict"] = "insufficient_evidence_to_advance"
 
         return AgentMessage(
@@ -838,6 +933,7 @@ class BacktestReviewerAgent:
                 "in_sample_net_profit": is_profit,
                 "out_of_sample_net_profit": oos_profit,
                 "benchmark_oos_net_profit": bh_oos_profit,
+                "authoritative_backtest_facts": backtest_facts,
                 "walk_forward": walk_forward,
             },
             confidence=0.90,
@@ -855,10 +951,13 @@ class BacktestReviewerAgent:
             execution_outcome=outcome.execution_outcome,
             finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
+            evidence_validation=ev_report.to_dict(),
             used_fallback=outcome.used_fallback,
             fallback_category=outcome.fallback_category,
             fallback_reason=outcome.fallback_reason,
             latency_ms=outcome.latency_ms,
+            reserved_tokens=outcome.reserved_tokens,
+            effective_max_tokens=outcome.effective_max_tokens,
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             tokens_used=outcome.tokens_used,
@@ -873,8 +972,10 @@ class ResearchCoordinatorAgent:
     SYSTEM_PROMPT = (
         "You are Agent 5 (Research Coordinator) in CONFLUENCE AI. Synthesize findings from Market Analyst, "
         "Strategy Researcher, Risk Analyst, Deterministic Backtesting, and Backtest Reviewer. Record any "
-        "disagreements honestly, respect deterministic risk/methodology rejections, and propose one bounded next step. "
-        "Keep prose concise and comfortably below schema caps (summary <= 1100 chars, hard max 1500; next_bounded_experiment <= 350 chars)."
+        "disagreements honestly, respect deterministic risk/methodology rejections, and NEVER present a previously "
+        "inspected holdout as an untouched independent test or claim profitability when OOS <= 0. Cite compact "
+        "evidence_references. Keep prose concise and comfortably below schema caps (summary <= 1100 chars, hard "
+        "max 1500; next_bounded_experiment <= 350 chars)."
     )
 
     def __init__(
@@ -896,6 +997,8 @@ class ResearchCoordinatorAgent:
         symbol: str,
         timeframe: str,
         dataset_ref: str,
+        dataset_id: str | None = None,
+        dataset_sha256: str | None = None,
         experiment_id: str | None = None,
         seed: int = 42,
         requested_provider: ProviderMode = "local_deterministic",
@@ -928,17 +1031,49 @@ class ResearchCoordinatorAgent:
         mean_spread_pts = float(df["spread"].mean()) if "spread" in df.columns else spec.default_spread_points
         median_spread_pts = float(df["spread"].median()) if "spread" in df.columns else spec.default_spread_points
         max_spread_pts = float(df["spread"].max()) if "spread" in df.columns else spec.default_spread_points
+        data_start_utc = pd.Timestamp(df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat()
         data_end_utc = pd.Timestamp(df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat()
+
+        training_period: dict[str, str] | None = None
+        validation_period: dict[str, str] | None = None
+        holdout_period: dict[str, str] | None = None
+        if len(df) >= 15:
+            tr_df, val_df, ho_df = chronological_three_way_split(df, train_ratio=0.60, validation_ratio=0.20)
+            training_period = {
+                "start_utc": pd.Timestamp(tr_df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
+                "end_utc": pd.Timestamp(tr_df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
+                "bar_count": str(len(tr_df)),
+            }
+            validation_period = {
+                "start_utc": pd.Timestamp(val_df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
+                "end_utc": pd.Timestamp(val_df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
+                "bar_count": str(len(val_df)),
+            }
+            holdout_period = {
+                "start_utc": pd.Timestamp(ho_df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat(),
+                "end_utc": pd.Timestamp(ho_df["timestamp_utc"].iloc[-1]).tz_convert("UTC").isoformat(),
+                "bar_count": str(len(ho_df)),
+            }
 
         def _check_cancel() -> None:
             if cancel_check is not None and cancel_check():
                 raise ExperimentCancelledError("Research experiment cancelled by user.")
 
-        # Retrieve prior non-holdout findings for this instrument (strictly anti-leakage!)
-        prior_entries = self.memory.retrieve_prior_findings(
+        # Assess whether this dataset's holdout has been previously evaluated
+        holdout_exposure = self.memory.assess_dataset_holdout_exposure(
+            symbol=spec.symbol,
+            timeframe=timeframe,
+            dataset_id=dataset_id,
+            dataset_sha256=dataset_sha256,
+            exclude_experiment_id=experiment_id,
+        )
+
+        # Retrieve prior strictly in-sample-safe memory (blocks direct holdout, indirect derived summaries, AND legacy quarantined records!)
+        prior_entries, memory_retrieval_audit = self.memory.retrieve_prior_findings_with_audit(
             symbol=spec.symbol,
             timeframe=timeframe,
             exclude_holdout=True,
+            quarantine_legacy=True,
             exclude_experiment_id=experiment_id,
             limit=6,
         )
@@ -962,6 +1097,8 @@ class ResearchCoordinatorAgent:
         exp_cfg_snapshot = {
             "symbol": spec.symbol,
             "timeframe": timeframe.upper(),
+            "dataset_id": dataset_id,
+            "dataset_sha256": dataset_sha256,
             "requested_provider": requested_provider,
             "model_override": model_override,
             "strategy_override": strategy_override,
@@ -972,6 +1109,20 @@ class ResearchCoordinatorAgent:
             "seed": seed,
             "max_rounds": bounded_rounds,
         }
+
+        common_provenance = {
+            "dataset_id": dataset_id,
+            "dataset_sha256": dataset_sha256,
+            "data_period_start_utc": data_start_utc,
+            "data_period_end_utc": data_end_utc,
+            "training_period": training_period,
+            "validation_period": validation_period,
+            "holdout_period": holdout_period,
+        }
+
+        def _ev_status_and_count(msg: AgentMessage) -> tuple[Any, int]:
+            ev = msg.evidence_validation or {}
+            return ev.get("status", "not_applicable"), int(ev.get("contradiction_count", 0))
 
         for round_num in range(1, bounded_rounds + 1):
             _check_cancel()
@@ -984,7 +1135,7 @@ class ResearchCoordinatorAgent:
             )
             round_risk_config = RiskConfig(initial_equity=initial_equity, fixed_lots=fixed_lots)
 
-            # Agent 1: Market Analyst
+            # Agent 1: Market Analyst (Stage 1: hypothesis_development — zero holdout access)
             analyst_msg = self.analyst.analyze(
                 df,
                 symbol=spec.symbol,
@@ -999,7 +1150,8 @@ class ResearchCoordinatorAgent:
             )
             all_messages.append(analyst_msg)
             hyp_id = str(analyst_msg.structured_payload.get("hypothesis_id", ""))
-            self.memory.record(
+            a1_ev_status, a1_ev_err = _ev_status_and_count(analyst_msg)
+            hyp_entry = self.memory.record(
                 category="hypothesis",
                 epistemic_label=analyst_msg.epistemic_label,
                 agent=analyst_msg.agent,
@@ -1018,18 +1170,26 @@ class ResearchCoordinatorAgent:
                 used_fallback=analyst_msg.used_fallback,
                 fallback_category=analyst_msg.fallback_category,
                 fallback_reason=analyst_msg.fallback_reason,
-                cycle_status="completed_degraded" if analyst_msg.used_fallback else "completed",
-                degraded=analyst_msg.used_fallback or analyst_msg.execution_outcome == "no_usable_output",
+                cycle_status="completed_degraded" if (analyst_msg.used_fallback or a1_ev_err > 0) else "completed",
+                degraded=analyst_msg.used_fallback or analyst_msg.execution_outcome == "no_usable_output" or a1_ev_err > 0,
                 latency_ms=analyst_msg.latency_ms,
+                reserved_tokens=analyst_msg.reserved_tokens,
+                effective_max_tokens=analyst_msg.effective_max_tokens,
                 tokens_used=analyst_msg.tokens_used,
-                data_period_end_utc=data_end_utc,
+                evaluation_stage="hypothesis_development",
+                evidence_origin="agent_hypothesis",
+                evidence_classification="in_sample_safe",
+                parent_evidence_refs=[],
+                evidence_validation_status=a1_ev_status,
+                evidence_contradiction_count=a1_ev_err,
                 experiment_config=exp_cfg_snapshot,
                 evidence=analyst_msg.evidence,
+                **common_provenance,
             )
 
             _check_cancel()
 
-            # Agent 2: Strategy Researcher
+            # Agent 2: Strategy Researcher (Stage 2: in_sample_evaluation — zero holdout access)
             spec_msg = self.researcher.specify(
                 analyst_msg,
                 experiment_id=experiment_id,
@@ -1043,7 +1203,8 @@ class ResearchCoordinatorAgent:
             all_messages.append(spec_msg)
             strat_name = spec_msg.structured_payload["strategy_name"]
             strat_params = spec_msg.structured_payload["parameters"]
-            self.memory.record(
+            a2_ev_status, a2_ev_err = _ev_status_and_count(spec_msg)
+            spec_entry = self.memory.record(
                 category="strategy_spec",
                 epistemic_label=spec_msg.epistemic_label,
                 agent=spec_msg.agent,
@@ -1062,13 +1223,21 @@ class ResearchCoordinatorAgent:
                 used_fallback=spec_msg.used_fallback,
                 fallback_category=spec_msg.fallback_category,
                 fallback_reason=spec_msg.fallback_reason,
-                cycle_status="completed_degraded" if spec_msg.used_fallback else "completed",
-                degraded=spec_msg.used_fallback or spec_msg.execution_outcome == "no_usable_output",
+                cycle_status="completed_degraded" if (spec_msg.used_fallback or a2_ev_err > 0) else "completed",
+                degraded=spec_msg.used_fallback or spec_msg.execution_outcome == "no_usable_output" or a2_ev_err > 0,
                 latency_ms=spec_msg.latency_ms,
+                reserved_tokens=spec_msg.reserved_tokens,
+                effective_max_tokens=spec_msg.effective_max_tokens,
                 tokens_used=spec_msg.tokens_used,
-                data_period_end_utc=data_end_utc,
+                evaluation_stage="in_sample_evaluation",
+                evidence_origin="strategy_specification",
+                evidence_classification="in_sample_safe",
+                parent_evidence_refs=[hyp_entry.entry_id],
+                evidence_validation_status=a2_ev_status,
+                evidence_contradiction_count=a2_ev_err,
                 experiment_config=exp_cfg_snapshot,
                 evidence=spec_msg.structured_payload,
+                **common_provenance,
             )
 
             _check_cancel()
@@ -1093,7 +1262,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(pre_risk_msg)
-            self.memory.record(
+            a3_ev_status, a3_ev_err = _ev_status_and_count(pre_risk_msg)
+            risk_entry = self.memory.record(
                 category="risk_review",
                 epistemic_label="reviewer_finding",
                 agent=pre_risk_msg.agent,
@@ -1112,18 +1282,26 @@ class ResearchCoordinatorAgent:
                 used_fallback=pre_risk_msg.used_fallback,
                 fallback_category=pre_risk_msg.fallback_category,
                 fallback_reason=pre_risk_msg.fallback_reason,
-                cycle_status="completed_degraded" if pre_risk_msg.used_fallback else "completed",
-                degraded=pre_risk_msg.used_fallback or pre_risk_msg.execution_outcome == "no_usable_output",
+                cycle_status="completed_degraded" if (pre_risk_msg.used_fallback or a3_ev_err > 0) else "completed",
+                degraded=pre_risk_msg.used_fallback or pre_risk_msg.execution_outcome == "no_usable_output" or a3_ev_err > 0,
                 latency_ms=pre_risk_msg.latency_ms,
+                reserved_tokens=pre_risk_msg.reserved_tokens,
+                effective_max_tokens=pre_risk_msg.effective_max_tokens,
                 tokens_used=pre_risk_msg.tokens_used,
-                data_period_end_utc=data_end_utc,
+                evaluation_stage="in_sample_evaluation",
+                evidence_origin="pre_backtest_risk",
+                evidence_classification="in_sample_safe",
+                parent_evidence_refs=[spec_entry.entry_id],
+                evidence_validation_status=a3_ev_status,
+                evidence_contradiction_count=a3_ev_err,
                 experiment_config=exp_cfg_snapshot,
                 evidence=pre_risk_msg.structured_payload,
+                **common_provenance,
             )
 
             _check_cancel()
 
-            # Deterministic Backtesting Engine (Authoritative — NEVER generated by LLM!)
+            # Deterministic Backtesting Engine (Stage 4: protected_holdout — NEVER generated by LLM!)
             bt_cfg = BacktestConfig(
                 symbol=spec.symbol,
                 timeframe=timeframe.upper(),
@@ -1146,7 +1324,7 @@ class ResearchCoordinatorAgent:
 
             oos_net = float(last_oos_eval["out_of_sample"]["metrics"]["net_profit"])
             outcome_status = "positive" if oos_net > 0 else ("negative" if oos_net < 0 else "inconclusive")
-            self.memory.record(
+            bt_entry = self.memory.record(
                 category="backtest_outcome",
                 epistemic_label="backtest_result",
                 agent="deterministic-backtester",
@@ -1165,18 +1343,25 @@ class ResearchCoordinatorAgent:
                 model_used="deterministic-backtester-v1.1",
                 execution_outcome="local_deterministic",
                 is_holdout_result=True,
-                data_period_end_utc=data_end_utc,
+                derived_from_holdout=True,
+                evaluation_stage="protected_holdout",
+                evidence_origin="deterministic_backtest",
+                evidence_classification="holdout_direct",
+                parent_evidence_refs=[spec_entry.entry_id, risk_entry.entry_id],
+                evidence_validation_status="passed",
+                evidence_contradiction_count=0,
                 experiment_config=exp_cfg_snapshot,
                 evidence={
                     "full_metrics": sim_result.metrics.to_dict(),
                     "oos_net_profit": oos_net,
                     "benchmark_oos_net_profit": last_oos_eval["out_of_sample_benchmark"]["metrics"]["net_profit"],
                 },
+                **common_provenance,
             )
 
             _check_cancel()
 
-            # Agent 4: Backtest Reviewer (Post-Backtest Audit)
+            # Agent 4: Backtest Reviewer (Post-Backtest Audit — explicitly marked holdout_derived)
             reviewer_msg = self.reviewer.review(
                 oos_eval=last_oos_eval,
                 walk_forward=last_wf,
@@ -1189,7 +1374,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(reviewer_msg)
-            self.memory.record(
+            a4_ev_status, a4_ev_err = _ev_status_and_count(reviewer_msg)
+            rev_entry = self.memory.record(
                 category="reviewer_finding",
                 epistemic_label="reviewer_finding",
                 agent=reviewer_msg.agent,
@@ -1208,18 +1394,27 @@ class ResearchCoordinatorAgent:
                 used_fallback=reviewer_msg.used_fallback,
                 fallback_category=reviewer_msg.fallback_category,
                 fallback_reason=reviewer_msg.fallback_reason,
-                cycle_status="completed_degraded" if reviewer_msg.used_fallback else "completed",
-                degraded=reviewer_msg.used_fallback or reviewer_msg.execution_outcome == "no_usable_output",
+                cycle_status="completed_degraded" if (reviewer_msg.used_fallback or a4_ev_err > 0) else "completed",
+                degraded=reviewer_msg.used_fallback or reviewer_msg.execution_outcome == "no_usable_output" or a4_ev_err > 0,
                 latency_ms=reviewer_msg.latency_ms,
+                reserved_tokens=reviewer_msg.reserved_tokens,
+                effective_max_tokens=reviewer_msg.effective_max_tokens,
                 tokens_used=reviewer_msg.tokens_used,
-                data_period_end_utc=data_end_utc,
+                derived_from_holdout=True,
+                evaluation_stage="protected_holdout",
+                evidence_origin="post_backtest_review",
+                evidence_classification="holdout_derived",
+                parent_evidence_refs=[bt_entry.entry_id],
+                evidence_validation_status=a4_ev_status,
+                evidence_contradiction_count=a4_ev_err,
                 experiment_config=exp_cfg_snapshot,
                 evidence=reviewer_msg.structured_payload,
+                **common_provenance,
             )
 
             _check_cancel()
 
-            # Agent 5: Research Coordinator Synthesis
+            # Agent 5: Research Coordinator Synthesis (Stage 5: post_experiment_archival — marked holdout_derived)
             disagreements: list[str] = []
             if pre_risk_msg.structured_payload.get("flags"):
                 disagreements.append(
@@ -1230,6 +1425,13 @@ class ResearchCoordinatorAgent:
                     f"Backtest Reviewer challenged hypothesis with {len(reviewer_msg.structured_payload['findings'])} methodology/OOS finding(s)."
                 )
 
+            round_backtest_facts = build_backtest_evidence_facts(
+                full_summary=last_summary_dict,
+                oos_eval=last_oos_eval,
+                walk_forward=last_wf,
+                cost_sensitivity=last_cost_sens,
+            )
+
             def _det_coordinator() -> dict[str, Any]:
                 rev_v = reviewer_msg.structured_payload["review_verdict"]
                 if rev_v == "invalid_methodology":
@@ -1237,7 +1439,7 @@ class ResearchCoordinatorAgent:
                     next_step = "Audit causal signal alignment and re-run leakage checks before any further testing."
                 elif rev_v in ("insufficient_evidence_to_advance", "revise_hypothesis"):
                     decision = "archive_hypothesis_negative_evidence"
-                    next_step = "Archive negative outcome in research memory; evaluate lower leverage or alternative timeframe on separate in-sample partition."
+                    next_step = "Archive negative outcome in research memory; evaluate lower leverage or alternative timeframe on separate unseen historical partition."
                 else:
                     decision = "retain_for_extended_history_validation"
                     next_step = "Acquire multi-year historical data (>180 days) before evaluating further."
@@ -1245,6 +1447,11 @@ class ResearchCoordinatorAgent:
                     "decision": decision,
                     "disagreements": disagreements,
                     "next_bounded_experiment": next_step,
+                    "evidence_references": [
+                        f"hypothesis:{hyp_id}",
+                        f"backtest:{bt_entry.entry_id[:8]}",
+                        f"reviewer:{rev_entry.entry_id[:8]}",
+                    ],
                     "summary": (
                         f"Round {round_num} completed on {spec.symbol} {timeframe.upper()} using {strat_name}. "
                         f"Risk verdict: {pre_risk_msg.structured_payload['risk_verdict']}. "
@@ -1260,11 +1467,13 @@ class ResearchCoordinatorAgent:
                 "analyst": {
                     "hypothesis_id": hyp_id,
                     "regime": analyst_msg.structured_payload.get("regime_hypothesis"),
+                    "autocorrelation_direction": analyst_msg.structured_payload.get("autocorrelation_direction"),
                     "recommended_strategy": analyst_msg.structured_payload.get("recommended_baseline_strategy"),
                 },
                 "strategy": {
                     "name": strat_name,
                     "parameters": strat_params,
+                    "parameters_pinned": validated_pinned_params is not None,
                 },
                 "risk": {
                     "verdict": pre_risk_msg.structured_payload.get("risk_verdict"),
@@ -1276,6 +1485,12 @@ class ResearchCoordinatorAgent:
                     "overfitting_risk": reviewer_msg.structured_payload.get("overfitting_risk"),
                     "anti_leakage_passed": last_oos_eval["anti_leakage_check"]["passed"],
                     "findings": list(reviewer_msg.structured_payload.get("findings", []))[:6],
+                },
+                "authoritative_backtest_facts": round_backtest_facts,
+                "holdout_exposure": {
+                    "prior_holdout_evaluations_count": holdout_exposure["prior_holdout_evaluations_count"],
+                    "holdout_previously_inspected": holdout_exposure["holdout_previously_inspected"],
+                    "is_untouched_independent_holdout": holdout_exposure["is_untouched_independent_holdout"],
                 },
                 "key_metrics": {
                     "net_profit": full_m.get("net_profit"),
@@ -1299,9 +1514,17 @@ class ResearchCoordinatorAgent:
                 fallback_fn=_det_coordinator,
                 model_override=model_override,
             )
-            coord_payload = dict(coord_outcome.payload)
+            raw_coord_payload = dict(coord_outcome.payload)
+            coord_ev_report = DeterministicEvidenceGuard.validate_coordinator_or_risk(
+                role="research_coordinator",
+                payload=raw_coord_payload,
+                backtest_facts=round_backtest_facts,
+            )
+            coord_payload = dict(raw_coord_payload)
             # Coordinator cannot override deterministic methodology rejection
             if reviewer_msg.structured_payload.get("review_verdict") == "invalid_methodology":
+                if coord_payload.get("decision") != "reject_invalid_methodology":
+                    coord_payload["original_decision_before_guardrail"] = coord_payload.get("decision")
                 coord_payload["decision"] = "reject_invalid_methodology"
 
             coordinator_msg = AgentMessage(
@@ -1334,20 +1557,30 @@ class ResearchCoordinatorAgent:
                 execution_outcome=coord_outcome.execution_outcome,
                 finish_reason=coord_outcome.finish_reason,
                 schema_validation_passed=coord_outcome.schema_validation_passed,
+                evidence_validation=coord_ev_report.to_dict(),
                 used_fallback=coord_outcome.used_fallback,
                 fallback_category=coord_outcome.fallback_category,
                 fallback_reason=coord_outcome.fallback_reason,
                 latency_ms=coord_outcome.latency_ms,
+                reserved_tokens=coord_outcome.reserved_tokens,
+                effective_max_tokens=coord_outcome.effective_max_tokens,
                 prompt_tokens=coord_outcome.prompt_tokens,
                 completion_tokens=coord_outcome.completion_tokens,
                 tokens_used=coord_outcome.tokens_used,
             )
             all_messages.append(coordinator_msg)
 
+            a5_ev_status, a5_ev_err = _ev_status_and_count(coordinator_msg)
             round_msgs = [analyst_msg, spec_msg, pre_risk_msg, reviewer_msg, coordinator_msg]
-            round_degraded = any(
-                m.used_fallback or m.execution_outcome in ("deterministic_fallback", "no_usable_output")
-                for m in round_msgs
+            round_contradictions = sum(
+                int((m.evidence_validation or {}).get("contradiction_count", 0)) for m in round_msgs
+            )
+            round_degraded = (
+                any(
+                    m.used_fallback or m.execution_outcome in ("deterministic_fallback", "no_usable_output")
+                    for m in round_msgs
+                )
+                or round_contradictions > 0
             )
             round_failed = any(m.execution_outcome == "no_usable_output" for m in round_msgs)
             round_cycle_status = (
@@ -1376,10 +1609,19 @@ class ResearchCoordinatorAgent:
                 cycle_status=round_cycle_status,
                 degraded=round_degraded,
                 latency_ms=coordinator_msg.latency_ms,
+                reserved_tokens=coordinator_msg.reserved_tokens,
+                effective_max_tokens=coordinator_msg.effective_max_tokens,
                 tokens_used=coordinator_msg.tokens_used,
-                data_period_end_utc=data_end_utc,
+                derived_from_holdout=True,
+                evaluation_stage="post_experiment_archival",
+                evidence_origin="coordinator_decision",
+                evidence_classification="holdout_derived",
+                parent_evidence_refs=[bt_entry.entry_id, rev_entry.entry_id, risk_entry.entry_id],
+                evidence_validation_status=a5_ev_status,
+                evidence_contradiction_count=a5_ev_err,
                 experiment_config=exp_cfg_snapshot,
                 evidence=coordinator_msg.evidence,
+                **common_provenance,
             )
 
             # Stop early if methodology invalid or promising; only iterate if multi-round explicitly requested
@@ -1399,7 +1641,55 @@ class ResearchCoordinatorAgent:
             m.role for m in all_messages if m.execution_outcome in ("deterministic_fallback", "no_usable_output")
         ]
 
-        degraded = (fallback_count > 0) or (no_usable_count > 0) or budget_violation
+        # Evidence Guard aggregate (explicitly separated from transport success!)
+        ev_checked = [m for m in all_messages if isinstance(m.evidence_validation, dict)]
+        ev_passed_count = sum(1 for m in ev_checked if (m.evidence_validation or {}).get("status") == "passed")
+        ev_flagged_count = sum(1 for m in ev_checked if (m.evidence_validation or {}).get("status") == "flagged")
+        ev_rejected_count = sum(
+            1 for m in ev_checked if (m.evidence_validation or {}).get("status") == "contradiction_rejected"
+        )
+        total_contradictions = sum(int((m.evidence_validation or {}).get("contradiction_count", 0)) for m in ev_checked)
+        total_ev_warnings = sum(int((m.evidence_validation or {}).get("warning_count", 0)) for m in ev_checked)
+        ev_flagged_roles = [
+            m.role for m in ev_checked if int((m.evidence_validation or {}).get("contradiction_count", 0)) > 0
+        ]
+        ev_overall_status = (
+            "contradiction_rejected"
+            if total_contradictions > 0
+            else ("flagged" if total_ev_warnings > 0 else "passed")
+        )
+        evidence_validation_summary = {
+            "status": ev_overall_status,
+            "passed": total_contradictions == 0,
+            "agents_checked": len(ev_checked),
+            "passed_count": ev_passed_count,
+            "flagged_count": ev_flagged_count,
+            "contradiction_rejected_count": ev_rejected_count,
+            "total_contradictions": total_contradictions,
+            "total_warnings": total_ev_warnings,
+            "flagged_roles": ev_flagged_roles,
+        }
+
+        research_integrity_warnings: list[str] = []
+        for m in ev_checked:
+            for c in (m.evidence_validation or {}).get("contradictions", []):
+                research_integrity_warnings.append(f"[{m.role} / {c.get('rule_id')}] {c.get('message')}")
+        if holdout_exposure.get("warning"):
+            research_integrity_warnings.append(str(holdout_exposure["warning"]))
+        if len(df) < 3000:
+            research_integrity_warnings.append(
+                f"Short historical sample ({len(df)} bars across {spec.symbol} {timeframe.upper()}): "
+                "insufficient regime diversity for multi-year durability claims."
+            )
+        if budget_violation:
+            research_integrity_warnings.append(
+                "Hard token budget violation recorded: provider-reported tokens exceeded reserved allowance."
+            )
+
+        transport_clean = (fallback_count == 0) and (no_usable_count == 0) and (not budget_violation)
+        analytical_integrity_passed = total_contradictions == 0
+        degraded = (not transport_clean) or (not analytical_integrity_passed)
+
         if no_usable_count > 0:
             cycle_status = "failed"
             degraded_reason = (
@@ -1422,9 +1712,17 @@ class ResearchCoordinatorAgent:
                 detail_parts.append(f"{other_fb} other_fallback")
             if budget_violation:
                 detail_parts.append("provider_budget_violation_detected")
+            if total_contradictions > 0:
+                detail_parts.append(f"{total_contradictions} evidence_contradiction")
             degraded_reason = (
                 f"{fallback_count}/{len(all_messages)} requested {requested_provider} agent call(s) "
                 f"degraded to local deterministic fallback ({', '.join(detail_parts)})."
+            )
+        elif total_contradictions > 0:
+            cycle_status = "completed_degraded"
+            degraded_reason = (
+                f"Transport completed with 0 fallback(s), but Deterministic Evidence Guard rejected "
+                f"{total_contradictions} analytical contradiction(s) in: {', '.join(ev_flagged_roles)}."
             )
         else:
             cycle_status = "completed"
@@ -1443,7 +1741,33 @@ class ResearchCoordinatorAgent:
             "budget_violation_detected": budget_violation,
             "hard_budget_maintained": self.nim_provider.budget.hard_budget_maintained(),
             "parameters_pinned": validated_pinned_params is not None,
+            "transport_clean": transport_clean,
+            "analytical_integrity_passed": analytical_integrity_passed,
+            "evidence_validation_status": ev_overall_status,
+            "evidence_contradiction_count": total_contradictions,
             "fallback_roles": fallback_roles,
+            "evidence_flagged_roles": ev_flagged_roles,
+        }
+
+        evaluation_separation = {
+            "stages": [
+                "hypothesis_development",
+                "in_sample_evaluation",
+                "validation_selection",
+                "protected_holdout",
+                "post_experiment_archival",
+            ],
+            "dataset_id": dataset_id,
+            "dataset_sha256": dataset_sha256,
+            "data_period_start_utc": data_start_utc,
+            "data_period_end_utc": data_end_utc,
+            "bar_count": int(len(df)),
+            "training_period": training_period,
+            "validation_period": validation_period,
+            "holdout_period": holdout_period,
+            "active_oos_split_ratio": 0.70,
+            "holdout_previously_inspected": bool(holdout_exposure["holdout_previously_inspected"]),
+            "is_untouched_independent_holdout": bool(holdout_exposure["is_untouched_independent_holdout"]),
         }
 
         return {
@@ -1453,6 +1777,11 @@ class ResearchCoordinatorAgent:
             "degraded": degraded,
             "degraded_reason": degraded_reason,
             "agent_execution_summary": agent_execution_summary,
+            "evidence_validation_summary": evidence_validation_summary,
+            "memory_retrieval_audit": memory_retrieval_audit,
+            "holdout_exposure": holdout_exposure,
+            "evaluation_separation": evaluation_separation,
+            "research_integrity_warnings": research_integrity_warnings,
             "rounds_completed": max((m.round_number for m in all_messages), default=1),
             "messages": [m.model_dump() for m in all_messages],
             "backtest_summary": last_summary_dict,

@@ -23,5 +23,38 @@
 ## Anti-Overfitting & Memory Retrieval Guardrails
 
 - Chronological train/test separation (`70/30`), untouched holdout comparison against `buy_and_hold`, cost sensitivity (`0.5x–2.0x`), walk-forward folds, and future-perturbation anti-leakage verification.
-- `ResearchMemoryStore.retrieve_prior_findings()` excludes `is_holdout_result=True` entries and enforces optional `before_utc` cutoffs so future holdout results never leak into earlier research stages.
 - Deterministic risk and anti-leakage rejections CANNOT be overridden by an LLM agent.
+
+## V1.3.2 Research Integrity, Evaluation Separation & Evidence Guard
+
+### Five-Stage Research Evaluation Separation
+
+Every multi-agent research cycle explicitly tags artifacts and memory entries across five separated stages:
+
+1. **`hypothesis_development`**: Market Analyst inspects historical market statistics and **strictly in-sample-safe** prior memory only.
+2. **`in_sample_evaluation`**: Strategy Researcher and Risk Analyst define declarative baseline specifications and pre-backtest exposure audits without access to any holdout results or derived summaries.
+3. **`validation_selection`**: Parameter selection and walk-forward/validation comparisons are supported by `chronological_three_way_split()` (`60%` train / `20%` validation / `20%` holdout) so parameter iteration does not contaminate the final holdout partition.
+4. **`protected_holdout`**: Deterministic backtesting executes the final out-of-sample simulation; all resulting `backtest_outcome` entries are classified `holdout_direct` (`is_holdout_result=True`, `derived_from_holdout=True`).
+5. **`post_experiment_archival`**: Backtest Reviewer (`reviewer_finding`) and Research Coordinator (`research_decision`) inspect the current experiment's results and archive lessons with `derived_from_holdout=True`, `evidence_classification="holdout_derived"`, and explicit `parent_evidence_refs` tracing back to the originating backtest record.
+
+### Holdout Contamination Prevention & Legacy Quarantine
+
+- **Indirect Holdout Leakage Blocked**: Previous `exclude_holdout=True` filtering only excluded `backtest_outcome` records, allowing `reviewer_finding` or `research_decision` prose containing OOS dollar outcomes to flow into subsequent Market Analyst prompts. V1.3.2 propagates `derived_from_holdout=True` and `evidence_classification="holdout_derived"` automatically across `reviewer_finding`, `research_decision`, and any entry whose `parent_evidence_refs` reference a holdout record.
+- **Conservative Legacy Quarantine**: Existing pre-V1.3.2 entries in `E:\CONFLUENCE-DATA\research_memory\memory_log.jsonl` are preserved untouched on disk (never rewritten or deleted) and load with `evidence_classification="quarantined_legacy"`. Strategy-generation memory retrieval (`retrieve_prior_findings_with_audit(..., exclude_holdout=True, quarantine_legacy=True)`) excludes `holdout_direct`, `holdout_derived`, AND `quarantined_legacy` records, recording exact retrieved vs. excluded counts.
+- **Repeated Holdout Exposure Tracking**: `assess_dataset_holdout_exposure()` counts distinct prior experiments that evaluated a dataset/period. Once a dataset's holdout has been inspected even once, subsequent cycles mark `holdout_previously_inspected=True` and `is_untouched_independent_holdout=False`, emitting an explicit research-integrity warning so repeatedly tested periods are never misrepresented as untouched independent tests.
+
+### Deterministic Evidence Guard (`agents/evidence_guard.py`)
+
+- Authoritative numerical facts (autocorrelation sign, volatility, signed net P&L, signed benchmark delta, profit factor, max drawdown, win rate, total transaction costs, walk-forward consistency, risk halts, anti-leakage status) are computed deterministically and audited against machine-readable agent claim fields (`autocorrelation_direction`, `oos_profitability_status`, `benchmark_comparison_status`, `evidence_references`).
+- Explicitly rejects:
+  - Positive lag-1 autocorrelation mislabeled as mean reversion (and negative mislabeled as directional persistence).
+  - Reversed signed benchmark comparisons (e.g., claiming `-140.80` underperforms `-235.60`).
+  - Relative benchmark outperformance conflated with absolute profitability when `oos_net_profit <= 0`.
+  - Unsupported causal/future-guarantee claims and uncalibrated heuristic scores misrepresented as statistical probabilities.
+- **No Silent Rewriting**: Original model prose is preserved intact (`original_output_preserved=True`); contradictions are surfaced transparently as `contradiction_rejected` and downgrade cycle health to `completed_degraded`, separating transport success (`HTTP 200`) from analytical validity.
+
+### Explicit Limitations of the Current 1,537-Bar `EURUSD H1` Dataset
+
+- **Sample Span (~90 Calendar Days)**: `1,537` H1 bars span roughly three months of trading (a single macro/volatility regime). This sample is sufficient for deterministic engine verification, anti-leakage auditing, and controlled pipeline comparisons, **not** for validating multi-year statistical robustness or parameter generalization.
+- **Zero-Spread Median Feed Behavior**: Broker MT5 historical bars report `0` spread on median `EURUSD` candles; the simulator substitutes `default_spread_points` (`12 pts`) on zero-spread bars rather than assuming zero execution cost, which remains an approximation of real intrabar bid/ask dynamics.
+- **Repeated Holdout Evaluation**: Because the same 1,537-bar `EURUSD H1` file has already been evaluated across V1.1, V1.2, V1.3, and V1.3.1 experiments, its 30% OOS tail is **no longer an untouched independent holdout**. Future adaptive research must acquire genuinely unseen historical periods before claiming independent out-of-sample validation.

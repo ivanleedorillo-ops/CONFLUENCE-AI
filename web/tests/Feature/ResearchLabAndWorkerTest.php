@@ -522,4 +522,173 @@ class ResearchLabAndWorkerTest extends TestCase
                 'hard_budget_maintained' => false,
             ]);
     }
+
+    public function test_v132_forwards_dataset_provenance_and_surfaces_evidence_contradictions_and_holdout_audit(): void
+    {
+        [$dataset, $strategy] = $this->makeDatasetAndStrategy();
+        config([
+            'confluence.nvidia_nim.enabled' => true,
+            'confluence.nvidia_nim.api_key' => 'nvapi-offline-v132-test-key-777',
+        ]);
+
+        $tradesPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'v132_trades.json';
+        $reportPath = $this->tempDataRoot.DIRECTORY_SEPARATOR.'backtest_results'.DIRECTORY_SEPARATOR.'v132_report.json';
+        file_put_contents($tradesPath, json_encode([['trade_id' => 1, 'net_pnl_usd' => -30.0]]));
+        file_put_contents($reportPath, json_encode(['ok' => true]));
+
+        Process::fake([
+            '*' => Process::result(output: json_encode([
+                'ok' => true,
+                'engine_version' => '0.1.0',
+                'research_only' => true,
+                'requested_provider' => 'nvidia_nim',
+                'cycle_status' => 'completed_degraded',
+                'degraded' => true,
+                'degraded_reason' => 'Transport completed with 0 fallback(s), but Deterministic Evidence Guard rejected 1 analytical contradiction(s) in: market_analyst.',
+                'agent_execution_summary' => [
+                    'total_agents' => 5,
+                    'real_nvidia_count' => 5,
+                    'deterministic_fallback_count' => 0,
+                    'transport_clean' => true,
+                    'analytical_integrity_passed' => false,
+                    'evidence_validation_status' => 'contradiction_rejected',
+                    'evidence_contradiction_count' => 1,
+                    'parameters_pinned' => true,
+                ],
+                'evidence_validation_summary' => [
+                    'status' => 'contradiction_rejected',
+                    'passed' => false,
+                    'agents_checked' => 5,
+                    'passed_count' => 4,
+                    'flagged_count' => 0,
+                    'contradiction_rejected_count' => 1,
+                    'total_contradictions' => 1,
+                    'total_warnings' => 0,
+                    'flagged_roles' => ['market_analyst'],
+                ],
+                'holdout_exposure' => [
+                    'prior_holdout_evaluations_count' => 3,
+                    'holdout_previously_inspected' => true,
+                    'is_untouched_independent_holdout' => false,
+                    'warning' => 'Repeated holdout evaluation notice: XAUUSD H1 has already been evaluated in 3 prior experiment(s).',
+                ],
+                'memory_retrieval_audit' => [
+                    'retrieved_count' => 2,
+                    'excluded_total_count' => 12,
+                    'excluded_holdout_direct_count' => 4,
+                    'excluded_holdout_derived_count' => 6,
+                    'excluded_legacy_quarantined_count' => 2,
+                    'holdout_protection_enforced' => true,
+                    'legacy_quarantine_enforced' => true,
+                ],
+                'research_integrity_warnings' => [
+                    '[market_analyst / POSITIVE_AUTOCORR_LABELED_MEAN_REVERSION] Analytical contradiction.',
+                    'Repeated holdout evaluation notice: XAUUSD H1 has already been evaluated in 3 prior experiment(s).',
+                ],
+                'rounds_completed' => 1,
+                'messages' => [
+                    [
+                        'agent' => 'market-analyst-agent',
+                        'role' => 'market_analyst',
+                        'provider_mode' => 'nvidia_nim',
+                        'execution_outcome' => 'real_nvidia',
+                        'finish_reason' => 'stop',
+                        'schema_validation_passed' => true,
+                        'used_fallback' => false,
+                        'reserved_tokens' => 2000,
+                        'effective_max_tokens' => 1536,
+                        'tokens_used' => 620,
+                        'latency_ms' => 8120.0,
+                        'evidence_validation' => [
+                            'status' => 'contradiction_rejected',
+                            'passed' => false,
+                            'contradiction_count' => 1,
+                            'warning_count' => 0,
+                            'original_output_preserved' => true,
+                        ],
+                        'hypothesis_or_result' => 'Original unedited LLM claim.',
+                    ],
+                ],
+                'backtest_summary' => [
+                    'execution_model' => 'next_bar_open',
+                    'risk_halted' => false,
+                    'cost_assumptions' => ['spread_mode' => 'bar_spread'],
+                    'disclaimer' => 'Simulation only.',
+                    'metrics' => [
+                        'initial_equity' => 10000.0,
+                        'final_equity' => 9970.0,
+                        'net_profit' => -30.0,
+                        'trade_count' => 1,
+                        'max_drawdown_pct' => 0.3,
+                        'win_rate_pct' => 0.0,
+                        'profit_factor' => 0.0,
+                    ],
+                ],
+                'out_of_sample_evaluation' => ['anti_leakage_check' => ['passed' => true]],
+                'cost_sensitivity' => [],
+                'walk_forward' => null,
+                'artifacts' => ['trades_path' => $tradesPath, 'report_path' => $reportPath],
+                'api_usage' => [
+                    'requests_used' => 5,
+                    'tokens_used' => 4200,
+                    'token_budget' => 12000,
+                    'budget_violation_detected' => false,
+                    'hard_budget_maintained' => true,
+                    'fallback_count' => 0,
+                ],
+            ], JSON_THROW_ON_ERROR)),
+        ]);
+
+        $this->post('/research/lab/experiments', [
+            'name' => 'V1.3.2 Integrity Guard Lab Test',
+            'dataset_uuid' => $dataset->uuid,
+            'strategy_uuid' => $strategy->uuid,
+            'provider' => 'nvidia_nim',
+            'model' => 'qwen/qwen4-35b-a3b',
+            'max_rounds' => 1,
+            'max_api_requests' => 5,
+            'token_budget' => 12000,
+            'pin_strategy' => true,
+            'pin_params' => true,
+            'approve_external' => true,
+            'execution_mode' => 'sync',
+        ])->assertRedirect()->assertSessionHas('flash.type', 'warning');
+
+        Process::assertRan(function ($process) use ($dataset) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, "--dataset-id {$dataset->uuid}")
+                && str_contains($cmd, "--dataset-sha256 {$dataset->sha256}");
+        });
+
+        $exp = Experiment::query()->where('name', 'V1.3.2 Integrity Guard Lab Test')->firstOrFail();
+        $run = BacktestRun::query()->where('experiment_id', $exp->id)->firstOrFail();
+        $this->assertSame(1, $run->metrics['ai_lab']['evidence_contradiction_count']);
+        $this->assertTrue($run->metrics['ai_lab']['degraded']);
+        $this->assertTrue($run->metrics['ai_lab']['holdout_exposure']['holdout_previously_inspected']);
+        $this->assertSame(12, $run->metrics['ai_lab']['memory_retrieval_audit']['excluded_total_count']);
+
+        $this->assertDatabaseHas('audit_events', [
+            'event_type' => 'ai.review_completed',
+            'severity' => 'warning',
+            'subject_identifier' => $exp->uuid,
+        ]);
+
+        $this->getJson("/api/research/lab/experiments/{$exp->uuid}")
+            ->assertOk()
+            ->assertJson([
+                'cycle_status' => 'completed_degraded',
+                'degraded' => true,
+                'evidence_contradiction_count' => 1,
+                'parameters_pinned' => true,
+                'holdout_exposure' => [
+                    'holdout_previously_inspected' => true,
+                    'prior_holdout_evaluations_count' => 3,
+                ],
+                'memory_retrieval_audit' => [
+                    'retrieved_count' => 2,
+                    'excluded_total_count' => 12,
+                ],
+            ]);
+    }
 }
