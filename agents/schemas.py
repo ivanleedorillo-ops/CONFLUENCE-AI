@@ -202,8 +202,10 @@ class AgentMessage(BaseModel):
 class ResearchMemoryEntry(BaseModel):
     """Persistent research evidence record stored on E:\\CONFLUENCE-DATA\\research_memory."""
 
+    schema_version: int = 1
     entry_id: str
     timestamp_utc: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    created_at_utc: str | None = None
     category: Literal[
         "hypothesis",
         "strategy_spec",
@@ -215,9 +217,11 @@ class ResearchMemoryEntry(BaseModel):
     ]
     epistemic_label: EpistemicLabel
     agent: str
+    agent_id: str | None = None
     symbol: str | None = None
     timeframe: str | None = None
     experiment_id: str | None = None
+    job_id: str | None = None
     hypothesis_id: str | None = None
     summary: str
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -225,8 +229,14 @@ class ResearchMemoryEntry(BaseModel):
     outcome_status: Literal["positive", "negative", "inconclusive", "informational"] = "informational"
     provider_mode: ProviderMode = "local_deterministic"
     requested_provider: ProviderMode = "local_deterministic"
+    actual_provider: ProviderMode | None = None
+    provider: ProviderMode | None = None
+    requested_model: str | None = None
     model_used: str = "local-deterministic-v1"
+    actual_model: str | None = None
+    model: str | None = None
     execution_outcome: AgentExecutionOutcome = "local_deterministic"
+    execution_classification: str | None = None
     request_id: str | None = None
     external_request_state: ExternalRequestState = "not_attempted"
     finish_reason: str | None = None
@@ -243,16 +253,19 @@ class ResearchMemoryEntry(BaseModel):
     derived_from_holdout: bool = False
     dataset_id: str | None = None
     dataset_sha256: str | None = None
+    dataset_checksum: str | None = None
     data_period_start_utc: str | None = None
     data_period_end_utc: str | None = None
     training_period: dict[str, str] | None = None
     validation_period: dict[str, str] | None = None
     holdout_period: dict[str, str] | None = None
+    historical_partition_boundaries: dict[str, Any] | None = None
     evaluation_mode: EvaluationMode = "regression_70_30"
     evaluation_stage: EvaluationStage = "legacy_unclassified"
     evidence_origin: EvidenceOrigin = "legacy_unknown"
     evidence_classification: EvidenceClassification = "quarantined_legacy"
     parent_evidence_refs: list[str] = Field(default_factory=list)
+    derived_evidence_references: list[str] = Field(default_factory=list)
     evidence_validation_status: EvidenceGuardStatus = "not_applicable"
     evidence_contradiction_count: int = 0
     experiment_config: dict[str, Any] = Field(default_factory=dict)
@@ -260,3 +273,23 @@ class ResearchMemoryEntry(BaseModel):
     learning_note: str = (
         "Retained in structured research memory for retrieval-guided hypothesis selection; does not retrain LLM weights."
     )
+
+
+class MemoryCorrectionRecord(BaseModel):
+    """Append-only correction or provenance overlay targeting an immutable historical memory entry."""
+
+    schema_version: int = 1
+    correction_id: str
+    created_at_utc: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    target_entry_id: str
+    target_experiment_id: str | None = None
+    correction_type: Literal[
+        "provenance_overlay",
+        "evidence_defect_superseded",
+        "evidence_ineligible_for_retrieval",
+    ]
+    retrieval_eligible: bool = True
+    reason: str
+    corrected_facts: dict[str, Any] = Field(default_factory=dict)
+    reconstructed_provenance: dict[str, Any] = Field(default_factory=dict)
+    authoritative_sources: list[str] = Field(default_factory=list)

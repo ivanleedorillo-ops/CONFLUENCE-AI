@@ -91,6 +91,75 @@ class FollowUpProposal:
     status: str = "proposed_pending_approval"
     auto_execute: bool = False
     created_at_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    scoped_evidence: list[dict[str, Any]] = field(default_factory=list)
+    what_remains_unproven: list[str] = field(default_factory=list)
+    schema_version: int = 2
+    proposal_version: int = 1
+    supersedes_proposal_id: str | None = None
+    superseded_by_proposal_id: str | None = None
+    correction_reason: str | None = None
+
+
+def _format_signed_usd(value: float) -> str:
+    if value > 1e-9:
+        return f"+${value:.2f}"
+    if value < -1e-9:
+        return f"-${abs(value):.2f}"
+    return "$0.00"
+
+
+def _format_scope_outcome_clause(scope_label: str, net_profit: float) -> str:
+    if net_profit < -1e-9:
+        return f"lost ${abs(net_profit):.2f} (-${abs(net_profit):.2f}) across {scope_label}"
+    if net_profit > 1e-9:
+        return f"gained ${net_profit:.2f} (+${net_profit:.2f}) across {scope_label}"
+    return f"broke even ($0.00) across {scope_label}"
+
+
+def build_scope_aware_evidence_items(record: ResearchRegistryRecord) -> list[dict[str, Any]]:
+    """Build explicit scope-labeled, signed evidence references for follow-up proposals."""
+    out = record.experiment_outcome or {}
+    eval_mode = record.evaluation_mode
+    combined_scope = (
+        "combined_training_and_validation" if eval_mode == "research_60_20_20" else "full_sample_regression"
+    )
+    oos_scope = "validation_partition" if eval_mode == "research_60_20_20" else "out_of_sample_partition"
+    bench_scope = "validation_benchmark" if eval_mode == "research_60_20_20" else "out_of_sample_benchmark"
+
+    items: list[dict[str, Any]] = []
+    metric_specs = [
+        (combined_scope, "net_profit_usd", out.get("full_net_profit"), "combined_net_profit"),
+        ("training_partition", "net_profit_usd", out.get("in_sample_net_profit"), "training_net_profit"),
+        (oos_scope, "net_profit_usd", out.get("oos_net_profit"), "validation_net_profit"),
+        (bench_scope, "net_profit_usd", out.get("benchmark_oos_net_profit"), "benchmark_net_profit"),
+    ]
+    for scope, metric_name, val, slug in metric_specs:
+        if isinstance(val, (int, float)):
+            fval = float(val)
+            items.append(
+                {
+                    "evaluation_scope": scope,
+                    "metric": metric_name,
+                    "signed_value": round(fval, 4),
+                    "formatted_value": _format_signed_usd(fval),
+                    "source_experiment_id": record.experiment_id,
+                    "evidence_id": f"reg:{record.record_id}:{slug}",
+                }
+            )
+    wf_pos = out.get("walk_forward_positive_folds")
+    wf_tot = out.get("walk_forward_total_folds")
+    if isinstance(wf_pos, int) and isinstance(wf_tot, int) and wf_tot > 0:
+        items.append(
+            {
+                "evaluation_scope": f"walk_forward_{combined_scope}",
+                "metric": "positive_oos_folds",
+                "signed_value": wf_pos,
+                "formatted_value": f"{wf_pos}/{wf_tot} positive folds",
+                "source_experiment_id": record.experiment_id,
+                "evidence_id": f"reg:{record.record_id}:walk_forward_folds",
+            }
+        )
+    return items
 
 
 def build_experiment_fingerprint(
@@ -292,6 +361,7 @@ class ResearchRegistryStore:
         bt_sum = cycle_output.get("backtest_summary") or {}
         bt_metrics = bt_sum.get("metrics") or {}
         oos_eval = cycle_output.get("out_of_sample_evaluation") or {}
+        wf_info = cycle_output.get("walk_forward") or {}
         eval_sep = cycle_output.get("evaluation_separation") or {}
         holdout_exp = cycle_output.get("holdout_exposure") or {}
 
@@ -360,6 +430,9 @@ class ResearchRegistryStore:
                     "net_profit"
                 ),
                 "trade_count": bt_metrics.get("trade_count"),
+                "oos_trade_count": ((oos_eval.get("out_of_sample") or {}).get("metrics") or {}).get("trade_count"),
+                "walk_forward_positive_folds": wf_info.get("positive_oos_folds") if isinstance(wf_info, dict) else None,
+                "walk_forward_total_folds": wf_info.get("n_folds") if isinstance(wf_info, dict) else None,
                 "max_drawdown_pct": bt_metrics.get("max_drawdown_pct"),
                 "profit_factor": bt_metrics.get("profit_factor"),
                 "win_rate_pct": bt_metrics.get("win_rate_pct"),
@@ -386,22 +459,85 @@ class ResearchRegistryStore:
         self.save_records(updated)
         return record
 
-    def generate_follow_up_proposals(
+    def build_scope_aware_proposal_content(
         self,
         *,
         record: ResearchRegistryRecord,
         market_facts: dict[str, Any] | None = None,
     ) -> list[FollowUpProposal]:
-        """Generate bounded, strictly non-auto-executed follow-up proposals grounded in eligible evidence.
-
-        Enforces hypothesis discipline:
-          - Never concludes breakout failure proves mean reversion.
-          - Infrastructure failures propose controlled re-execution rather than changing the market hypothesis.
-          - Risk/cost/sample failures propose targeted risk-scaled, cost-aware, or extended-history validation.
-        """
+        """Construct bounded, scope-aware, strictly non-auto-executed follow-up proposals without persisting."""
         proposals: list[FollowUpProposal] = []
         cats = set(record.failure_categories)
         autocorr_dir = (market_facts or {}).get("autocorr_direction", "unknown")
+        scoped_ev = build_scope_aware_evidence_items(record)
+        out = record.experiment_outcome or {}
+        combined_net = float(out.get("full_net_profit") or 0.0)
+        train_net = out.get("in_sample_net_profit")
+        val_net = float(out.get("oos_net_profit") or 0.0)
+        bench_net = out.get("benchmark_oos_net_profit")
+        combined_trades = out.get("trade_count")
+        val_trades = out.get("oos_trade_count")
+        wf_pos = out.get("walk_forward_positive_folds")
+        wf_tot = out.get("walk_forward_total_folds")
+
+        combined_scope_text = (
+            "the combined training and validation simulation"
+            if record.evaluation_mode == "research_60_20_20"
+            else "the full-sample regression simulation"
+        )
+        val_scope_text = (
+            "the separate validation simulation"
+            if record.evaluation_mode == "research_60_20_20"
+            else "the out-of-sample partition"
+        )
+        combined_clause = _format_scope_outcome_clause(combined_scope_text, combined_net)
+        val_clause = _format_scope_outcome_clause(val_scope_text, val_net)
+
+        trade_detail = f" ({combined_trades} trades)" if isinstance(combined_trades, int) else ""
+        train_detail = (
+            f"; training partition: {_format_signed_usd(float(train_net))}"
+            if isinstance(train_net, (int, float))
+            else ""
+        )
+        val_trade_detail = f" across {val_trades} trades" if isinstance(val_trades, int) else ""
+        bench_detail = (
+            f" vs benchmark {_format_signed_usd(float(bench_net))}"
+            if isinstance(bench_net, (int, float))
+            else ""
+        )
+        wf_detail = (
+            f" and weak walk-forward consistency ({wf_pos}/{wf_tot} positive folds)"
+            if isinstance(wf_pos, int) and isinstance(wf_tot, int) and wf_tot > 0
+            else ""
+        )
+
+        # Build an unambiguous, scope-separated summary sentence covering combined vs validation signs!
+        if combined_net < -1e-9 and val_net > 1e-9:
+            scope_summary_obs = (
+                f"The {record.strategy_family} strategy ({record.parameters}) {combined_clause}{trade_detail}{train_detail}. "
+                f"Although {val_scope_text} gained ${val_net:.2f} (+${val_net:.2f}){val_trade_detail}{bench_detail}, "
+                f"its small sample{wf_detail} provides insufficient evidence of robustness."
+            )
+        elif combined_net > 1e-9 and val_net < -1e-9:
+            scope_summary_obs = (
+                f"Although the {record.strategy_family} strategy ({record.parameters}) {combined_clause}{trade_detail}{train_detail}, "
+                f"{val_scope_text} lost ${abs(val_net):.2f} (-${abs(val_net):.2f}){val_trade_detail}{bench_detail}{wf_detail}, "
+                "indicating potential in-sample overfitting."
+            )
+        else:
+            scope_summary_obs = (
+                f"The {record.strategy_family} strategy ({record.parameters}) {combined_clause}{trade_detail}{train_detail}, "
+                f"and {val_clause}{val_trade_detail}{bench_detail}{wf_detail}."
+            )
+
+        base_unproven = [
+            "No strategy family is proven profitable or robust by this historical sample.",
+            "Final 20% protected holdout remains locked and untested; multi-year unseen history is still required.",
+        ]
+        ev_refs = list(dict.fromkeys(
+            [item["evidence_id"] for item in scoped_ev]
+            + (record.evidence_references[:5] or [f"experiment:{record.experiment_id}"])
+        ))
 
         if record.infrastructure_failure:
             proposals.append(
@@ -422,8 +558,10 @@ class ResearchRegistryStore:
                         "Re-run requires explicit operator approval and healthy provider/schema controls.",
                     ],
                     falsification_criteria="Falsified only after a clean, non-degraded validation run yields non-positive net profit or PF < 1.0.",
-                    evidence_references=record.evidence_references[:5] or [f"experiment:{record.experiment_id}"],
+                    evidence_references=ev_refs,
                     reason_for_testing="Re-evaluate hypothesis cleanly without infrastructure/provider degradation.",
+                    scoped_evidence=scoped_ev,
+                    what_remains_unproven=base_unproven,
                 )
             )
         elif "risk_limit_violation" in cats:
@@ -437,42 +575,55 @@ class ResearchRegistryStore:
                     proposed_parameters=dict(record.parameters),
                     evaluation_mode="research_60_20_20",
                     supporting_observations=[
-                        f"Prior {record.strategy_family} run triggered elevated drawdown ({record.experiment_outcome.get('max_drawdown_pct')}%).",
+                        scope_summary_obs,
+                        f"Prior {record.strategy_family} run triggered elevated drawdown ({out.get('max_drawdown_pct')}%).",
                         f"Risk findings recorded: {', '.join(record.risk_findings[:3]) or 'elevated drawdown'}.",
                     ],
                     explicit_assumptions=[
                         "Reducing lot exposure and evaluating strictly on train/validation partitions isolates signal quality from leverage blow-up.",
                     ],
                     falsification_criteria="Falsified if risk-scaled validation run still exhibits max drawdown >= 15% or negative validation net profit.",
-                    evidence_references=record.evidence_references[:5] or [f"experiment:{record.experiment_id}"],
-                    reason_for_testing="Test whether drawdown was driven by excessive notional leverage rather than signal structure.",
+                    evidence_references=ev_refs,
+                    reason_for_testing="Test whether drawdown was driven by excessive notional exposure rather than signal structure.",
+                    scoped_evidence=scoped_ev,
+                    what_remains_unproven=base_unproven,
                 )
             )
         elif "strategy_failure" in cats:
-            # Discipline: NEVER jump from breakout failure to mean reversion unless negative autocorr is actually observed!
+            # Discipline: NEVER claim breakout failure proves ma_crossover or mean reversion will succeed!
             if record.strategy_family == "breakout" and autocorr_dir == "positive":
                 next_strat = "ma_crossover"
                 next_params = {"fast_window": 20, "slow_window": 60, "allow_short": True}
                 obs = [
-                    f"Breakout ({record.parameters}) lost money ({record.experiment_outcome.get('oos_net_profit')} USD) despite weak positive lag-1 autocorrelation.",
-                    "Breakout failure does NOT prove mean reversion; slower trend filtering tests whether whipsaw sensitivity caused the loss.",
+                    scope_summary_obs,
+                    "A moving-average crossover may be investigated as a separate hypothesis to test whether slower trend filtering reduces whipsaw sensitivity; failure of breakout does NOT prove that moving-average crossover or mean reversion will succeed.",
                 ]
-                reason = "Evaluate slower moving-average trend filter on training/validation partitions without assuming mean reversion."
+                reason = "Investigate slower moving-average trend filtering as a separate, falsifiable hypothesis on training/validation partitions without claiming breakout failure proves alternative strategies will succeed."
+                unproven = base_unproven + [
+                    "Whether a moving-average crossover or mean-reversion rule improves risk-adjusted returns remains completely unproven.",
+                ]
             elif autocorr_dir == "negative" and record.strategy_family != "rsi_signal":
                 next_strat = "rsi_signal"
                 next_params = {"window": 14, "oversold": 30.0, "overbought": 70.0, "exit_mid": 50.0, "allow_short": True}
                 obs = [
-                    "Observed negative lag-1 autocorrelation in training data directly supports testing a mean-reversion baseline.",
+                    scope_summary_obs,
+                    "Observed negative lag-1 autocorrelation in training data motivates testing a causal RSI mean-reversion baseline as a separate hypothesis.",
                 ]
-                reason = "Test causal Wilder RSI mean-reversion baseline backed by negative lag-1 autocorrelation."
+                reason = "Test causal Wilder RSI mean-reversion baseline motivated by observed negative training lag-1 autocorrelation."
+                unproven = base_unproven + [
+                    "Whether negative lag-1 autocorrelation persists net of transaction costs remains unproven.",
+                ]
             else:
                 next_strat = "buy_and_hold"
                 next_params = {}
                 obs = [
-                    f"Active strategy [{record.strategy_family}] failed to generate positive OOS returns on {record.symbol} {record.timeframe}.",
-                    "Acquire extended multi-year unseen history (>180 days) before testing further active hypotheses.",
+                    scope_summary_obs,
+                    f"Active strategy [{record.strategy_family}] lacked consistent positive performance on {record.symbol} {record.timeframe}; acquire extended unseen multi-year history (>180 days) before proposing further active timing rules.",
                 ]
                 reason = "Establish passive benchmark reference on unseen extended historical data before proposing new active timing rules."
+                unproven = base_unproven + [
+                    "Whether any active timing strategy adds value over passive exposure on multi-year unseen data remains unproven.",
+                ]
 
             proposals.append(
                 FollowUpProposal(
@@ -488,9 +639,11 @@ class ResearchRegistryStore:
                         "Must execute in research_60_20_20 mode with final holdout locked until validation passes.",
                         "Effective simulated spread includes configured fallback spread on zero-spread bars.",
                     ],
-                    falsification_criteria="Falsified if validation net profit <= 0, profit factor <= 1.0, or cost sensitivity at 1.5x turns negative.",
-                    evidence_references=record.evidence_references[:5] or [f"experiment:{record.experiment_id}"],
+                    falsification_criteria="Falsified if combined or validation net profit <= 0, profit factor <= 1.0, or cost sensitivity at 1.5x turns negative.",
+                    evidence_references=ev_refs,
                     reason_for_testing=reason,
+                    scoped_evidence=scoped_ev,
+                    what_remains_unproven=unproven,
                 )
             )
         elif "holdout_contamination" in cats or "insufficient_evidence" in cats:
@@ -504,6 +657,7 @@ class ResearchRegistryStore:
                     proposed_parameters=dict(record.parameters),
                     evaluation_mode="research_60_20_20",
                     supporting_observations=[
+                        scope_summary_obs,
                         "Prior result occurred on a short or previously inspected historical window and cannot establish independent durability.",
                         f"Active failure/warning categories: {', '.join(sorted(cats))}.",
                     ],
@@ -512,18 +666,70 @@ class ResearchRegistryStore:
                         "Final 20% holdout remains locked until validation criteria pass.",
                     ],
                     falsification_criteria="Falsified if unseen validation partition yields negative net profit, PF <= 1.0, or cost fragility at 1.5x.",
-                    evidence_references=record.evidence_references[:5] or [f"experiment:{record.experiment_id}"],
+                    evidence_references=ev_refs,
                     reason_for_testing="Re-test on genuinely unseen extended historical data because short or contaminated holdouts cannot confirm edge.",
+                    scoped_evidence=scoped_ev,
+                    what_remains_unproven=base_unproven,
                 )
             )
+        return proposals
 
+    def generate_follow_up_proposals(
+        self,
+        *,
+        record: ResearchRegistryRecord,
+        market_facts: dict[str, Any] | None = None,
+    ) -> list[FollowUpProposal]:
+        """Generate and persist bounded, scope-aware, strictly non-auto-executed follow-up proposals."""
+        proposals = self.build_scope_aware_proposal_content(record=record, market_facts=market_facts)
         if proposals:
             existing = self.load_proposals()
             # Keep bounded recent list (max 50 proposals)
             merged = (existing + proposals)[-50:]
             self.save_proposals(merged)
-
         return proposals
+
+    def create_superseded_correction_proposal(
+        self,
+        *,
+        original_proposal_id: str,
+        record: ResearchRegistryRecord,
+        market_facts: dict[str, Any] | None = None,
+        correction_reason: str,
+    ) -> FollowUpProposal:
+        """Preserve an existing proposal verbatim for audit and append a versioned, scope-aware superseding proposal."""
+        proposals = self.load_proposals()
+        original = next((p for p in proposals if p.proposal_id == original_proposal_id), None)
+        if original is None:
+            raise ValueError(f"Proposal [{original_proposal_id}] not found.")
+
+        # Idempotent guard: return existing superseding correction if already created
+        if original.superseded_by_proposal_id:
+            existing_corr = next(
+                (p for p in proposals if p.proposal_id == original.superseded_by_proposal_id),
+                None,
+            )
+            if existing_corr is not None:
+                return existing_corr
+
+        rebuilt = self.build_scope_aware_proposal_content(record=record, market_facts=market_facts)
+        if not rebuilt:
+            raise ValueError(f"Unable to build corrected proposal for record [{record.record_id}].")
+        corrected = rebuilt[0]
+        corrected.proposal_version = int(original.proposal_version) + 1
+        corrected.supersedes_proposal_id = original.proposal_id
+        corrected.correction_reason = correction_reason
+        corrected.status = "proposed_pending_approval"
+        corrected.auto_execute = False
+
+        # Preserve original wording untouched; mark status as superseded and link to corrected v2 proposal
+        original.status = "superseded"
+        original.superseded_by_proposal_id = corrected.proposal_id
+        original.correction_reason = correction_reason
+
+        merged = (proposals + [corrected])[-50:]
+        self.save_proposals(merged)
+        return corrected
 
     def summarize(self) -> dict[str, Any]:
         records = self.load_records()

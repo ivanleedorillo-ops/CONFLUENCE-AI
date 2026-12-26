@@ -24,6 +24,7 @@ import pandas as pd
 from agents.evidence_guard import (
     DeterministicEvidenceGuard,
     build_backtest_evidence_facts,
+    build_financial_exposure_facts,
     build_market_evidence_facts,
     build_spread_and_cost_context,
 )
@@ -540,11 +541,15 @@ class RiskAnalystAgent:
     name = "risk-analyst-agent"
     role = "risk_analyst"
     SYSTEM_PROMPT = (
-        "You are Agent 3 (Risk Analyst) in CONFLUENCE AI. Evaluate the COMPLETE execution-cost and risk context "
-        "provided (spread mode/distribution, modeled slippage, commission, leverage, position sizing, stop-loss/TP, "
-        "and drawdown circuit breaker). Do NOT falsely claim slippage or commission are unmodeled when explicit "
-        "values are provided; challenge whether modeled costs underestimate tail events instead. "
-        "You cannot bypass deterministic risk limits. Stay concisely below schema caps (summary <= 500 chars)."
+        "You are Agent 3 (Risk Analyst) in CONFLUENCE AI. Evaluate the COMPLETE execution-cost, financial-unit, "
+        "and risk context provided. Use ONLY the deterministic authoritative_financial_facts: strictly distinguish "
+        "commission_per_lot_round_turn_usd (USD per 1.00 lot) from commission_per_position_round_turn_usd (USD per "
+        "completed trade at position_size_lots), distinguish notional_to_equity_ratio (e.g. 1.12x) from "
+        "notional_exposure_pct_of_equity (e.g. 112.0% of equity, NEVER 1.1%), and NEVER conflate notional-to-equity "
+        "exposure with broker account margin leverage (margin requirements are not modeled). Do NOT falsely claim "
+        "slippage or commission are unmodeled when explicit values are provided; challenge whether modeled costs "
+        "underestimate tail events instead. You cannot bypass deterministic risk limits. Stay concisely below schema "
+        "caps (summary <= 500 chars)."
     )
 
     def pre_backtest_critique(
@@ -656,13 +661,26 @@ class RiskAnalystAgent:
                 "max_spread_points": effective_cost_context.get("recorded_max_spread_points", round(max_spread_points, 2)),
             }
         execution_cost_context = effective_cost_context
+        financial_facts = build_financial_exposure_facts(
+            instrument=instrument,
+            median_price=median_price,
+            initial_equity=effective_risk.initial_equity,
+            proposed_lots=proposed_lots,
+            cost_model=effective_cost,
+            hard_stop_loss_configured=effective_risk.stop_loss_atr_mult is not None,
+            max_drawdown_halt_pct=effective_risk.max_drawdown_halt_pct,
+        )
         risk_controls_context = {
             "initial_equity_usd": effective_risk.initial_equity,
             "sizing_mode": effective_risk.sizing_mode,
             "proposed_lots": proposed_lots,
             "max_position_lots": effective_risk.max_position_lots,
-            "notional_usd": round(notional_usd, 2),
+            "notional_usd": financial_facts["position_notional_usd"],
+            "notional_to_equity_ratio": financial_facts["notional_to_equity_ratio"],
+            "notional_exposure_pct_of_equity": financial_facts["notional_exposure_pct_of_equity"],
             "leverage_ratio": round(leverage, 2),
+            "broker_margin_leverage_configured": None,
+            "margin_requirement_mode": financial_facts["margin_requirement_mode"],
             "stop_loss_atr_mult": effective_risk.stop_loss_atr_mult,
             "take_profit_atr_mult": effective_risk.take_profit_atr_mult,
             "hard_stop_loss_configured": effective_risk.stop_loss_atr_mult is not None,
@@ -687,6 +705,7 @@ class RiskAnalystAgent:
                 "point": instrument.point,
                 "median_price": round(median_price, instrument.digits),
                 "strategy_spec": compact_spec,
+                "authoritative_financial_facts": financial_facts,
                 "execution_costs": execution_cost_context,
                 "risk_controls": risk_controls_context,
                 "deterministic_flags": flags,
@@ -701,6 +720,7 @@ class RiskAnalystAgent:
             role="risk_analyst",
             payload=payload,
             spread_context=execution_cost_context,
+            financial_facts=financial_facts,
         )
         # Hard guardrail: LLM cannot erase deterministic high-leverage or spread-spike warnings!
         merged_flags = list(dict.fromkeys(flags + list(payload.get("flags", []))))
@@ -717,10 +737,13 @@ class RiskAnalystAgent:
             hypothesis_or_result=str(payload.get("summary", "No usable output returned by Risk Analyst.")),
             structured_payload=payload,
             evidence={
-                "notional_usd": round(notional_usd, 2),
+                "notional_usd": financial_facts["position_notional_usd"],
+                "notional_to_equity_ratio": financial_facts["notional_to_equity_ratio"],
+                "notional_exposure_pct_of_equity": financial_facts["notional_exposure_pct_of_equity"],
                 "leverage_ratio": round(leverage, 2),
                 "max_spread_points": round(max_spread_points, 2),
                 "max_spread_cost_usd": round(max_spread_cost_usd, 2),
+                "authoritative_financial_facts": financial_facts,
                 "execution_costs": execution_cost_context,
                 "risk_controls": risk_controls_context,
             },
@@ -1333,7 +1356,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(analyst_msg)
-            completed_agent_roles.append(analyst_msg.role)
+            if analyst_msg.execution_outcome != "no_usable_output" and analyst_msg.schema_validation_passed:
+                completed_agent_roles.append(analyst_msg.role)
             last_market_facts = dict(analyst_msg.evidence.get("authoritative_market_facts") or {})
             hyp_id = str(analyst_msg.structured_payload.get("hypothesis_id", ""))
             a1_ev_status, a1_ev_err = _ev_status_and_count(analyst_msg)
@@ -1344,12 +1368,14 @@ class ResearchCoordinatorAgent:
                 symbol=spec.symbol,
                 timeframe=timeframe,
                 experiment_id=experiment_id,
+                job_id=experiment_id if isinstance(experiment_id, str) and experiment_id.startswith("job-") else None,
                 hypothesis_id=hyp_id,
                 summary=analyst_msg.hypothesis_or_result,
                 confidence=analyst_msg.confidence,
                 outcome_status="informational",
                 provider_mode=analyst_msg.provider_mode,
                 requested_provider=analyst_msg.requested_provider,
+                requested_model=analyst_msg.requested_model,
                 model_used=analyst_msg.model_used,
                 execution_outcome=analyst_msg.execution_outcome,
                 request_id=analyst_msg.request_id,
@@ -1392,7 +1418,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(spec_msg)
-            completed_agent_roles.append(spec_msg.role)
+            if spec_msg.execution_outcome != "no_usable_output" and spec_msg.schema_validation_passed:
+                completed_agent_roles.append(spec_msg.role)
             strat_name = spec_msg.structured_payload["strategy_name"]
             strat_params = spec_msg.structured_payload["parameters"]
             a2_ev_status, a2_ev_err = _ev_status_and_count(spec_msg)
@@ -1403,12 +1430,14 @@ class ResearchCoordinatorAgent:
                 symbol=spec.symbol,
                 timeframe=timeframe,
                 experiment_id=experiment_id,
+                job_id=experiment_id if isinstance(experiment_id, str) and experiment_id.startswith("job-") else None,
                 hypothesis_id=hyp_id,
                 summary=spec_msg.hypothesis_or_result,
                 confidence=spec_msg.confidence,
                 outcome_status="informational",
                 provider_mode=spec_msg.provider_mode,
                 requested_provider=spec_msg.requested_provider,
+                requested_model=spec_msg.requested_model,
                 model_used=spec_msg.model_used,
                 execution_outcome=spec_msg.execution_outcome,
                 request_id=spec_msg.request_id,
@@ -1459,7 +1488,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(pre_risk_msg)
-            completed_agent_roles.append(pre_risk_msg.role)
+            if pre_risk_msg.execution_outcome != "no_usable_output" and pre_risk_msg.schema_validation_passed:
+                completed_agent_roles.append(pre_risk_msg.role)
             a3_ev_status, a3_ev_err = _ev_status_and_count(pre_risk_msg)
             risk_entry = self.memory.record(
                 category="risk_review",
@@ -1468,12 +1498,14 @@ class ResearchCoordinatorAgent:
                 symbol=spec.symbol,
                 timeframe=timeframe,
                 experiment_id=experiment_id,
+                job_id=experiment_id if isinstance(experiment_id, str) and experiment_id.startswith("job-") else None,
                 hypothesis_id=hyp_id,
                 summary=pre_risk_msg.hypothesis_or_result,
                 confidence=pre_risk_msg.confidence,
                 outcome_status="negative" if pre_risk_msg.structured_payload.get("flags") else "positive",
                 provider_mode=pre_risk_msg.provider_mode,
                 requested_provider=pre_risk_msg.requested_provider,
+                requested_model=pre_risk_msg.requested_model,
                 model_used=pre_risk_msg.model_used,
                 execution_outcome=pre_risk_msg.execution_outcome,
                 request_id=pre_risk_msg.request_id,
@@ -1549,6 +1581,7 @@ class ResearchCoordinatorAgent:
                 symbol=spec.symbol,
                 timeframe=timeframe,
                 experiment_id=experiment_id,
+                job_id=experiment_id if isinstance(experiment_id, str) and experiment_id.startswith("job-") else None,
                 hypothesis_id=hyp_id,
                 summary=(
                     f"[Round {round_num} | {evaluation_mode}] {spec.symbol} {timeframe.upper()} {strat_name}: "
@@ -1557,9 +1590,13 @@ class ResearchCoordinatorAgent:
                 ),
                 outcome_status=outcome_status,
                 provider_mode="local_deterministic",
-                requested_provider=requested_provider,
+                requested_provider="local_deterministic",
+                requested_model="deterministic-backtester-v1.1",
                 model_used="deterministic-backtester-v1.1",
                 execution_outcome="local_deterministic",
+                execution_classification="deterministic_engine",
+                request_id=None,
+                external_request_state="not_attempted",
                 is_holdout_result=holdout_will_be_evaluated,
                 derived_from_holdout=holdout_will_be_evaluated,
                 evaluation_stage=bt_stage,  # type: ignore[arg-type]
@@ -1613,7 +1650,8 @@ class ResearchCoordinatorAgent:
                 round_number=round_num,
             )
             all_messages.append(reviewer_msg)
-            completed_agent_roles.append(reviewer_msg.role)
+            if reviewer_msg.execution_outcome != "no_usable_output" and reviewer_msg.schema_validation_passed:
+                completed_agent_roles.append(reviewer_msg.role)
             a4_ev_status, a4_ev_err = _ev_status_and_count(reviewer_msg)
             rev_entry = self.memory.record(
                 category="reviewer_finding",
@@ -1622,12 +1660,14 @@ class ResearchCoordinatorAgent:
                 symbol=spec.symbol,
                 timeframe=timeframe,
                 experiment_id=experiment_id,
+                job_id=experiment_id if isinstance(experiment_id, str) and experiment_id.startswith("job-") else None,
                 hypothesis_id=hyp_id,
                 summary=reviewer_msg.hypothesis_or_result,
                 confidence=reviewer_msg.confidence,
                 outcome_status="negative" if reviewer_msg.structured_payload.get("findings") else "positive",
                 provider_mode=reviewer_msg.provider_mode,
                 requested_provider=reviewer_msg.requested_provider,
+                requested_model=reviewer_msg.requested_model,
                 model_used=reviewer_msg.model_used,
                 execution_outcome=reviewer_msg.execution_outcome,
                 request_id=reviewer_msg.request_id,
@@ -1769,6 +1809,7 @@ class ResearchCoordinatorAgent:
                 backtest_facts=round_backtest_facts,
                 spread_context=round_spread_ctx,
                 market_facts=last_market_facts,
+                financial_facts=pre_risk_msg.evidence.get("authoritative_financial_facts"),
             )
             coord_payload = dict(raw_coord_payload)
             # Coordinator cannot override deterministic methodology rejection
@@ -1821,7 +1862,9 @@ class ResearchCoordinatorAgent:
                 tokens_used=coord_outcome.tokens_used,
             )
             all_messages.append(coordinator_msg)
-            completed_agent_roles.append(coordinator_msg.role)
+            if coordinator_msg.execution_outcome != "no_usable_output" and coordinator_msg.schema_validation_passed:
+                completed_agent_roles.append(coordinator_msg.role)
+            _emit_stage("finalizing_results", None)
 
             a5_ev_status, a5_ev_err = _ev_status_and_count(coordinator_msg)
             round_msgs = [analyst_msg, spec_msg, pre_risk_msg, reviewer_msg, coordinator_msg]
@@ -1847,12 +1890,14 @@ class ResearchCoordinatorAgent:
                 symbol=spec.symbol,
                 timeframe=timeframe,
                 experiment_id=experiment_id,
+                job_id=experiment_id if isinstance(experiment_id, str) and experiment_id.startswith("job-") else None,
                 hypothesis_id=hyp_id,
                 summary=coordinator_msg.hypothesis_or_result,
                 confidence=coordinator_msg.confidence,
                 outcome_status=outcome_status,
                 provider_mode=coordinator_msg.provider_mode,
                 requested_provider=coordinator_msg.requested_provider,
+                requested_model=coordinator_msg.requested_model,
                 model_used=coordinator_msg.model_used,
                 execution_outcome=coordinator_msg.execution_outcome,
                 request_id=coordinator_msg.request_id,

@@ -18,6 +18,7 @@ from agents.schemas import (
     EvidenceGuardStatus,
     EvidenceOrigin,
     ExternalRequestState,
+    MemoryCorrectionRecord,
     ProviderMode,
     ResearchMemoryEntry,
 )
@@ -49,12 +50,14 @@ class ResearchMemoryStore:
     """Stores structured research evidence across restarts without modifying model weights."""
 
     LOG_RELATIVE_PATH = Path("research_memory/memory_log.jsonl")
+    CORRECTIONS_RELATIVE_PATH = Path("research_memory/memory_corrections.jsonl")
     INDEX_RELATIVE_PATH = Path("research_memory/summary_index.json")
 
     def __init__(self, storage: ResearchStorage) -> None:
         self.storage = storage
         self.storage.ensure_structure()
         self.log_path = self.storage.resolve_safe_path(self.LOG_RELATIVE_PATH)
+        self.corrections_path = self.storage.resolve_safe_path(self.CORRECTIONS_RELATIVE_PATH)
 
     def append(self, entry: ResearchMemoryEntry) -> ResearchMemoryEntry:
         payload = entry.model_dump()
@@ -79,13 +82,16 @@ class ResearchMemoryStore:
         symbol: str | None = None,
         timeframe: str | None = None,
         experiment_id: str | None = None,
+        job_id: str | None = None,
         hypothesis_id: str | None = None,
         confidence: float | None = None,
         outcome_status: Any = "informational",
         provider_mode: ProviderMode = "local_deterministic",
         requested_provider: ProviderMode = "local_deterministic",
+        requested_model: str | None = None,
         model_used: str = "local-deterministic-v1",
         execution_outcome: AgentExecutionOutcome | None = None,
+        execution_classification: str | None = None,
         request_id: str | None = None,
         external_request_state: ExternalRequestState = "not_attempted",
         finish_reason: str | None = None,
@@ -122,6 +128,39 @@ class ResearchMemoryStore:
             if used_fallback
             else ("real_nvidia" if provider_mode == "nvidia_nim" else "local_deterministic")
         )
+        if execution_classification is not None:
+            resolved_exec_class = execution_classification
+        elif category == "backtest_outcome" or agent == "deterministic-backtester":
+            resolved_exec_class = "deterministic_engine"
+        elif resolved_outcome == "real_nvidia":
+            resolved_exec_class = "genuine_nvidia"
+        elif resolved_outcome == "deterministic_fallback":
+            resolved_exec_class = "deterministic_fallback"
+        elif resolved_outcome == "no_usable_output":
+            resolved_exec_class = "invalid_model_output"
+        else:
+            resolved_exec_class = "local_deterministic"
+
+        # Deterministic engine records must NEVER fabricate external requested_provider/model/request_id!
+        eff_requested_provider: ProviderMode = (
+            "local_deterministic"
+            if resolved_exec_class == "deterministic_engine"
+            else requested_provider
+        )
+        eff_actual_provider: ProviderMode = (
+            "local_deterministic" if resolved_exec_class == "deterministic_engine" else provider_mode
+        )
+        eff_actual_model = model_used
+        eff_requested_model = (
+            eff_actual_model
+            if resolved_exec_class == "deterministic_engine"
+            else (requested_model or model_used)
+        )
+        eff_request_id = None if resolved_exec_class == "deterministic_engine" else request_id
+        eff_ext_state: ExternalRequestState = (
+            "not_attempted" if resolved_exec_class == "deterministic_engine" else external_request_state
+        )
+
         parents = list(parent_evidence_refs or [])
 
         # Propagate holdout lineage automatically from parent entries and holdout-reading categories.
@@ -182,25 +221,48 @@ class ResearchMemoryStore:
                 "hypothesis_development" if category in ("hypothesis", "data_quality") else "in_sample_evaluation"
             )
 
+        from datetime import timezone as _tz
+
+        now_iso = datetime.now(_tz.utc).isoformat()
+        partition_bounds = {
+            "evaluation_mode": evaluation_mode,
+            "data_period_start_utc": data_period_start_utc,
+            "data_period_end_utc": data_period_end_utc,
+            "training_period": training_period,
+            "validation_period": validation_period,
+            "holdout_period": holdout_period,
+        }
+
         entry = ResearchMemoryEntry(
+            schema_version=2,
             entry_id=uuid.uuid4().hex,
+            timestamp_utc=now_iso,
+            created_at_utc=now_iso,
             category=category,
             epistemic_label=epistemic_label,
             agent=agent,
+            agent_id=agent,
             symbol=symbol.upper() if symbol else None,
             timeframe=timeframe.upper() if timeframe else None,
             experiment_id=experiment_id,
+            job_id=job_id or (experiment_id if isinstance(experiment_id, str) and experiment_id.startswith("job-") else None),
             hypothesis_id=hypothesis_id,
             summary=summary,
             confidence=confidence,
             score_is_calibrated=False,
             outcome_status=outcome_status,
-            provider_mode=provider_mode,
-            requested_provider=requested_provider,
-            model_used=model_used,
+            provider_mode=eff_actual_provider,
+            requested_provider=eff_requested_provider,
+            actual_provider=eff_actual_provider,
+            provider=eff_actual_provider,
+            requested_model=eff_requested_model,
+            model_used=eff_actual_model,
+            actual_model=eff_actual_model,
+            model=eff_actual_model,
             execution_outcome=resolved_outcome,
-            request_id=request_id,
-            external_request_state=external_request_state,
+            execution_classification=resolved_exec_class,
+            request_id=eff_request_id,
+            external_request_state=eff_ext_state,
             finish_reason=finish_reason,
             used_fallback=used_fallback,
             fallback_category=fallback_category,
@@ -215,22 +277,268 @@ class ResearchMemoryStore:
             derived_from_holdout=eff_derived,
             dataset_id=dataset_id,
             dataset_sha256=dataset_sha256,
+            dataset_checksum=dataset_sha256,
             data_period_start_utc=data_period_start_utc,
             data_period_end_utc=data_period_end_utc,
             training_period=training_period,
             validation_period=validation_period,
             holdout_period=holdout_period,
+            historical_partition_boundaries=partition_bounds,
             evaluation_mode=evaluation_mode,
             evaluation_stage=eff_stage,
             evidence_origin=resolved_origin,
             evidence_classification=eff_classification,
             parent_evidence_refs=parents,
+            derived_evidence_references=list(parents),
             evidence_validation_status=evidence_validation_status,
             evidence_contradiction_count=evidence_contradiction_count,
             experiment_config=experiment_config or {},
             evidence=evidence or {},
         )
         return self.append(entry)
+
+    def append_correction(
+        self,
+        *,
+        target_entry_id: str,
+        correction_type: Any,
+        retrieval_eligible: bool,
+        reason: str,
+        target_experiment_id: str | None = None,
+        corrected_facts: dict[str, Any] | None = None,
+        reconstructed_provenance: dict[str, Any] | None = None,
+        authoritative_sources: list[str] | None = None,
+    ) -> MemoryCorrectionRecord:
+        """Append an immutable correction or provenance overlay without mutating memory_log.jsonl."""
+        rec = MemoryCorrectionRecord(
+            correction_id=f"corr-{uuid.uuid4().hex[:10]}",
+            target_entry_id=target_entry_id,
+            target_experiment_id=target_experiment_id,
+            correction_type=correction_type,
+            retrieval_eligible=bool(retrieval_eligible),
+            reason=reason,
+            corrected_facts=corrected_facts or {},
+            reconstructed_provenance=reconstructed_provenance or {},
+            authoritative_sources=list(authoritative_sources or []),
+        )
+        payload = rec.model_dump()
+        _assert_no_secrets(payload)
+        self.corrections_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.corrections_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True, default=str) + "\n")
+            handle.flush()
+        self._refresh_index()
+        return rec
+
+    def load_corrections(self) -> list[MemoryCorrectionRecord]:
+        if not self.corrections_path.is_file():
+            return []
+        records: list[MemoryCorrectionRecord] = []
+        with self.corrections_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                records.append(MemoryCorrectionRecord(**json.loads(stripped)))
+        return records
+
+    def get_effective_corrections_by_entry(self) -> dict[str, list[MemoryCorrectionRecord]]:
+        grouped: dict[str, list[MemoryCorrectionRecord]] = {}
+        for corr in self.load_corrections():
+            grouped.setdefault(corr.target_entry_id, []).append(corr)
+        return grouped
+
+    def is_entry_retrieval_eligible(self, entry_id: str) -> bool:
+        """Return False if any append-only correction marked this historical entry ineligible for retrieval."""
+        corrs = self.get_effective_corrections_by_entry().get(entry_id)
+        if not corrs:
+            return True
+        return all(c.retrieval_eligible for c in corrs)
+
+    def audit_and_correct_historical_experiment(
+        self,
+        *,
+        experiment_id: str,
+        report_path: Path,
+        ledger_path: Path | None = None,
+    ) -> list[MemoryCorrectionRecord]:
+        """Audit existing immutable memory records for an experiment and append provenance/defect overlays idempotently.
+
+        NEVER mutates or deletes any line in memory_log.jsonl. Reconstructs provenance strictly from
+        authoritative persisted experiment reports and shared budget ledger entries; never invents metadata.
+        """
+        from agents.evidence_guard import DeterministicEvidenceGuard, build_financial_exposure_facts
+        from backtesting.models import CostModel
+        from engine.config import get_instrument_spec
+
+        safe_report = self.storage.resolve_safe_path(report_path)
+        if not safe_report.is_file():
+            raise FileNotFoundError(f"Authoritative experiment report not found: {safe_report}")
+        report = json.loads(safe_report.read_text(encoding="utf-8"))
+
+        ledger_reconciled: dict[str, Any] = {}
+        if ledger_path is not None:
+            safe_ledger = self.storage.resolve_safe_path(ledger_path)
+            if safe_ledger.is_file():
+                ledger_doc = json.loads(safe_ledger.read_text(encoding="utf-8"))
+                ledger_reconciled = dict(ledger_doc.get("reconciled_requests") or {})
+
+        msgs_by_agent: dict[str, dict[str, Any]] = {}
+        for m in report.get("messages") or []:
+            if isinstance(m, dict) and m.get("agent"):
+                msgs_by_agent[str(m["agent"])] = m
+
+        existing_corrs = self.get_effective_corrections_by_entry()
+        target_entries = self.query(experiment_id=experiment_id)
+        created: list[MemoryCorrectionRecord] = []
+        sources = [str(safe_report)]
+        if ledger_path is not None:
+            sources.append(str(self.storage.resolve_safe_path(ledger_path)))
+
+        for entry in target_entries:
+            # Idempotent: skip if an audited V1.4.3A correction already exists for this entry_id
+            if any(
+                c.target_experiment_id == experiment_id
+                and c.correction_type in ("provenance_overlay", "evidence_defect_superseded")
+                for c in (existing_corrs.get(entry.entry_id) or [])
+            ):
+                continue
+
+            msg = msgs_by_agent.get(entry.agent)
+            is_det_bt = entry.category == "backtest_outcome" or entry.agent == "deterministic-backtester"
+            if is_det_bt:
+                rec_prov = {
+                    "schema_version": 2,
+                    "experiment_id": entry.experiment_id,
+                    "job_id": entry.experiment_id if (entry.experiment_id or "").startswith("job-") else None,
+                    "agent_id": entry.agent,
+                    "requested_provider": "local_deterministic",
+                    "actual_provider": "local_deterministic",
+                    "provider": "local_deterministic",
+                    "requested_model": entry.model_used,
+                    "actual_model": entry.model_used,
+                    "model": entry.model_used,
+                    "request_id": None,
+                    "external_request_state": "not_attempted",
+                    "execution_classification": "deterministic_engine",
+                    "dataset_id": entry.dataset_id,
+                    "dataset_checksum": entry.dataset_sha256,
+                    "created_at_utc": entry.timestamp_utc,
+                }
+            else:
+                req_id = entry.request_id or (msg.get("request_id") if msg else None)
+                ledger_rec = ledger_reconciled.get(req_id) if req_id else None
+                actual_model = (
+                    (ledger_rec.get("model") if isinstance(ledger_rec, dict) else None)
+                    or (msg.get("model_used") if msg else None)
+                    or entry.model_used
+                )
+                requested_model = (msg.get("requested_model") if msg else None) or actual_model
+                exec_class = (
+                    "genuine_nvidia"
+                    if entry.execution_outcome == "real_nvidia"
+                    else (
+                        "deterministic_fallback"
+                        if entry.execution_outcome == "deterministic_fallback"
+                        else (
+                            "invalid_model_output"
+                            if entry.execution_outcome == "no_usable_output"
+                            else "local_deterministic"
+                        )
+                    )
+                )
+                rec_prov = {
+                    "schema_version": 2,
+                    "experiment_id": entry.experiment_id,
+                    "job_id": entry.experiment_id if (entry.experiment_id or "").startswith("job-") else None,
+                    "agent_id": entry.agent,
+                    "requested_provider": entry.requested_provider,
+                    "actual_provider": entry.provider_mode,
+                    "provider": entry.provider_mode,
+                    "requested_model": requested_model,
+                    "actual_model": actual_model,
+                    "model": actual_model,
+                    "request_id": req_id,
+                    "external_request_state": entry.external_request_state,
+                    "execution_classification": exec_class,
+                    "dataset_id": entry.dataset_id,
+                    "dataset_checksum": entry.dataset_sha256,
+                    "created_at_utc": entry.timestamp_utc,
+                }
+
+            # Re-audit Risk Analyst records against V1.4.3A financial-unit & exposure Evidence Guard
+            defect_contradictions: list[dict[str, Any]] = []
+            corrected_facts: dict[str, Any] = {}
+            if entry.category == "risk_review" and msg is not None:
+                ev = msg.get("evidence") or {}
+                rc = ev.get("risk_controls") or {}
+                ec = ev.get("execution_costs") or {}
+                if entry.symbol and rc.get("initial_equity_usd") and rc.get("proposed_lots"):
+                    spec = get_instrument_spec(entry.symbol)
+                    notional = float(rc.get("notional_usd") or ev.get("notional_usd") or 0.0)
+                    lots = float(rc["proposed_lots"])
+                    median_px = notional / max(spec.contract_size * lots, 1e-9) if notional > 0 else 1.0
+                    cm = CostModel(
+                        spread_mode=str(ec.get("spread_mode", "bar_spread")),  # type: ignore[arg-type]
+                        slippage_points=float(ec.get("slippage_points_per_side", spec.default_slippage_points)),
+                        commission_per_lot_round_turn=float(
+                            ec.get("commission_per_lot_round_turn_usd", spec.commission_per_lot_round_turn)
+                        ),
+                    )
+                    fin_facts = build_financial_exposure_facts(
+                        instrument=spec,
+                        median_price=median_px,
+                        initial_equity=float(rc["initial_equity_usd"]),
+                        proposed_lots=lots,
+                        cost_model=cm,
+                        hard_stop_loss_configured=bool(rc.get("hard_stop_loss_configured", False)),
+                        max_drawdown_halt_pct=rc.get("max_drawdown_halt_pct"),
+                    )
+                    guard_rep = DeterministicEvidenceGuard.validate_coordinator_or_risk(
+                        role="risk_analyst",
+                        payload=msg.get("structured_payload") or entry.evidence,
+                        spread_context=ec if isinstance(ec, dict) else None,
+                        financial_facts=fin_facts,
+                    )
+                    if not guard_rep.passed:
+                        defect_contradictions = [c for c in guard_rep.to_dict()["contradictions"]]
+                        corrected_facts = {
+                            "authoritative_financial_facts": fin_facts,
+                            "detected_contradictions": defect_contradictions,
+                        }
+
+            if defect_contradictions:
+                corr = self.append_correction(
+                    target_entry_id=entry.entry_id,
+                    target_experiment_id=experiment_id,
+                    correction_type="evidence_defect_superseded",
+                    retrieval_eligible=False,
+                    reason=(
+                        "Superseded by V1.4.3A financial-unit/exposure audit: original historical prose preserved "
+                        "verbatim but marked ineligible for trusted retrieval due to detected numerical unit "
+                        f"contradiction(s): {', '.join(c['rule_id'] for c in defect_contradictions)}."
+                    ),
+                    corrected_facts=corrected_facts,
+                    reconstructed_provenance=rec_prov,
+                    authoritative_sources=sources,
+                )
+            else:
+                corr = self.append_correction(
+                    target_entry_id=entry.entry_id,
+                    target_experiment_id=experiment_id,
+                    correction_type="provenance_overlay",
+                    retrieval_eligible=True,
+                    reason=(
+                        "V1.4.3A append-only provenance overlay reconstructed from authoritative persisted "
+                        "experiment report and shared budget ledger; original memory_log.jsonl line preserved."
+                    ),
+                    corrected_facts={},
+                    reconstructed_provenance=rec_prov,
+                    authoritative_sources=sources,
+                )
+            created.append(corr)
+
+        return created
 
     def read_all(self) -> list[ResearchMemoryEntry]:
         if not self.log_path.is_file():
@@ -283,6 +591,8 @@ class ResearchMemoryStore:
         excl_validation = 0
         excl_legacy = 0
         excl_temporal = 0
+        excl_corrected_ineligible = 0
+        corrections_by_entry = self.get_effective_corrections_by_entry()
 
         for entry in reversed(self.read_all()):
             if entry.symbol != sym:
@@ -293,6 +603,12 @@ class ResearchMemoryStore:
                 continue
 
             scanned += 1
+
+            # Correction-aware retrieval: exclude historical entries marked superseded/ineligible by append-only overlay
+            entry_corrs = corrections_by_entry.get(entry.entry_id) or []
+            if entry_corrs and any(not c.retrieval_eligible for c in entry_corrs):
+                excl_corrected_ineligible += 1
+                continue
 
             if exclude_holdout:
                 if entry.evidence_classification == "validation_only":
@@ -330,7 +646,14 @@ class ResearchMemoryStore:
             if len(results) < limit:
                 results.append(entry)
 
-        total_excluded = excl_holdout_direct + excl_holdout_derived + excl_validation + excl_legacy + excl_temporal
+        total_excluded = (
+            excl_holdout_direct
+            + excl_holdout_derived
+            + excl_validation
+            + excl_legacy
+            + excl_temporal
+            + excl_corrected_ineligible
+        )
         audit = {
             "scanned_matching_symbol_timeframe": scanned,
             "retrieved_count": len(results),
@@ -340,8 +663,10 @@ class ResearchMemoryStore:
             "excluded_validation_count": excl_validation,
             "excluded_legacy_quarantined_count": excl_legacy,
             "excluded_temporal_count": excl_temporal,
+            "excluded_corrected_ineligible_count": excl_corrected_ineligible,
             "holdout_protection_enforced": bool(exclude_holdout),
             "legacy_quarantine_enforced": bool(exclude_holdout and quarantine_legacy),
+            "correction_overlay_enforced": True,
         }
         return results, audit
 
@@ -517,8 +842,13 @@ class ResearchMemoryStore:
                 counts_by_evidence_classification.get(e.evidence_classification, 0) + 1
             )
 
+        corrections = self.load_corrections()
         summary = {
             "total_entries": len(entries),
+            "total_corrections": len(corrections),
+            "ineligible_corrected_entries": len(
+                {c.target_entry_id for c in corrections if not c.retrieval_eligible}
+            ),
             "counts_by_category": counts_by_category,
             "counts_by_outcome": counts_by_outcome,
             "counts_by_provider": counts_by_provider,

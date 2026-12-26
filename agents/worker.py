@@ -223,6 +223,7 @@ class QueuedResearchJob:
     current_stage: str | None = None
     current_agent: str | None = None
     completed_agents: list[str] = field(default_factory=list)
+    agent_completion_details: dict[str, str] = field(default_factory=dict)
     stage_transitions: list[dict[str, Any]] = field(default_factory=list)
     late_arrival_audit: list[dict[str, Any]] = field(default_factory=list)
     recovery_attempts: int = 0
@@ -237,6 +238,66 @@ class QueuedResearchJob:
     error_message: str | None = None
     result_summary: dict[str, Any] | None = None
     report_path: str | None = None
+
+
+CANONICAL_AGENT_ROLES: tuple[str, ...] = (
+    "market_analyst",
+    "strategy_researcher",
+    "risk_analyst",
+    "backtest_reviewer",
+    "research_coordinator",
+)
+
+
+def derive_completed_agent_outcomes(
+    messages: list[dict[str, Any]],
+    *,
+    interrupted_agent_role: str | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Derive completed agent roles and explicit outcome classifications strictly from validated agent outputs.
+
+    Never assumes a started stage succeeded; distinguishes genuine_nvidia, local_deterministic,
+    deterministic_fallback, invalid_model_output, interrupted, and not_attempted.
+    """
+    latest_by_role: dict[str, dict[str, Any]] = {}
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role"):
+            latest_by_role[str(msg["role"])] = msg
+
+    completed: list[str] = []
+    details: dict[str, str] = {}
+    for role in CANONICAL_AGENT_ROLES:
+        m = latest_by_role.get(role)
+        if m is None:
+            details[role] = "interrupted" if interrupted_agent_role == role else "not_attempted"
+            continue
+        exec_out = str(m.get("execution_outcome") or "")
+        schema_ok = bool(m.get("schema_validation_passed", True))
+        used_fb = bool(m.get("used_fallback", False))
+        ev = m.get("evidence_validation") or {}
+        ev_contradictions = int(ev.get("contradiction_count", 0)) if isinstance(ev, dict) else 0
+
+        if exec_out == "no_usable_output" or not schema_ok:
+            details[role] = "invalid_model_output"
+        elif used_fb or exec_out == "deterministic_fallback":
+            details[role] = "deterministic_fallback"
+            completed.append(role)
+        elif exec_out == "real_nvidia":
+            if ev_contradictions > 0:
+                details[role] = "invalid_model_output"
+            else:
+                details[role] = "genuine_nvidia"
+                completed.append(role)
+        elif exec_out == "local_deterministic":
+            if ev_contradictions > 0:
+                details[role] = "invalid_model_output"
+            else:
+                details[role] = "local_deterministic"
+                completed.append(role)
+        else:
+            details[role] = "invalid_model_output"
+
+    return completed, details
 
 
 def _job_config_dict(job: QueuedResearchJob, *, dataset_sha256: str | None = None) -> dict[str, Any]:
@@ -1856,6 +1917,10 @@ class BackgroundResearchWorker:
             finished_iso = datetime.now(timezone.utc).isoformat()
             report_rel = Path("experiments") / f"{job_id}_worker_report.json"
 
+            derived_completed_agents, derived_completion_details = derive_completed_agent_outcomes(
+                output.get("messages") or []
+            )
+
             # Check on-disk authoritative status atomically BEFORE saving final completion!
             proposed_summary = {
                 "experiment_name": claimed_target.experiment_name,
@@ -1866,6 +1931,8 @@ class BackgroundResearchWorker:
                 "degraded_reason": output.get("degraded_reason"),
                 "evaluation_mode": claimed_target.evaluation_mode,
                 "parameters_pinned": claimed_target.pinned_params is not None,
+                "completed_agents": list(derived_completed_agents),
+                "agent_completion_details": dict(derived_completion_details),
                 "agent_execution_summary": output.get("agent_execution_summary"),
                 "evidence_validation_summary": output.get("evidence_validation_summary"),
                 "failure_categories": output.get("failure_categories", []),
@@ -1887,6 +1954,8 @@ class BackgroundResearchWorker:
                 j.finished_at_utc = finished_iso
                 j.current_stage = "completed"
                 j.current_agent = None
+                j.completed_agents = list(derived_completed_agents)
+                j.agent_completion_details = dict(derived_completion_details)
                 j.result_persisted = True
                 j.report_path = report_path_str
                 j.result_summary = proposed_summary
@@ -1980,11 +2049,28 @@ class BackgroundResearchWorker:
         except ExperimentDeadlineExceededError as dl_exc:
             finished_iso = datetime.now(timezone.utc).isoformat()
             grant_revocation_reason = "deadline_exceeded"
+            agent_name_to_role = {
+                "market-analyst-agent": "market_analyst",
+                "strategy-researcher-agent": "strategy_researcher",
+                "risk-analyst-agent": "risk_analyst",
+                "backtest-reviewer-agent": "backtest_reviewer",
+                "research-coordinator-agent": "research_coordinator",
+            }
+            interrupted_role = agent_name_to_role.get(str(last_agent or ""))
+            partial_details = {
+                role: (
+                    "completed_before_interrupt"
+                    if role in last_completed_agents
+                    else ("interrupted" if role == interrupted_role else "not_attempted")
+                )
+                for role in CANONICAL_AGENT_ROLES
+            }
             partial = {
                 "interrupted_by": "overall_wall_clock_deadline",
                 "last_stage": last_stage,
                 "last_agent": last_agent,
                 "completed_agents": list(last_completed_agents),
+                "agent_completion_details": partial_details,
                 "confirmed_requests_before_deadline": int(provider.budget.requests_used if provider else 0),
                 "confirmed_tokens_before_deadline": int(provider.budget.tokens_used if provider else 0),
             }
@@ -1994,6 +2080,8 @@ class BackgroundResearchWorker:
                 j.deadline_exceeded = True
                 j.retry_eligible = False
                 j.finished_at_utc = finished_iso
+                j.completed_agents = list(last_completed_agents)
+                j.agent_completion_details = dict(partial_details)
                 j.error_message = str(dl_exc)[:400]
                 j.partial_evidence = partial
 

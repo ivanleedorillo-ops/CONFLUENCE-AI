@@ -96,6 +96,58 @@ _NEGATED_BREAKOUT_MEAN_REV_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Financial unit & exposure integrity checks (V1.4.3A Phase A)
+_NEGATED_NUMERIC_CLAIM_RE = re.compile(
+    r"\b(?:not|never|rather\s+than|instead\s+of|!=|≠|unmodeled|not\s+modeled|distinct\s+from|without)\b",
+    re.IGNORECASE,
+)
+_COMMISSION_PER_LOT_RE = re.compile(
+    r"(?:commission(?:s)?\s+(?:of|is|at|=|:)?\s*\$?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:usd\s*)?(?:/|\bper\s+)(?:1(?:\.0+)?\s*)?lot\b"
+    r"|\$\s*([0-9]+(?:\.[0-9]+)?)\s*(?:/|\bper\s+)(?:1(?:\.0+)?\s*)?lot\s*(?:round[- ]?turn\s*)?commission\b"
+    r"|commission(?:s)?\s+of\s+\$\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*lot\b)",
+    re.IGNORECASE,
+)
+_COMMISSION_PER_POS_RE = re.compile(
+    r"commission(?:s)?\s+(?:of|is|at|=|:)?\s*\$?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:usd\s*)?(?:/|\bper\s+)(?:completed\s+)?(?:round[- ]?turn\s+)?(?:trade|position|0\.[0-9]+\s*[- ]?lots?)\b",
+    re.IGNORECASE,
+)
+_NOTIONAL_PCT_RE = re.compile(
+    r"(?:\b([0-9]+(?:\.[0-9]+)?)\s*%\s*(?:of\s+(?:initial\s+)?)?(?:equity\s+)?notional\b"
+    r"|\bnotional(?:\s+exposure)?\s+(?:of|is|at|=|:)\s*(?:~|≈)?\s*([0-9]+(?:\.[0-9]+)?)\s*%"
+    r"|\bexposure\s+(?:of|is|at|=|:)\s*(?:~|≈)?\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*(?:of\s+(?:initial\s+)?equity)?\b"
+    r"|\b([0-9]+(?:\.[0-9]+)?)\s*%\s+of\s+(?:initial\s+)?equity\s+(?:notional|exposure)\b)",
+    re.IGNORECASE,
+)
+_EXPOSURE_RATIO_RE = re.compile(
+    r"(?:\b(?:notional[- ]to[- ]equity(?:\s+ratio)?|notional\s+(?:exposure|leverage)|exposure\s+ratio|leverage\s+ratio|leverage)\s*(?:\(|of|is|at|=|:)?\s*(?:~|≈)?\s*([0-9]+(?:\.[0-9]+)?)\s*x\b"
+    r"|\b([0-9]+(?:\.[0-9]+)?)\s*x\s+(?:notional(?:\s+leverage|\s+exposure)?|exposure\s+ratio|notional[- ]to[- ]equity)\b)",
+    re.IGNORECASE,
+)
+_UNSUPPORTED_MARGIN_LEVERAGE_RE = re.compile(
+    r"(?:\b(?:1\s*:\s*[0-9]{2,4}|[0-9]{2,4}\s*:\s*1)\s*(?:broker\s+|account\s+|margin\s+)?leverage\b"
+    r"|\b(?:broker|account|margin)\s+leverage\s+(?:of|is|at|=|:)\s*(?:1\s*:\s*)?[0-9]+(?:\.[0-9]+)?\s*(?:x|:1)?\b"
+    r"|\b(?:required\s+margin|margin\s+requirement)\s+(?:of|is|at|=|:)\s*(?:\$\s*[0-9,]+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?\s*%)\b)",
+    re.IGNORECASE,
+)
+_WRONG_CURRENCY_AMOUNT_RE = re.compile(
+    r"(?:([€£¥])\s*[0-9][0-9,\.]*"
+    r"|\b(EUR|GBP|JPY|CHF|AUD|CAD)\s+[0-9][0-9,\.]*\s*(?:equity|notional|commission|spread|profit|loss|pnl|usd|/lot|per\s+lot|per\s+trade)\b"
+    r"|\b[0-9][0-9,\.]*\s*(EUR|GBP|JPY|CHF|AUD|CAD)\s*(?:equity|notional|commission|spread|profit|loss|pnl|/lot|per\s+lot|per\s+trade)\b)",
+    re.IGNORECASE,
+)
+_COMBINED_GAIN_CLAIM_RE = re.compile(
+    r"\b(?:combined|overall|full[- ]sample|train(?:ing)?\s*(?:\+|and)\s*val(?:idation)?)\b[^.?!;\n]{0,45}\b(?:gained\s+\$?[0-9][0-9,\.]*|profitable\s+overall|net\s+gain\s+of\s+\$?[0-9][0-9,\.]*|earned\s+\$?[0-9][0-9,\.]*)",
+    re.IGNORECASE,
+)
+_VAL_LOSS_CLAIM_RE = re.compile(
+    r"\b(?:validation|out[- ]of[- ]sample|oos)\b[^.?!;\n]{0,40}\b(?:lost\s+\$?[0-9][0-9,\.]*|net\s+loss\s+of\s+\$?[0-9][0-9,\.]*|was\s+unprofitable|negative\s+(?:net\s+)?(?:profit|return|pnl))",
+    re.IGNORECASE,
+)
+_VAL_GAIN_CLAIM_RE = re.compile(
+    r"\b(?:validation|out[- ]of[- ]sample|oos)\b[^.?!;\n]{0,40}\b(?:gained\s+\$?[0-9][0-9,\.]*|net\s+gain\s+of\s+\$?[0-9][0-9,\.]*|was\s+profitable|positive\s+(?:net\s+)?(?:profit|return|pnl))",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class EvidenceContradiction:
@@ -271,6 +323,71 @@ def build_spread_and_cost_context(
         "commission_per_lot_round_turn_usd": float(effective_cost.commission_per_lot_round_turn),
         "estimated_round_turn_commission_usd": round(rt_commission_usd, 4),
         "spread_disclosure": disclosure,
+    }
+
+
+def build_financial_exposure_facts(
+    *,
+    instrument: InstrumentSpec,
+    median_price: float,
+    initial_equity: float,
+    proposed_lots: float,
+    cost_model: CostModel | None = None,
+    hard_stop_loss_configured: bool = False,
+    max_drawdown_halt_pct: float | None = 30.0,
+    account_currency: str = "USD",
+) -> dict[str, Any]:
+    """Deterministically compute authoritative financial units, commission, notional, and exposure facts.
+
+    Explicitly separates:
+      - Commission per 1.00 lot round-turn vs. commission per actual positioned trade.
+      - Position size (lots), contract size (units/lot), and position notional (USD).
+      - Notional-to-equity exposure ratio (e.g., 1.12x) vs. exposure percentage (e.g., 112.00%).
+      - Exposure ratio vs. broker margin leverage (margin requirements are NOT modeled in V1).
+    """
+    effective_cost = cost_model or CostModel(
+        spread_mode="bar_spread",
+        slippage_points=instrument.default_slippage_points,
+        commission_per_lot_round_turn=instrument.commission_per_lot_round_turn,
+    )
+    eq = max(float(initial_equity), 1.0)
+    lots = float(proposed_lots)
+    notional_usd = abs(instrument.price_delta_to_usd(float(median_price), lots))
+    exposure_ratio = notional_usd / eq
+    exposure_pct = exposure_ratio * 100.0
+    comm_per_lot = float(effective_cost.commission_per_lot_round_turn)
+    comm_per_pos = comm_per_lot * lots
+    position_units = float(instrument.contract_size) * lots
+
+    disambiguation = (
+        f"Account currency is {account_currency}. Initial equity is ${eq:,.2f}. "
+        f"Position size is {lots:.2f} lots ({position_units:,.0f} units at contract size {instrument.contract_size:,.0f} units/lot). "
+        f"Commission is ${comm_per_lot:.2f} per 1.00 lot round-turn, which equals ${comm_per_pos:.2f} per completed "
+        f"{lots:.2f}-lot round-turn trade (do NOT write ${comm_per_pos:.2f}/lot). "
+        f"Position notional is ${notional_usd:,.2f}: notional-to-equity ratio is {exposure_ratio:.4f}x "
+        f"(~{exposure_ratio:.2f}x), which equals {exposure_pct:.2f}% of equity (do NOT scale as {exposure_ratio:.1f}%). "
+        "Notional-to-equity exposure is distinct from broker account margin leverage; margin requirements are not modeled."
+    )
+
+    return {
+        "account_currency": account_currency,
+        "symbol": instrument.symbol,
+        "initial_equity_usd": round(eq, 2),
+        "position_size_lots": round(lots, 4),
+        "contract_size_units_per_lot": float(instrument.contract_size),
+        "position_units": round(position_units, 4),
+        "median_price": round(float(median_price), instrument.digits),
+        "position_notional_usd": round(notional_usd, 2),
+        "notional_to_equity_ratio": round(exposure_ratio, 6),
+        "notional_to_equity_ratio_display": round(exposure_ratio, 2),
+        "notional_exposure_pct_of_equity": round(exposure_pct, 4),
+        "commission_per_lot_round_turn_usd": round(comm_per_lot, 4),
+        "commission_per_position_round_turn_usd": round(comm_per_pos, 4),
+        "broker_margin_leverage_configured": None,
+        "margin_requirement_mode": "not_modeled_unlevered_equity_check",
+        "hard_stop_loss_configured": bool(hard_stop_loss_configured),
+        "max_drawdown_halt_pct": max_drawdown_halt_pct,
+        "unit_disambiguation_note": disambiguation,
     }
 
 
@@ -490,6 +607,241 @@ class DeterministicEvidenceGuard:
                     ),
                 )
             )
+
+    @staticmethod
+    def _check_financial_unit_and_exposure_integrity(
+        text_blob: str,
+        financial_facts: dict[str, Any],
+        contradictions: list[EvidenceContradiction],
+    ) -> None:
+        """Audit AI claims about commission units, exposure ratio vs %, decimal scaling, margin leverage, and currency."""
+        comm_per_lot = float(financial_facts.get("commission_per_lot_round_turn_usd", 0.0))
+        comm_per_pos = float(financial_facts.get("commission_per_position_round_turn_usd", 0.0))
+        lots = float(financial_facts.get("position_size_lots", 0.10))
+        exp_ratio = float(financial_facts.get("notional_to_equity_ratio", 0.0))
+        exp_pct = float(financial_facts.get("notional_exposure_pct_of_equity", 0.0))
+        acct_ccy = str(financial_facts.get("account_currency", "USD")).upper()
+        broker_margin = financial_facts.get("broker_margin_leverage_configured")
+
+        def _is_negated(match: re.Match[str]) -> bool:
+            prefix = text_blob[max(0, match.start() - 36) : match.start()]
+            return bool(_NEGATED_NUMERIC_CLAIM_RE.search(prefix))
+
+        # 1. Commission per lot vs per position check
+        if comm_per_lot > 0:
+            tol_lot = max(0.05, 0.05 * comm_per_lot)
+            for match in _COMMISSION_PER_LOT_RE.finditer(text_blob):
+                if _is_negated(match):
+                    continue
+                raw_num = next((g for g in match.groups() if g is not None), None)
+                if raw_num is None:
+                    continue
+                obs = float(raw_num)
+                if abs(obs - comm_per_lot) > tol_lot:
+                    contradictions.append(
+                        EvidenceContradiction(
+                            rule_id="COMMISSION_PER_LOT_VS_POSITION_CONFLATED",
+                            severity="error",
+                            field="assumption_challenges",
+                            expected_fact=(
+                                f"commission_per_lot_round_turn_usd=${comm_per_lot:.2f}/lot "
+                                f"(commission_per_position=${comm_per_pos:.2f} at {lots:.2f} lots)"
+                            ),
+                            observed_claim=match.group(0).strip(),
+                            message=(
+                                f"Commission unit contradiction: observed '{match.group(0).strip()}' "
+                                f"but authoritative rate is ${comm_per_lot:.2f} per 1.00 lot round-turn "
+                                f"(${comm_per_pos:.2f} per {lots:.2f}-lot position)."
+                            ),
+                        )
+                    )
+                    break
+
+        if comm_per_pos > 0:
+            tol_pos = max(0.05, 0.05 * comm_per_pos)
+            for match in _COMMISSION_PER_POS_RE.finditer(text_blob):
+                if _is_negated(match):
+                    continue
+                obs = float(match.group(1))
+                if abs(obs - comm_per_pos) > tol_pos:
+                    contradictions.append(
+                        EvidenceContradiction(
+                            rule_id="COMMISSION_PER_LOT_VS_POSITION_CONFLATED",
+                            severity="error",
+                            field="assumption_challenges",
+                            expected_fact=(
+                                f"commission_per_position_round_turn_usd=${comm_per_pos:.2f} at {lots:.2f} lots "
+                                f"(commission_per_lot=${comm_per_lot:.2f}/lot)"
+                            ),
+                            observed_claim=match.group(0).strip(),
+                            message=(
+                                f"Per-position commission contradiction: observed '{match.group(0).strip()}' "
+                                f"but authoritative per-trade commission at {lots:.2f} lots is ${comm_per_pos:.2f}."
+                            ),
+                        )
+                    )
+                    break
+
+        # 2. Notional exposure percentage & decimal-scaling check (catches 1.1% vs 112.0%)
+        if exp_pct > 0:
+            tol_pct = max(2.0, 0.05 * exp_pct)
+            for match in _NOTIONAL_PCT_RE.finditer(text_blob):
+                if _is_negated(match):
+                    continue
+                raw_num = next((g for g in match.groups() if g is not None), None)
+                if raw_num is None:
+                    continue
+                obs_pct = float(raw_num)
+                if abs(obs_pct - exp_pct) > tol_pct:
+                    contradictions.append(
+                        EvidenceContradiction(
+                            rule_id="EXPOSURE_PERCENTAGE_SCALING_ERROR",
+                            severity="error",
+                            field="summary",
+                            expected_fact=(
+                                f"notional_exposure_pct_of_equity={exp_pct:.2f}% "
+                                f"(notional_to_equity_ratio={exp_ratio:.2f}x)"
+                            ),
+                            observed_claim=match.group(0).strip(),
+                            message=(
+                                f"Exposure percentage contradiction: observed '{match.group(0).strip()}' "
+                                f"but authoritative notional exposure is {exp_pct:.2f}% of equity "
+                                f"({exp_ratio:.2f}x notional-to-equity ratio)."
+                            ),
+                        )
+                    )
+                    break
+
+        # 3. Notional-to-equity ratio scaling check (catches 112x vs 1.12x)
+        if exp_ratio > 0:
+            tol_ratio = max(0.05, 0.05 * exp_ratio)
+            for match in _EXPOSURE_RATIO_RE.finditer(text_blob):
+                if _is_negated(match):
+                    continue
+                raw_num = next((g for g in match.groups() if g is not None), None)
+                if raw_num is None:
+                    continue
+                obs_ratio = float(raw_num)
+                if abs(obs_ratio - exp_ratio) > tol_ratio:
+                    contradictions.append(
+                        EvidenceContradiction(
+                            rule_id="EXPOSURE_RATIO_SCALING_ERROR",
+                            severity="error",
+                            field="summary",
+                            expected_fact=(
+                                f"notional_to_equity_ratio={exp_ratio:.2f}x "
+                                f"({exp_pct:.2f}% of initial equity)"
+                            ),
+                            observed_claim=match.group(0).strip(),
+                            message=(
+                                f"Exposure ratio contradiction: observed '{match.group(0).strip()}' "
+                                f"but authoritative notional-to-equity ratio is {exp_ratio:.2f}x ({exp_pct:.2f}% of equity)."
+                            ),
+                        )
+                    )
+                    break
+
+        # 4. Unsupported broker margin / leverage claims when margin is not modeled
+        if broker_margin is None:
+            for match in _UNSUPPORTED_MARGIN_LEVERAGE_RE.finditer(text_blob):
+                if _is_negated(match):
+                    continue
+                contradictions.append(
+                    EvidenceContradiction(
+                        rule_id="UNSUPPORTED_MARGIN_OR_LEVERAGE_CLAIM",
+                        severity="error",
+                        field="summary",
+                        expected_fact=(
+                            f"margin_requirement_mode={financial_facts.get('margin_requirement_mode')}; "
+                            f"broker_margin_leverage_configured=None (notional exposure is {exp_ratio:.2f}x)."
+                        ),
+                        observed_claim=match.group(0).strip(),
+                        message=(
+                            f"Unsupported margin/leverage claim '{match.group(0).strip()}': broker margin leverage "
+                            f"and margin requirements are not modeled; distinguish notional exposure ({exp_ratio:.2f}x) "
+                            "from broker account leverage."
+                        ),
+                    )
+                )
+                break
+
+        # 5. Incorrect currency units when account currency is USD
+        if acct_ccy == "USD":
+            for match in _WRONG_CURRENCY_AMOUNT_RE.finditer(text_blob):
+                if _is_negated(match):
+                    continue
+                contradictions.append(
+                    EvidenceContradiction(
+                        rule_id="INCORRECT_CURRENCY_UNIT",
+                        severity="error",
+                        field="summary",
+                        expected_fact="account_currency=USD (all equity, notional, commission, and P&L values are in USD).",
+                        observed_claim=match.group(0).strip(),
+                        message=(
+                            f"Currency unit contradiction: observed '{match.group(0).strip()}' "
+                            "but authoritative account and simulation currency is USD."
+                        ),
+                    )
+                )
+                break
+
+    @staticmethod
+    def _check_financial_outcome_signs(
+        text_blob: str,
+        backtest_facts: dict[str, Any],
+        field_name: str,
+        contradictions: list[EvidenceContradiction],
+    ) -> None:
+        """Detect explicit signed P&L contradictions across combined/full vs validation/OOS scopes."""
+        full_net = backtest_facts.get("full_net_profit")
+        oos_net = backtest_facts.get("out_of_sample_net_profit")
+
+        if isinstance(full_net, (int, float)) and float(full_net) < -1e-9:
+            if _has_unnegated_pattern(text_blob, _COMBINED_GAIN_CLAIM_RE, _NEGATED_PROFIT_RE):
+                contradictions.append(
+                    EvidenceContradiction(
+                        rule_id="FINANCIAL_OUTCOME_SIGN_CONTRADICTION",
+                        severity="error",
+                        field=field_name,
+                        expected_fact=f"full_net_profit={float(full_net):.2f} USD (unprofitable)",
+                        observed_claim="Claimed combined/overall simulation gained money or was profitable overall.",
+                        message=(
+                            f"Signed outcome contradiction: combined/overall simulation lost "
+                            f"${abs(float(full_net)):.2f} ({float(full_net):.2f} USD)."
+                        ),
+                    )
+                )
+
+        if isinstance(oos_net, (int, float)):
+            oos_val = float(oos_net)
+            if oos_val > 1e-9 and _has_unnegated_pattern(text_blob, _VAL_LOSS_CLAIM_RE, _NEGATED_NUMERIC_CLAIM_RE):
+                contradictions.append(
+                    EvidenceContradiction(
+                        rule_id="FINANCIAL_OUTCOME_SIGN_CONTRADICTION",
+                        severity="error",
+                        field=field_name,
+                        expected_fact=f"out_of_sample_net_profit=+{oos_val:.2f} USD (positive)",
+                        observed_claim="Described positive validation/OOS result as a loss or negative return.",
+                        message=(
+                            f"Signed outcome contradiction: validation/OOS simulation gained "
+                            f"+${oos_val:.2f}, not a loss."
+                        ),
+                    )
+                )
+            elif oos_val < -1e-9 and _has_unnegated_pattern(text_blob, _VAL_GAIN_CLAIM_RE, _NEGATED_PROFIT_RE):
+                contradictions.append(
+                    EvidenceContradiction(
+                        rule_id="FINANCIAL_OUTCOME_SIGN_CONTRADICTION",
+                        severity="error",
+                        field=field_name,
+                        expected_fact=f"out_of_sample_net_profit={oos_val:.2f} USD (negative)",
+                        observed_claim="Described negative validation/OOS result as a gain or positive profit.",
+                        message=(
+                            f"Signed outcome contradiction: validation/OOS simulation lost "
+                            f"${abs(oos_val):.2f} ({oos_val:.2f} USD), not a gain."
+                        ),
+                    )
+                )
 
     @classmethod
     def validate_market_analyst(
@@ -717,6 +1069,12 @@ class DeterministicEvidenceGuard:
                 )
             )
 
+        cls._check_financial_outcome_signs(
+            " ".join([summary_text] + [str(f) for f in (payload.get("findings") or [])]),
+            backtest_facts,
+            "summary",
+            contradictions,
+        )
         cls._check_universal_epistemic_rules(summary_text, contradictions)
 
         if not payload.get("evidence_references"):
@@ -744,17 +1102,40 @@ class DeterministicEvidenceGuard:
         backtest_facts: dict[str, Any] | None = None,
         spread_context: dict[str, Any] | None = None,
         market_facts: dict[str, Any] | None = None,
+        financial_facts: dict[str, Any] | None = None,
     ) -> EvidenceValidationReport:
         contradictions: list[EvidenceContradiction] = []
         warnings: list[str] = []
         checked = ["epistemic_rules"]
 
-        summary_text = " ".join(
+        text_parts: list[str] = [
             str(payload.get(k, ""))
-            for k in ("summary", "rationale", "entry_rule", "next_bounded_experiment")
+            for k in ("summary", "rationale", "entry_rule", "exit_rule", "next_bounded_experiment")
             if payload.get(k)
-        )
+        ]
+        for list_key in ("assumption_challenges", "findings", "disagreements", "evidence_references"):
+            val = payload.get(list_key)
+            if isinstance(val, list):
+                text_parts.extend(str(item) for item in val if item)
+        summary_text = " ".join(text_parts)
         cls._check_universal_epistemic_rules(summary_text, contradictions)
+
+        if isinstance(financial_facts, dict):
+            checked.extend(
+                [
+                    "commission_per_lot_round_turn_usd",
+                    "commission_per_position_round_turn_usd",
+                    "notional_to_equity_ratio",
+                    "notional_exposure_pct_of_equity",
+                    "margin_requirement_mode",
+                    "account_currency",
+                ]
+            )
+            cls._check_financial_unit_and_exposure_integrity(
+                summary_text,
+                financial_facts,
+                contradictions,
+            )
 
         if isinstance(spread_context, dict):
             checked.append("spread_interpretation")
@@ -787,7 +1168,8 @@ class DeterministicEvidenceGuard:
                 )
 
         if backtest_facts is not None:
-            checked.extend(["out_of_sample_net_profit", "anti_leakage_passed", "risk_halted"])
+            checked.extend(["full_net_profit", "out_of_sample_net_profit", "anti_leakage_passed", "risk_halted"])
+            cls._check_financial_outcome_signs(summary_text, backtest_facts, "summary", contradictions)
             oos_net = float(backtest_facts["out_of_sample_net_profit"])
             if oos_net <= 0.0 and _has_unnegated_pattern(summary_text, _PROFITABLE_OOS_CLAIM_RE, _NEGATED_PROFIT_RE):
                 contradictions.append(
