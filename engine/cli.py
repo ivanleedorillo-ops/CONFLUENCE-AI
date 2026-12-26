@@ -24,6 +24,7 @@ from agents.providers.nvidia_nim import (
     DEFAULT_EXPERIMENT_DEADLINE_SECONDS,
     SUPPORTED_NVIDIA_MODELS,
     VALID_REASONING_MODES,
+    ExperimentDeadlineExceededError,
     NvidiaNimConfig,
     NvidiaNimProvider,
     default_research_timeout_seconds,
@@ -182,6 +183,20 @@ def main(argv: list[str] | None = None) -> int:
     wt.add_argument("--grant-id", default=None, help="Explicit single-job external authorization grant ID (external jobs only).")
     wt.add_argument("--heartbeat-seconds", type=float, default=5.0)
     sub.add_parser("worker-grant-status", help="Inspect single-job external authorization grant status (read-only).")
+    wig = sub.add_parser(
+        "worker-issue-grant",
+        help="Explicitly issue one non-reusable single-job external NVIDIA grant bound to a queued job's exact config.",
+    )
+    wig.add_argument("--job-id", required=True, help="Exact queued job UUID to authorize.")
+    wig.add_argument(
+        "--confirm-single-job-external",
+        action="store_true",
+        help="Required explicit operator confirmation flag for single-job external authorization.",
+    )
+    wig.add_argument("--config-fingerprint", default=None, help="Optional expected immutable SHA-256 config fingerprint.")
+    wig.add_argument("--max-requests", type=int, default=5)
+    wig.add_argument("--max-tokens", type=int, default=12000)
+    wig.add_argument("--ttl-seconds", type=int, default=900, help="Finite grant TTL in seconds [60..3600].")
     sub.add_parser("worker-reconcile-budget", help="Idempotently reconcile same-day NVIDIA telemetry with SharedBudgetLedger.")
     sub.add_parser("market-library-report", help="Inspect Historical Market Library coverage and period overlaps (read-only).")
     sub.add_parser("research-proposals", help="Inspect structured research registry summary and pending follow-up proposals.")
@@ -416,6 +431,16 @@ def main(argv: list[str] | None = None) -> int:
                 requests_already_reconciled_per_call=(args.provider == "nvidia_nim"),
             )
             reservation_id = None
+        except ExperimentDeadlineExceededError as exc:
+            ledger.commit_job_outcome(
+                reservation_id=reservation_id,
+                succeeded=False,
+                actual_requests=int(nim.budget.requests_used),
+                actual_tokens=int(nim.budget.tokens_used),
+                requests_already_reconciled_per_call=(args.provider == "nvidia_nim"),
+                record_failure_streak=False,
+            )
+            return _emit({"ok": False, "deadline_exceeded": True, "error": str(exc)}, exit_code=1)
         except ValueError as exc:
             ledger.commit_job_outcome(
                 reservation_id=reservation_id,
@@ -523,6 +548,48 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "worker-grant-status":
         store = ExternalGrantStore(storage)
         return _emit({"ok": True, "external_authorization": store.snapshot()})
+
+    if args.command == "worker-issue-grant":
+        if not args.confirm_single_job_external:
+            return _emit(
+                {
+                    "ok": False,
+                    "error": "Refusing to issue external grant without explicit --confirm-single-job-external flag.",
+                },
+                exit_code=1,
+            )
+        worker = BackgroundResearchWorker(storage)
+        try:
+            grant = worker.issue_single_job_external_grant(
+                args.job_id,
+                ttl_seconds=args.ttl_seconds,
+                expected_config_fingerprint=args.config_fingerprint,
+                max_requests=args.max_requests,
+                max_tokens=args.max_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+        return _emit(
+            {
+                "ok": True,
+                "grant": {
+                    "grant_id": grant.grant_id,
+                    "authorized_job_id": grant.authorized_job_id,
+                    "config_fingerprint": grant.config_fingerprint,
+                    "authorized_provider": grant.authorized_provider,
+                    "authorized_model": grant.authorized_model,
+                    "authorized_dataset_id": grant.authorized_dataset_id,
+                    "authorized_dataset_sha256": grant.authorized_dataset_sha256,
+                    "authorized_strategy": grant.authorized_strategy,
+                    "authorized_params": grant.authorized_params,
+                    "max_requests": grant.max_requests,
+                    "max_tokens": grant.max_tokens,
+                    "issued_at_utc": grant.issued_at_utc,
+                    "expires_at_utc": grant.expires_at_utc,
+                    "status": grant.status,
+                },
+            }
+        )
 
     if args.command == "worker-reconcile-budget":
         ledger = SharedBudgetLedger(storage)

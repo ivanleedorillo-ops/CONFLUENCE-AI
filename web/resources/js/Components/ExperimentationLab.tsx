@@ -97,6 +97,9 @@ export interface LabAndWorkerState {
         nvidia_nim?: ProviderComparisonBucket;
     } | null;
     worker: {
+        queue_healthy?: boolean;
+        queue_corrupted?: boolean;
+        queue_error?: string | null;
         state: {
             enabled: boolean;
             status: string;
@@ -187,6 +190,14 @@ export interface LabAndWorkerState {
             evaluation_mode?: string;
             current_stage?: string | null;
             status: string;
+            deadline_exceeded?: boolean;
+            execution_owner_id?: string | null;
+            execution_generation?: number;
+            late_arrival_audit?: Array<{
+                event: string;
+                authoritative_terminal_status: string;
+                recorded_at_utc: string;
+            }>;
             error_message: string | null;
             created_at_utc: string;
         }>;
@@ -230,6 +241,22 @@ export interface LabAndWorkerState {
                 reserved_tokens: number;
                 unresolved_reason?: string;
                 unresolved_at_utc?: string;
+            }>;
+            reconciled_requests_count?: number;
+            late_reconciliations_count?: number;
+            late_reconciliations?: Array<{
+                request_id: string;
+                job_id: string;
+                day_utc: string;
+                confirmed_tokens: number;
+                released_unused_tokens: number;
+                reconciled_at_utc: string;
+            }>;
+            integrity_warnings?: Array<{
+                type: string;
+                request_id?: string;
+                message?: string;
+                recorded_at_utc?: string;
             }>;
             budget_violations?: Array<Record<string, unknown>>;
             accounting?: {
@@ -326,6 +353,8 @@ interface AgentMessageRecord {
     requested_model?: string;
     model_used: string;
     execution_outcome?: 'real_nvidia' | 'local_deterministic' | 'deterministic_fallback' | 'no_usable_output';
+    request_id?: string | null;
+    external_request_state?: string;
     finish_reason?: string | null;
     schema_validation_passed?: boolean;
     evidence_validation?: EvidenceValidationRecord | null;
@@ -1181,6 +1210,15 @@ export function ExperimentationLab({
                                                     <span className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${providerBadge(m.provider_mode, m.used_fallback, m.execution_outcome)}`}>
                                                         {outcomeBadgeLabel(m)}
                                                     </span>
+                                                    {m.request_id ? (
+                                                        <span className="rounded border border-cyan-900 bg-slate-950 px-1.5 py-0.5 text-[10px] font-mono text-cyan-300">
+                                                            {m.request_id}
+                                                        </span>
+                                                    ) : m.external_request_state && m.external_request_state !== 'not_attempted' ? (
+                                                        <span className="rounded border border-amber-900 bg-slate-950 px-1.5 py-0.5 text-[10px] font-mono text-amber-300">
+                                                            {m.external_request_state}
+                                                        </span>
+                                                    ) : null}
                                                     {m.finish_reason && (
                                                         <span
                                                             className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${

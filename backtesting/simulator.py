@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -88,7 +88,11 @@ class DeterministicBacktester:
         df: pd.DataFrame,
         config: BacktestConfig,
         strategy: StrategyBase | None = None,
+        *,
+        deadline_check: Callable[[], None] | None = None,
     ) -> BacktestResult:
+        if deadline_check is not None:
+            deadline_check()
         config.validate()
         if df is None or len(df) < 2:
             raise ValueError("Backtest requires at least 2 validated OHLCV bars.")
@@ -254,6 +258,8 @@ class DeterministicBacktester:
 
         n_bars = len(work)
         for i in range(n_bars):
+            if deadline_check is not None and (i & 63) == 0:
+                deadline_check()
             spread_pts = self._effective_spread_points(spreads[i], config, spec)
             spread_price = spread_pts * spec.point
 

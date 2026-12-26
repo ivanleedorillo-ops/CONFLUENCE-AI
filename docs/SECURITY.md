@@ -28,17 +28,24 @@
    - `worker.lock` records `(owner_id, worker_id, hostname, pid, process_create_time, job_id, acquired_at_utc, heartbeat_utc)`.
    - Uses Win32 `OpenProcess` + `GetExitCodeProcess` + `GetProcessTimes` exact 100ns process creation timestamps to distinguish `alive`, `dead`, `pid_reused`, and `unverifiable`. Fails CLOSED when process identity is `alive` or `unverifiable`.
    - Independent daemon `LockHeartbeatThread` refreshes heartbeats during slow 120s HTTP calls; only the current `owner_id` may refresh or release the lock.
-3. **Deadlock-Free Lock Acquisition Hierarchy**:
-   - **Level 1**: `checkpoints/worker.lock` (`WorkerLockManager`)
-   - **Level 2**: `checkpoints/.shared_budget.lock` (`SharedBudgetLedger` — global `max_concurrent_experiments = 1` across manual Lab, background worker, CLI, and Laravel queue jobs)
-   - **Level 3**: `checkpoints/.external_grant.lock` (`ExternalGrantStore`)
-4. **Crash-Safe Budget Accounting & Fail-Closed Ledger (`agents/budget_ledger.py`)**:
+3. **Deadlock-Free 4-Level Lock Acquisition Hierarchy (V1.4.1b)**:
+   - **Level 1**: `checkpoints/worker.lock` (`WorkerLockManager` — active-process-safe worker ownership)
+   - **Level 2**: `checkpoints/.worker_queue.lock` (`BackgroundResearchWorker` — atomic cross-process read-modify-write queue transactions; never held across HTTP calls or backtests; corrupted queue JSON fails closed via `CorruptedWorkerQueueError`)
+   - **Level 3**: `checkpoints/.shared_budget.lock` (`SharedBudgetLedger` — global `max_concurrent_experiments = 1` across manual Lab, background worker, CLI, and Laravel queue jobs)
+   - **Level 4**: `checkpoints/.external_grant.lock` (`ExternalGrantStore` — single-job scoped external grant persistence)
+4. **Crash-Safe Budget Accounting & Late-Response Reconciliation (`agents/budget_ledger.py`)**:
    - Persists per-request `request_id` BEFORE HTTP dispatch; moves interrupted/timed-out calls into `unresolved_requests` (never assumed 0 tokens, never auto-released, never auto-retried).
+   - `reconcile_external_request()` reconciles authoritative provider responses from both `in_flight_requests` and `unresolved_requests`, preserves originating UTC day across midnight rollover, deduplicates identical replays, logs `integrity_warnings` on conflicting duplicates or overshoots, rejects unknown request IDs, and keeps missing/invalid usage unresolved.
    - Reconciles `logs/nim_usage_telemetry.json` idempotently once per UTC day without modifying original telemetry files or double-counting.
    - Corrupted ledger JSON raises `CorruptedBudgetLedgerError` and blocks all new external execution until resolved.
-5. **Laravel Subprocess Timeout Hierarchy & Scoped Credential Isolation**:
+5. **Authoritative Job-State Machine, Execution Fencing & Wall-Clock Deadline (V1.4.1b)**:
+   - Terminal job states (`completed`, `completed_degraded`, `failed`, `cancelled`, `interrupted`, `budget_exhausted`) are authoritative and immutable to ordinary worker callbacks; late-arriving results are audited in `late_arrival_audit` without overwriting terminal states, promoting cancelled jobs to `ResearchRegistryStore`, reactivating grants, or enqueueing follow-up proposals.
+   - Worker execution mutations require matching `(execution_owner_id, execution_generation)` fencing (`StaleWorkerFencingError`).
+   - Overall monotonic wall-clock deadline (`660s`) is enforced before/after every agent, per chunk during HTTP response streaming (`client.stream`), cooperatively inside `DeterministicBacktester.run()`, and before review/coordination/registry/proposal stages while preserving essential accounting, grant revocation, and lock cleanup.
+   - Explicit operator CLI `worker-issue-grant` requires `--job-id`, `--confirm-single-job-external`, finite `--ttl-seconds`, healthy ledger, free concurrency slot, and inactive emergency stop.
+6. **Laravel Subprocess Timeout Hierarchy & Scoped Credential Isolation**:
    - Strict ordering: `120s` NVIDIA request < `660s` job deadline < `720s` Laravel subprocess < `780s` Laravel queued job (`RunLabExperimentJob`, `RunBackgroundWorkerTickJob`, `$tries = 1`) < `900s` database queue `retry_after`.
    - `NVIDIA_NIM_API_KEY` is forwarded to `worker-tick` ONLY when `hasValidSingleJobGrant()` confirms an active, unexpired, unstarted grant and non-stopped, healthy budget ledger; local ticks, status, recovery, enqueue, and control calls NEVER receive `NVIDIA_NIM_API_KEY`.
-6. **Emergency-Stop Semantics**:
+7. **Emergency-Stop Semantics**:
    - Blocks new external requests/jobs, revokes all active grants, pauses queued jobs, preserves confirmed spend, and moves in-flight requests to `unresolved_requests`.
    - Clearing emergency stop NEVER reactivates revoked grants, NEVER resets daily usage, NEVER erases unresolved spend, and NEVER resumes interrupted NVIDIA jobs.

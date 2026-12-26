@@ -57,12 +57,15 @@ export function BackgroundResearchControlCenter({
     const accounting = budget?.accounting;
     const globalConc = budget?.global_concurrency;
     const unresolvedReqs = budget?.unresolved_requests ?? [];
+    const lateReconciliations = budget?.late_reconciliations ?? [];
+    const integrityWarnings = budget?.integrity_warnings ?? [];
     const memGrowth = worker.memory_growth;
     const failureCats = worker.failure_categories ?? {};
     const recentFindings = worker.recent_findings ?? [];
     const recentProposals = worker.recent_proposals ?? [];
     const holdoutWarnings = worker.holdout_integrity_warnings ?? [];
     const ledgerCorrupted = Boolean(budget?.corrupted);
+    const queueCorrupted = Boolean(worker.queue_corrupted);
     const emergencyActive = Boolean(wState.emergency_stop || budget?.emergency_stop);
     const interruptedCount = worker.counts_by_status?.interrupted ?? wState.interrupted_job_count ?? 0;
 
@@ -176,10 +179,15 @@ export function BackgroundResearchControlCenter({
                 </div>
             </div>
 
-            {ledgerCorrupted && (
-                <div className="rounded-xl border border-rose-600 bg-rose-950/80 p-4 text-xs text-rose-100">
-                    <div className="font-semibold uppercase tracking-wide">Fail-Closed Budget Ledger Alert</div>
-                    <p className="mt-1">{budget?.error ?? 'Shared budget ledger is unreadable; all external execution is blocked until resolved.'}</p>
+            {(ledgerCorrupted || queueCorrupted) && (
+                <div className="rounded-xl border border-rose-600 bg-rose-950/80 p-4 text-xs text-rose-100 space-y-1">
+                    <div className="font-semibold uppercase tracking-wide">Fail-Closed Integrity Alert</div>
+                    {ledgerCorrupted && (
+                        <p>{budget?.error ?? 'Shared budget ledger is unreadable; all external execution is blocked until resolved.'}</p>
+                    )}
+                    {queueCorrupted && (
+                        <p>{worker.queue_error ?? 'Worker queue file is unreadable; queue mutations fail closed until resolved.'}</p>
+                    )}
                 </div>
             )}
 
@@ -442,10 +450,22 @@ export function BackgroundResearchControlCenter({
                                     tok
                                 </span>
                             </div>
+                            <div className="flex justify-between">
+                                <span className="text-slate-400">Reconciled Late Responses</span>
+                                <span className={lateReconciliations.length > 0 ? 'text-amber-300' : 'text-slate-400'}>
+                                    {budget?.late_reconciliations_count ?? lateReconciliations.length}
+                                </span>
+                            </div>
                             {(accounting?.budget_violation_count ?? 0) > 0 && (
                                 <div className="flex justify-between text-rose-300">
                                     <span>Budget Violations</span>
                                     <span>{accounting?.budget_violation_count}</span>
+                                </div>
+                            )}
+                            {integrityWarnings.length > 0 && (
+                                <div className="flex justify-between text-rose-300">
+                                    <span>Accounting Integrity Warnings</span>
+                                    <span>{integrityWarnings.length}</span>
                                 </div>
                             )}
                         </div>
@@ -482,6 +502,18 @@ export function BackgroundResearchControlCenter({
                             {unresolvedReqs.slice(0, 3).map((u) => (
                                 <div key={u.request_id}>
                                     {u.request_id} · job={u.job_id} · {u.reserved_tokens} tok ({u.unresolved_reason ?? 'interrupted'})
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                    {lateReconciliations.length > 0 && (
+                        <div className="pt-2 border-t border-amber-900/60 text-[10px] text-amber-200 space-y-1">
+                            <div className="font-semibold uppercase">
+                                Late Responses Reconciled ({lateReconciliations.length}) · Accounting Finalized Separately
+                            </div>
+                            {lateReconciliations.slice(0, 3).map((lr) => (
+                                <div key={lr.request_id}>
+                                    {lr.request_id} · job={lr.job_id} · {lr.confirmed_tokens} tok confirmed ({lr.released_unused_tokens} unused released)
                                 </div>
                             ))}
                         </div>
@@ -600,6 +632,9 @@ export function BackgroundResearchControlCenter({
                                     <div className="space-y-0.5">
                                         <div className="font-mono font-semibold text-slate-100">
                                             {j.job_id} · {j.symbol} {j.timeframe} · {j.strategy_override ?? 'auto'}
+                                            {j.execution_generation ? (
+                                                <span className="ml-1.5 text-[10px] text-slate-500">gen={j.execution_generation}</span>
+                                            ) : null}
                                         </div>
                                         <div className="text-[11px] text-slate-400">
                                             provider={j.requested_provider} · mode={j.evaluation_mode ?? 'research_60_20_20'} ·{' '}
@@ -608,8 +643,18 @@ export function BackgroundResearchControlCenter({
                                         {j.error_message && (
                                             <div className="text-[11px] text-amber-300">{j.error_message}</div>
                                         )}
+                                        {j.late_arrival_audit && j.late_arrival_audit.length > 0 && (
+                                            <div className="text-[10px] font-mono text-cyan-300">
+                                                Late response received after terminal [{j.status}] · job state preserved ({j.late_arrival_audit.length} audit note(s))
+                                            </div>
+                                        )}
                                     </div>
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        {j.deadline_exceeded && (
+                                            <span className="rounded-full border border-rose-700 bg-rose-950 px-2 py-0.5 text-[10px] font-mono uppercase text-rose-200">
+                                                DEADLINE EXCEEDED
+                                            </span>
+                                        )}
                                         <span
                                             className={`rounded-full border px-2 py-0.5 text-[10px] font-mono uppercase ${jobStatusBadge(
                                                 j.status

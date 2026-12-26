@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -27,7 +28,7 @@ from agents.evidence_guard import (
     build_spread_and_cost_context,
 )
 from agents.memory import ResearchMemoryStore
-from agents.providers.nvidia_nim import NvidiaNimProvider
+from agents.providers.nvidia_nim import ExperimentDeadlineExceededError, NvidiaNimProvider
 from agents.research_registry import ResearchRegistryStore
 from agents.schemas import (
     AgentMessage,
@@ -328,6 +329,8 @@ class MarketAnalystAgent:
             requested_model=outcome.requested_model,
             model_used=outcome.model_used,
             execution_outcome=outcome.execution_outcome,
+            request_id=outcome.request_id,
+            external_request_state=outcome.external_request_state,
             finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
             evidence_validation=ev_report.to_dict(),
@@ -514,6 +517,8 @@ class StrategyResearcherAgent:
             requested_model=outcome.requested_model,
             model_used=outcome.model_used,
             execution_outcome=outcome.execution_outcome,
+            request_id=outcome.request_id,
+            external_request_state=outcome.external_request_state,
             finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
             evidence_validation=ev_report.to_dict(),
@@ -730,6 +735,8 @@ class RiskAnalystAgent:
             requested_model=outcome.requested_model,
             model_used=outcome.model_used,
             execution_outcome=outcome.execution_outcome,
+            request_id=outcome.request_id,
+            external_request_state=outcome.external_request_state,
             finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
             evidence_validation=ev_report.to_dict(),
@@ -1007,6 +1014,8 @@ class BacktestReviewerAgent:
             requested_model=outcome.requested_model,
             model_used=outcome.model_used,
             execution_outcome=outcome.execution_outcome,
+            request_id=outcome.request_id,
+            external_request_state=outcome.external_request_state,
             finish_reason=outcome.finish_reason,
             schema_validation_passed=outcome.schema_validation_passed,
             evidence_validation=ev_report.to_dict(),
@@ -1089,10 +1098,17 @@ class ResearchCoordinatorAgent:
                 raise ValueError("Parameter pinning (--pin-params-b64) requires an explicit approved --strategy-override.")
             validated_pinned_params = validate_pinned_strategy_params(strategy_override, pinned_params)
 
-        if experiment_deadline_seconds is not None:
-            self.nim_provider.set_experiment_deadline(experiment_deadline_seconds)
+        effective_cycle_deadline: float | None = None
+        if experiment_deadline_seconds is not None and float(experiment_deadline_seconds) > 0:
+            effective_cycle_deadline = float(experiment_deadline_seconds)
+            self.nim_provider.set_experiment_deadline(effective_cycle_deadline)
         elif requested_provider == "nvidia_nim" and self.nim_provider.config.experiment_deadline_seconds is not None:
-            self.nim_provider.set_experiment_deadline(self.nim_provider.config.experiment_deadline_seconds)
+            effective_cycle_deadline = float(self.nim_provider.config.experiment_deadline_seconds)
+            self.nim_provider.set_experiment_deadline(effective_cycle_deadline)
+
+        cycle_deadline_monotonic: float | None = (
+            time.monotonic() + effective_cycle_deadline if effective_cycle_deadline is not None else None
+        )
 
         spec = get_instrument_spec(symbol)
         data_start_utc = pd.Timestamp(df["timestamp_utc"].iloc[0]).tz_convert("UTC").isoformat()
@@ -1151,6 +1167,12 @@ class ResearchCoordinatorAgent:
         def _check_cancel() -> None:
             if cancel_check is not None and cancel_check():
                 raise ExperimentCancelledError("Research experiment cancelled by user.")
+
+        def _check_deadline(stage_name: str) -> None:
+            if cycle_deadline_monotonic is not None and time.monotonic() >= cycle_deadline_monotonic:
+                raise ExperimentDeadlineExceededError(
+                    f"Overall wall-clock research deadline exceeded at stage [{stage_name}]."
+                )
 
         completed_agent_roles: list[str] = []
 
@@ -1248,6 +1270,7 @@ class ResearchCoordinatorAgent:
 
         for round_num in range(1, bounded_rounds + 1):
             _check_cancel()
+            _check_deadline(f"round_{round_num}_start")
 
             # Shared execution cost & risk configs passed identically to ALL 5 agents AND Deterministic Backtester
             cm_cfg = cost_model_config or {}
@@ -1294,6 +1317,7 @@ class ResearchCoordinatorAgent:
             last_spread_ctx = round_spread_ctx
 
             # Agent 1: Market Analyst (Stage 1: hypothesis_development — receives ONLY hypothesis_df!)
+            _check_deadline("before_market_analyst")
             _emit_stage("hypothesis_development", self.analyst.name)
             analyst_msg = self.analyst.analyze(
                 hypothesis_df,
@@ -1328,6 +1352,8 @@ class ResearchCoordinatorAgent:
                 requested_provider=analyst_msg.requested_provider,
                 model_used=analyst_msg.model_used,
                 execution_outcome=analyst_msg.execution_outcome,
+                request_id=analyst_msg.request_id,
+                external_request_state=analyst_msg.external_request_state,
                 finish_reason=analyst_msg.finish_reason,
                 used_fallback=analyst_msg.used_fallback,
                 fallback_category=analyst_msg.fallback_category,
@@ -1350,6 +1376,7 @@ class ResearchCoordinatorAgent:
             )
 
             _check_cancel()
+            _check_deadline("after_market_analyst")
 
             # Agent 2: Strategy Researcher (Stage 2: in_sample_evaluation — zero holdout access)
             _emit_stage("strategy_specification", self.researcher.name)
@@ -1384,6 +1411,8 @@ class ResearchCoordinatorAgent:
                 requested_provider=spec_msg.requested_provider,
                 model_used=spec_msg.model_used,
                 execution_outcome=spec_msg.execution_outcome,
+                request_id=spec_msg.request_id,
+                external_request_state=spec_msg.external_request_state,
                 finish_reason=spec_msg.finish_reason,
                 used_fallback=spec_msg.used_fallback,
                 fallback_category=spec_msg.fallback_category,
@@ -1406,6 +1435,7 @@ class ResearchCoordinatorAgent:
             )
 
             _check_cancel()
+            _check_deadline("after_strategy_researcher")
 
             # Agent 3: Risk Analyst (Pre-Backtest Critique — full spread & execution-cost disclosure!)
             _emit_stage("pre_backtest_risk_audit", self.risk_analyst.name)
@@ -1446,6 +1476,8 @@ class ResearchCoordinatorAgent:
                 requested_provider=pre_risk_msg.requested_provider,
                 model_used=pre_risk_msg.model_used,
                 execution_outcome=pre_risk_msg.execution_outcome,
+                request_id=pre_risk_msg.request_id,
+                external_request_state=pre_risk_msg.external_request_state,
                 finish_reason=pre_risk_msg.finish_reason,
                 used_fallback=pre_risk_msg.used_fallback,
                 fallback_category=pre_risk_msg.fallback_category,
@@ -1468,6 +1500,7 @@ class ResearchCoordinatorAgent:
             )
 
             _check_cancel()
+            _check_deadline("before_deterministic_backtesting")
 
             # Deterministic Backtesting Engine (Authoritative — NEVER generated by LLM!)
             _emit_stage("deterministic_backtesting", "deterministic-backtester")
@@ -1481,7 +1514,13 @@ class ResearchCoordinatorAgent:
                 random_seed=seed + (round_num - 1),
             )
             simulator = DeterministicBacktester(instrument_spec=spec)
-            sim_result = simulator.run(sim_df, bt_cfg)
+            sim_result = simulator.run(
+                sim_df,
+                bt_cfg,
+                deadline_check=lambda: _check_deadline("deterministic_backtesting_loop"),
+            )
+            _check_cancel()
+            _check_deadline("after_primary_backtest")
             last_summary_dict = sim_result.to_summary_dict()
             if evaluation_mode == "research_60_20_20":
                 last_oos_eval = run_three_way_evaluation(
@@ -1489,8 +1528,11 @@ class ResearchCoordinatorAgent:
                 )
             else:
                 last_oos_eval = run_out_of_sample_evaluation(df, bt_cfg, train_ratio=0.70)
+            _check_deadline("after_oos_evaluation")
             last_cost_sens = run_cost_sensitivity(sim_df, bt_cfg)
+            _check_deadline("after_cost_sensitivity")
             last_wf = run_walk_forward_validation(sim_df, bt_cfg, n_folds=3) if len(sim_df) >= 100 else None
+            _check_deadline("after_walk_forward")
 
             if save_artifacts and storage is not None:
                 run_tag = experiment_id or f"lab_{spec.symbol}_{timeframe}_{uuid.uuid4().hex[:8]}"
@@ -1554,6 +1596,7 @@ class ResearchCoordinatorAgent:
                 )
 
             _check_cancel()
+            _check_deadline("before_backtest_reviewer")
 
             # Agent 4: Backtest Reviewer (Post-Backtest Audit)
             _emit_stage("post_backtest_review", self.reviewer.name)
@@ -1587,6 +1630,8 @@ class ResearchCoordinatorAgent:
                 requested_provider=reviewer_msg.requested_provider,
                 model_used=reviewer_msg.model_used,
                 execution_outcome=reviewer_msg.execution_outcome,
+                request_id=reviewer_msg.request_id,
+                external_request_state=reviewer_msg.external_request_state,
                 finish_reason=reviewer_msg.finish_reason,
                 used_fallback=reviewer_msg.used_fallback,
                 fallback_category=reviewer_msg.fallback_category,
@@ -1610,6 +1655,7 @@ class ResearchCoordinatorAgent:
             )
 
             _check_cancel()
+            _check_deadline("before_research_coordinator")
 
             # Agent 5: Research Coordinator Synthesis
             _emit_stage("coordinator_synthesis", self.name)
@@ -1759,6 +1805,8 @@ class ResearchCoordinatorAgent:
                 requested_model=coord_outcome.requested_model,
                 model_used=coord_outcome.model_used,
                 execution_outcome=coord_outcome.execution_outcome,
+                request_id=coord_outcome.request_id,
+                external_request_state=coord_outcome.external_request_state,
                 finish_reason=coord_outcome.finish_reason,
                 schema_validation_passed=coord_outcome.schema_validation_passed,
                 evidence_validation=coord_ev_report.to_dict(),
@@ -1807,6 +1855,8 @@ class ResearchCoordinatorAgent:
                 requested_provider=coordinator_msg.requested_provider,
                 model_used=coordinator_msg.model_used,
                 execution_outcome=coordinator_msg.execution_outcome,
+                request_id=coordinator_msg.request_id,
+                external_request_state=coordinator_msg.external_request_state,
                 finish_reason=coordinator_msg.finish_reason,
                 used_fallback=coordinator_msg.used_fallback,
                 fallback_category=coordinator_msg.fallback_category,
@@ -1829,9 +1879,15 @@ class ResearchCoordinatorAgent:
                 **common_provenance,
             )
 
+            _check_cancel()
+            _check_deadline("after_research_coordinator")
+
             # Stop early if methodology invalid or promising; only iterate if multi-round explicitly requested
             if coord_payload.get("decision") == "reject_invalid_methodology":
                 break
+
+        _check_cancel()
+        _check_deadline("before_result_finalization")
 
         real_nvidia_count = sum(1 for m in all_messages if m.execution_outcome == "real_nvidia")
         local_det_count = sum(1 for m in all_messages if m.execution_outcome == "local_deterministic")
@@ -2005,6 +2061,11 @@ class ResearchCoordinatorAgent:
             "api_usage": self.nim_provider.budget.to_dict(),
         }
 
+        # Enforce cancellation & overall wall-clock deadline BEFORE promoting outcome into ResearchRegistryStore
+        # or generating follow-up proposals (cancelled/interrupted experiments must NEVER appear as completed!).
+        _check_cancel()
+        _check_deadline("before_registry_finalization")
+
         # Persist structured research registry record & generate bounded non-auto-executed follow-up proposals
         registry_store = ResearchRegistryStore(self.memory.storage)
         reg_exp_id = experiment_id or f"cycle-{uuid.uuid4().hex[:8]}"
@@ -2015,6 +2076,8 @@ class ResearchCoordinatorAgent:
             seed=seed,
             reconsideration_reason=reconsideration_reason,
         )
+        _check_cancel()
+        _check_deadline("before_followup_proposal_generation")
         proposals = registry_store.generate_follow_up_proposals(
             record=reg_record,
             market_facts=last_market_facts,

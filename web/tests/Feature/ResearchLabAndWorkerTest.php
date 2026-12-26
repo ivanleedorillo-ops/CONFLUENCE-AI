@@ -916,4 +916,72 @@ class ResearchLabAndWorkerTest extends TestCase
         file_put_contents($ledgerFile, '{corrupted_json');
         $this->assertFalse($bridge->hasValidSingleJobGrant($validGrantId));
     }
+
+    public function test_v141b_dashboard_surfaces_late_reconciliations_terminal_audit_and_corrupted_queue_fail_closed(): void
+    {
+        mkdir($this->tempDataRoot.DIRECTORY_SEPARATOR.'checkpoints', 0777, true);
+        $today = now()->utc()->format('Y-m-d');
+
+        // 1. Seed a ledger with reconciled late response + integrity warning and a queue with interrupted deadline job
+        file_put_contents(
+            $this->tempDataRoot.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'shared_budget_ledger.json',
+            json_encode([
+                'policy' => ['daily_api_request_limit' => 50, 'daily_token_limit' => 60000],
+                'emergency_stop' => false,
+                'active_reservations' => [],
+                'unresolved_requests' => [],
+                'reconciled_requests' => ['req-late-999' => ['confirmed_tokens' => 600]],
+                'late_reconciliations' => [[
+                    'request_id' => 'req-late-999',
+                    'job_id' => 'job-interr-1',
+                    'day_utc' => $today,
+                    'confirmed_tokens' => 600,
+                    'released_unused_tokens' => 1400,
+                    'reconciled_at_utc' => now()->utc()->toIso8601String(),
+                ]],
+                'integrity_warnings' => [[
+                    'type' => 'conflicting_duplicate_reconciliation',
+                    'request_id' => 'req-late-999',
+                    'message' => 'Test conflict warning',
+                ]],
+                'days' => [
+                    $today => ['api_requests' => 1, 'api_tokens' => 600, 'released_unused_tokens' => 1400],
+                ],
+            ], JSON_THROW_ON_ERROR)
+        );
+        file_put_contents(
+            $this->tempDataRoot.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'worker_queue.json',
+            json_encode([[
+                'job_id' => 'job-interr-1',
+                'symbol' => 'EURUSD',
+                'timeframe' => 'H1',
+                'strategy_override' => 'breakout',
+                'requested_provider' => 'nvidia_nim',
+                'status' => 'interrupted',
+                'deadline_exceeded' => true,
+                'execution_generation' => 1,
+                'late_arrival_audit' => [[
+                    'event' => 'late_completion_blocked_terminal_preserved',
+                    'authoritative_terminal_status' => 'interrupted',
+                    'recorded_at_utc' => now()->utc()->toIso8601String(),
+                ]],
+                'error_message' => 'Deadline exceeded',
+                'created_at_utc' => now()->utc()->toIso8601String(),
+            ]], JSON_THROW_ON_ERROR)
+        );
+
+        $res = $this->get('/')->assertOk();
+        $html = $res->getContent();
+        $this->assertStringContainsString('req-late-999', $html);
+        $this->assertStringContainsString('late_completion_blocked_terminal_preserved', $html);
+        $this->assertStringNotContainsString('nvapi-', $html);
+
+        // 2. Corrupted worker_queue.json must render cleanly with queue_corrupted=true (fail-closed)
+        file_put_contents(
+            $this->tempDataRoot.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'worker_queue.json',
+            '{corrupted_queue_json'
+        );
+        $resCorrupt = $this->get('/')->assertOk();
+        $this->assertStringContainsString('queue_corrupted', $resCorrupt->getContent());
+    }
 }

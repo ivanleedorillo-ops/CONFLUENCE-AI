@@ -31,6 +31,13 @@ AgentExecutionOutcome = Literal[
     "deterministic_fallback",
     "no_usable_output",
 ]
+ExternalRequestState = Literal[
+    "not_attempted",
+    "rejected_before_dispatch",
+    "attempted_valid_output",
+    "attempted_invalid_output",
+    "attempted_interrupted",
+]
 CycleHealthStatus = Literal["completed", "completed_degraded", "failed"]
 EvaluationMode = Literal["regression_70_30", "research_60_20_20"]
 AutocorrDirection = Literal["positive", "negative", "near_zero"]
@@ -166,6 +173,8 @@ class AgentMessage(BaseModel):
     requested_model: str = "local-deterministic-v1"
     model_used: str = "local-deterministic-v1"
     execution_outcome: AgentExecutionOutcome = "local_deterministic"
+    request_id: str | None = None
+    external_request_state: ExternalRequestState = "not_attempted"
     finish_reason: str | None = None
     schema_validation_passed: bool = True
     evidence_validation: dict[str, Any] | None = None
@@ -218,6 +227,8 @@ class ResearchMemoryEntry(BaseModel):
     requested_provider: ProviderMode = "local_deterministic"
     model_used: str = "local-deterministic-v1"
     execution_outcome: AgentExecutionOutcome = "local_deterministic"
+    request_id: str | None = None
+    external_request_state: ExternalRequestState = "not_attempted"
     finish_reason: str | None = None
     used_fallback: bool = False
     fallback_category: str | None = None

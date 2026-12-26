@@ -414,11 +414,16 @@ class DashboardController extends Controller
         }
 
         $allWorkerJobs = [];
+        $queueHealthy = true;
+        $queueError = null;
         $workerQueueFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'worker_queue.json';
         if (is_file($workerQueueFile) && is_readable($workerQueueFile)) {
             $decoded = json_decode((string) file_get_contents($workerQueueFile), true);
             if (is_array($decoded)) {
                 $allWorkerJobs = $decoded;
+            } else {
+                $queueHealthy = false;
+                $queueError = 'Worker queue file is corrupted; fail-closed until resolved.';
             }
         }
         $workerQueue = array_slice(array_reverse($allWorkerJobs), 0, 15);
@@ -458,6 +463,10 @@ class DashboardController extends Controller
             ],
             'unresolved_requests_count' => 0,
             'unresolved_requests' => [],
+            'reconciled_requests_count' => 0,
+            'late_reconciliations_count' => 0,
+            'late_reconciliations' => [],
+            'integrity_warnings' => [],
             'budget_violations' => [],
             'accounting' => [
                 'date_utc' => $today,
@@ -548,6 +557,13 @@ class DashboardController extends Controller
 
                 $budgetLedger['unresolved_requests_count'] = count($unresList);
                 $budgetLedger['unresolved_requests'] = array_slice(array_reverse($unresList), 0, 10);
+                $reconciledMap = is_array($decoded['reconciled_requests'] ?? null) ? $decoded['reconciled_requests'] : [];
+                $lateRecList = is_array($decoded['late_reconciliations'] ?? null) ? $decoded['late_reconciliations'] : [];
+                $integrityWarns = is_array($decoded['integrity_warnings'] ?? null) ? $decoded['integrity_warnings'] : [];
+                $budgetLedger['reconciled_requests_count'] = count($reconciledMap);
+                $budgetLedger['late_reconciliations_count'] = count($lateRecList);
+                $budgetLedger['late_reconciliations'] = array_slice(array_reverse($lateRecList), 0, 10);
+                $budgetLedger['integrity_warnings'] = array_slice(array_reverse($integrityWarns), 0, 10);
                 $budgetLedger['budget_violations'] = is_array($decoded['budget_violations'] ?? null)
                     ? array_slice(array_reverse($decoded['budget_violations']), 0, 10)
                     : [];
@@ -664,6 +680,9 @@ class DashboardController extends Controller
             'provider_comparison' => $providerComparison,
             'worker' => [
                 'state' => $workerState,
+                'queue_healthy' => $queueHealthy,
+                'queue_corrupted' => ! $queueHealthy,
+                'queue_error' => $queueError,
                 'lock' => $workerLock,
                 'external_authorization' => $externalAuthorization,
                 'queue_depth' => count(array_filter($allWorkerJobs, fn ($j) => ($j['status'] ?? '') === 'queued')),

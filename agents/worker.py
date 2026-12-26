@@ -1,19 +1,23 @@
-"""V1.4.1 Hardened, Crash-Recoverable, Single-Job-Authorized Background Research Worker.
+"""V1.4.1b Hardened, Atomically Queued, Fenced, Crash-Recoverable Background Research Worker.
 
-LOCK ACQUISITION HIERARCHY (strict deadlock-free order):
-  Level 1: checkpoints/worker.lock         (WorkerLockManager — active-process-safe single-worker lock)
-  Level 2: checkpoints/.shared_budget.lock (SharedBudgetLedger — global concurrency & crash-safe accounting)
-  Level 3: checkpoints/.external_grant.lock(ExternalGrantStore — single-job scoped external authorization)
+LOCK ACQUISITION HIERARCHY (strict deadlock-free 4-level order — never inverted):
+  Level 1: checkpoints/worker.lock          (WorkerLockManager — active-process-safe single-worker lock)
+  Level 2: checkpoints/.worker_queue.lock   (WorkerQueueStore — short atomic read-modify-write queue lock;
+                                             NEVER held across HTTP inference, backtesting, or long compute)
+  Level 3: checkpoints/.shared_budget.lock  (SharedBudgetLedger — global concurrency & crash-safe accounting)
+  Level 4: checkpoints/.external_grant.lock (ExternalGrantStore — single-job scoped external authorization)
 
 NON-NEGOTIABLE SAFETY INVARIANTS:
   - Disabled by default (`enabled = False`); global `allow_external_provider` is permanently `False`.
-  - External NVIDIA background execution requires a persistent, non-transferable, non-reusable
-    `SingleJobExternalGrant` bound to exact `job_id`, immutable `config_fingerprint`, model, dataset SHA-256,
-    and bounded request/token/time caps — validated at ALL 6 enforcement checkpoints and auto-revoked on exit.
-  - Worker locks verify OS process identity (including Win32 GetProcessTimes PID-reuse defense) and fail CLOSED
-    when identity cannot be verified. An independent `LockHeartbeatThread` refreshes heartbeats during slow HTTP calls.
-  - Global concurrency (`max_concurrent_experiments = 1`) is enforced atomically across manual Lab & background jobs.
-  - Interrupted external requests are NEVER assumed 0 tokens and NEVER automatically retried.
+  - Every queue mutation executes as an atomic locked read-modify-write transaction (reload -> verify fencing
+    `execution_owner_id` & `execution_generation` -> validate state transition -> atomic write -> release).
+  - Terminal job states (`completed`, `completed_degraded`, `failed`, `cancelled`, `interrupted`,
+    `budget_exhausted`) are strictly authoritative and CANNOT be overwritten by late worker callbacks,
+    late normal completions, or late exception handlers. Late evidence is logged in `late_arrival_audit`
+    only; job-state finalization is strictly separated from resource-accounting finalization.
+  - Corrupted `worker_queue.json` fails CLOSED (`CorruptedWorkerQueueError`) rather than wiping history.
+  - Overall monotonic wall-clock deadline (`660s` default) is enforced across all stages; essential
+    accounting, grant revocation, and lock cleanup always finish safely after deadline expiration.
   - Broker order execution is permanently prohibited (`broker_orders_prohibited = True`).
 """
 
@@ -21,12 +25,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import socket
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
 
 from agents.budget_ledger import (
     BudgetLimitExceededError,
@@ -46,13 +53,16 @@ from agents.process_lock import (
     LockHeartbeatThread,
     LockOwnershipError,
     WorkerLockManager,
+    get_current_process_identity,
     get_process_creation_time,
+    verify_process_ownership,
 )
 from agents.providers.nvidia_nim import (
     DEFAULT_EXPERIMENT_DEADLINE_SECONDS,
     DEFAULT_MAX_COMPLETION_TOKENS,
     DEFAULT_NVIDIA_MODEL,
     VALID_REASONING_MODES,
+    ExperimentDeadlineExceededError,
     NvidiaNimConfig,
     NvidiaNimProvider,
     default_research_timeout_seconds,
@@ -85,8 +95,53 @@ WorkerJobStatus = Literal[
 
 ACTIVE_JOB_STATUSES: frozenset[str] = frozenset({"queued", "validating", "running", "recoverable"})
 TERMINAL_JOB_STATUSES: frozenset[str] = frozenset(
-    {"completed", "completed_degraded", "failed", "cancelled", "budget_exhausted"}
+    {"completed", "completed_degraded", "failed", "cancelled", "interrupted", "budget_exhausted"}
 )
+
+PERMITTED_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
+    "queued": frozenset({"validating", "paused", "cancelled", "budget_exhausted", "failed", "interrupted"}),
+    "validating": frozenset({"running", "queued", "paused", "cancelled", "budget_exhausted", "failed", "interrupted"}),
+    "running": frozenset({"completed", "completed_degraded", "failed", "cancelled", "interrupted", "budget_exhausted", "recoverable"}),
+    "recoverable": frozenset({"queued", "interrupted", "cancelled", "failed"}),
+    "paused": frozenset({"queued", "cancelled", "interrupted"}),
+    # Terminal states have ZERO outgoing transitions via ordinary worker mutations!
+    "completed": frozenset(),
+    "completed_degraded": frozenset(),
+    "failed": frozenset(),
+    "cancelled": frozenset(),
+    "interrupted": frozenset(),
+    "budget_exhausted": frozenset(),
+}
+
+
+class CorruptedWorkerQueueError(RuntimeError):
+    """Raised when checkpoints/worker_queue.json is corrupted or structurally invalid (fail-closed)."""
+
+
+class InvalidJobTransitionError(RuntimeError):
+    """Raised when a job mutation attempts an unpermitted state-machine transition or terminal overwrite."""
+
+
+class StaleWorkerFencingError(RuntimeError):
+    """Raised when a stale worker owner_id or outdated execution_generation attempts to mutate a job."""
+
+
+def is_terminal_job_status(status: str) -> bool:
+    return str(status) in TERMINAL_JOB_STATUSES
+
+
+def assert_valid_job_transition(current_status: str, next_status: str) -> None:
+    if current_status == next_status:
+        if current_status in TERMINAL_JOB_STATUSES:
+            raise InvalidJobTransitionError(
+                f"Job is already in terminal state [{current_status}]; ordinary mutations are forbidden."
+            )
+        return
+    allowed = PERMITTED_JOB_TRANSITIONS.get(current_status, frozenset())
+    if next_status not in allowed:
+        raise InvalidJobTransitionError(
+            f"Forbidden job state transition [{current_status}] -> [{next_status}]."
+        )
 
 
 @dataclass
@@ -94,7 +149,7 @@ class WorkerState:
     enabled: bool = False
     status: str = "stopped"  # stopped | running | paused | shutting_down | emergency_stopped
     worker_id: str = field(default_factory=lambda: f"wrk-{uuid.uuid4().hex[:8]}")
-    # Unrestricted global external background authorization is permanently disabled in V1.4.1;
+    # Unrestricted global external background authorization is permanently disabled;
     # external background execution requires an explicit SingleJobExternalGrant.
     allow_external_provider: bool = False
     broker_orders_prohibited: bool = True
@@ -162,10 +217,14 @@ class QueuedResearchJob:
     dataset_sha256: str | None = None
     reconsideration_reason: str | None = None
     status: str = "queued"
+    execution_owner_id: str | None = None
+    execution_generation: int = 0
+    deadline_exceeded: bool = False
     current_stage: str | None = None
     current_agent: str | None = None
     completed_agents: list[str] = field(default_factory=list)
     stage_transitions: list[dict[str, Any]] = field(default_factory=list)
+    late_arrival_audit: list[dict[str, Any]] = field(default_factory=list)
     recovery_attempts: int = 0
     max_local_retries: int = 1
     retry_eligible: bool = True
@@ -281,8 +340,8 @@ def validate_job_configuration(
     else:
         if float(timeout_seconds) < 5.0 or float(timeout_seconds) > 300.0:
             raise ValueError("timeout_seconds must be in [5, 300].")
-        if float(deadline_seconds) < 30.0 or float(deadline_seconds) > 900.0:
-            raise ValueError("deadline_seconds must be in [30, 900].")
+        if float(deadline_seconds) <= 0.0 or float(deadline_seconds) > 900.0:
+            raise ValueError("deadline_seconds must be in (0, 900].")
 
     cm_in = dict(cost_model_config or {})
     CostModel(
@@ -325,10 +384,11 @@ def validate_job_configuration(
 
 
 class BackgroundResearchWorker:
-    """Persistent, active-process-locked, single-job-authorized bounded research queue processor."""
+    """Persistent, active-process-locked, atomically-queued, fenced bounded research queue processor."""
 
     STATE_REL_PATH = Path("checkpoints/worker_state.json")
     QUEUE_REL_PATH = Path("checkpoints/worker_queue.json")
+    QUEUE_LOCK_REL_PATH = Path("checkpoints/.worker_queue.lock")
     LOCK_REL_PATH = WorkerLockManager.LOCK_REL_PATH
 
     def __init__(
@@ -336,14 +396,204 @@ class BackgroundResearchWorker:
         storage: ResearchStorage,
         *,
         probe_fn: Callable[[int], tuple[bool | None, int | None]] = get_process_creation_time,
+        queue_lock_stale_seconds: float = 30.0,
     ) -> None:
         self.storage = storage
         self.storage.ensure_structure()
+        self._probe_fn = probe_fn
+        self._queue_lock_stale_seconds = float(queue_lock_stale_seconds)
         self.lock_manager = WorkerLockManager(storage, probe_fn=probe_fn)
         self.budget_ledger = SharedBudgetLedger(storage, probe_fn=probe_fn)
         self.grant_store = ExternalGrantStore(storage)
         self.registry = ResearchRegistryStore(storage)
         self.market_library = HistoricalMarketLibrary(storage)
+
+    # ------------------------------------------------------------------
+    # Level 2 Lock: Atomic Cross-Process Queue Lock & Fail-Closed I/O
+    # ------------------------------------------------------------------
+
+    @contextmanager
+    def _queue_lock(self, timeout_seconds: float = 10.0) -> Iterator[None]:
+        """Acquire Level 2 cross-process queue lock (NEVER held during HTTP inference or backtesting)."""
+        lp = self.storage.resolve_safe_path(self.QUEUE_LOCK_REL_PATH)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + timeout_seconds
+        hostname, pid, create_time = get_current_process_identity()
+        acquired = False
+
+        while time.monotonic() < deadline:
+            try:
+                fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    payload = json.dumps(
+                        {
+                            "hostname": hostname,
+                            "pid": pid,
+                            "process_create_time": create_time,
+                            "acquired_at_utc": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ).encode("utf-8")
+                    os.write(fd, payload)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                acquired = True
+                break
+            except FileExistsError:
+                try:
+                    raw = json.loads(lp.read_text(encoding="utf-8")) if lp.is_file() else {}
+                    pstate = verify_process_ownership(
+                        hostname=raw.get("hostname"),
+                        pid=raw.get("pid"),
+                        expected_create_time=raw.get("process_create_time"),
+                        probe_fn=self._probe_fn,
+                    )
+                    if pstate in ("dead", "pid_reused"):
+                        lp.unlink(missing_ok=True)
+                        continue
+                    age = time.time() - lp.stat().st_mtime
+                    if pstate == "unverifiable" and age >= self._queue_lock_stale_seconds and raw.get("pid") is None:
+                        lp.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    try:
+                        if (time.time() - lp.stat().st_mtime) >= self._queue_lock_stale_seconds:
+                            lp.unlink(missing_ok=True)
+                            continue
+                    except OSError:
+                        pass
+                time.sleep(0.01)
+
+        if not acquired:
+            raise TimeoutError(f"Timed out acquiring cross-process queue lock [{lp}].")
+
+        try:
+            yield
+        finally:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _read_queue_unlocked(self) -> list[QueuedResearchJob]:
+        """Load worker_queue.json failing CLOSED on corruption (never resets historical jobs!)."""
+        path = self.storage.resolve_safe_path(self.QUEUE_REL_PATH)
+        if not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise CorruptedWorkerQueueError(
+                f"Worker queue file [{path}] is corrupted (invalid JSON); failing closed: {exc}"
+            ) from exc
+        if not isinstance(raw, list):
+            raise CorruptedWorkerQueueError(
+                f"Worker queue file [{path}] has invalid root type ({type(raw).__name__}); failing closed."
+            )
+        valid_fields = set(QueuedResearchJob.__dataclass_fields__)
+        jobs: list[QueuedResearchJob] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise CorruptedWorkerQueueError(f"Worker queue entry #{idx} is not a JSON object; failing closed.")
+            filtered = {k: v for k, v in item.items() if k in valid_fields}
+            if "experiment_fingerprint" not in filtered:
+                filtered["experiment_fingerprint"] = str(filtered.get("job_key", ""))
+            try:
+                job = QueuedResearchJob(**filtered)
+            except Exception as exc:  # noqa: BLE001
+                raise CorruptedWorkerQueueError(f"Worker queue entry #{idx} failed schema load: {exc}") from exc
+            if not job.config_fingerprint:
+                job.config_fingerprint = compute_job_config_fingerprint(_job_config_dict(job))
+            jobs.append(job)
+        return jobs
+
+    def _write_queue_unlocked(self, jobs: list[QueuedResearchJob]) -> None:
+        self.storage.atomic_write_json(self.QUEUE_REL_PATH, [asdict(j) for j in jobs], overwrite=True)
+
+    @contextmanager
+    def _queue_transaction(self) -> Iterator[list[QueuedResearchJob]]:
+        """Atomic locked read-modify-write transaction over worker_queue.json."""
+        with self._queue_lock():
+            jobs = self._read_queue_unlocked()
+            yield jobs
+            self._write_queue_unlocked(jobs)
+
+    def load_queue(self) -> list[QueuedResearchJob]:
+        """Read the latest persisted queue cleanly under Level 2 lock (fail-closed on corruption)."""
+        with self._queue_lock():
+            return self._read_queue_unlocked()
+
+    def save_queue(self, jobs: list[QueuedResearchJob]) -> None:
+        """Persist a full queue list atomically under Level 2 lock (prefer mutate_job_atomic for single-job updates)."""
+        with self._queue_lock():
+            self._write_queue_unlocked(jobs)
+
+    def mutate_job_atomic(
+        self,
+        job_id: str,
+        mutator: Callable[[QueuedResearchJob], None],
+        *,
+        expected_owner_id: str | None = None,
+        expected_generation: int | None = None,
+        allow_terminal_audit: bool = False,
+        late_event_label: str | None = None,
+        late_event_details: dict[str, Any] | None = None,
+    ) -> tuple[QueuedResearchJob, bool]:
+        """Atomically reload -> verify ownership/generation fencing -> guard terminal states -> validate transition -> persist.
+
+        Returns (updated_job, applied):
+          - applied=True: normal mutation succeeded.
+          - applied=False: job was already in a terminal state on disk (`allow_terminal_audit=True`); authoritative
+            terminal status was preserved and a non-destructive audit note was appended to `late_arrival_audit`.
+        Raises StaleWorkerFencingError if fencing tokens mismatch, or InvalidJobTransitionError on illegal transitions.
+        """
+        with self._queue_lock():
+            jobs = self._read_queue_unlocked()
+            job = next((j for j in jobs if j.job_id == job_id), None)
+            if job is None:
+                raise KeyError(f"Job [{job_id}] not found in queue.")
+
+            # 1. Fencing verification: stale owner or outdated execution generation MUST NOT mutate a newer attempt!
+            if expected_owner_id is not None and job.execution_owner_id != expected_owner_id:
+                raise StaleWorkerFencingError(
+                    f"Stale worker fencing violation for [{job_id}]: expected owner [{expected_owner_id}] "
+                    f"!= active owner [{job.execution_owner_id}]."
+                )
+            if expected_generation is not None and int(job.execution_generation) != int(expected_generation):
+                raise StaleWorkerFencingError(
+                    f"Stale execution generation for [{job_id}]: expected gen={expected_generation} "
+                    f"!= active gen={job.execution_generation}."
+                )
+
+            # 2. Authoritative terminal-state protection: NEVER overwrite terminal job outcomes!
+            if is_terminal_job_status(job.status):
+                if allow_terminal_audit:
+                    job.late_arrival_audit.append(
+                        {
+                            "event": late_event_label or "late_worker_update_blocked",
+                            "authoritative_terminal_status": job.status,
+                            "worker_owner_id": expected_owner_id,
+                            "execution_generation": expected_generation,
+                            "details": dict(late_event_details or {}),
+                            "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                    self._write_queue_unlocked(jobs)
+                    return job, False
+                raise InvalidJobTransitionError(
+                    f"Cannot mutate job [{job_id}] in authoritative terminal state [{job.status}]."
+                )
+
+            old_status = job.status
+            mutator(job)
+            new_status = job.status
+            if new_status != old_status:
+                assert_valid_job_transition(old_status, new_status)
+
+            self._write_queue_unlocked(jobs)
+            return job, True
 
     def load_state(self) -> WorkerState:
         path = self.storage.resolve_safe_path(self.STATE_REL_PATH)
@@ -353,7 +603,6 @@ class BackgroundResearchWorker:
         valid_fields = set(WorkerState.__dataclass_fields__)
         filtered = {k: v for k, v in raw.items() if k in valid_fields}
         state = WorkerState(**filtered)
-        # Hard V1.4.1 safety invariants that cannot be weakened via JSON editing
         state.allow_external_provider = False
         state.broker_orders_prohibited = True
         state.automatic_external_retries = 0
@@ -368,26 +617,6 @@ class BackgroundResearchWorker:
         state.updated_at_utc = datetime.now(timezone.utc).isoformat()
         self.storage.atomic_write_json(self.STATE_REL_PATH, asdict(state), overwrite=True)
         return state
-
-    def load_queue(self) -> list[QueuedResearchJob]:
-        path = self.storage.resolve_safe_path(self.QUEUE_REL_PATH)
-        if not path.is_file():
-            return []
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        valid_fields = set(QueuedResearchJob.__dataclass_fields__)
-        jobs: list[QueuedResearchJob] = []
-        for item in raw:
-            filtered = {k: v for k, v in item.items() if k in valid_fields}
-            if "experiment_fingerprint" not in filtered:
-                filtered["experiment_fingerprint"] = str(filtered.get("job_key", ""))
-            job = QueuedResearchJob(**filtered)
-            if not job.config_fingerprint:
-                job.config_fingerprint = compute_job_config_fingerprint(_job_config_dict(job))
-            jobs.append(job)
-        return jobs
-
-    def save_queue(self, jobs: list[QueuedResearchJob]) -> None:
-        self.storage.atomic_write_json(self.QUEUE_REL_PATH, [asdict(j) for j in jobs], overwrite=True)
 
     @staticmethod
     def build_job_key(
@@ -409,13 +638,12 @@ class BackgroundResearchWorker:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     # ------------------------------------------------------------------
-    # Active-Process-Safe Single-Worker Lock & Heartbeat
+    # Level 1 Lock: Active-Process-Safe Single-Worker Lock & Heartbeat
     # ------------------------------------------------------------------
 
     def inspect_lock(self) -> dict[str, Any]:
         state = self.load_state()
         info = self.lock_manager.inspect(stale_after_seconds=float(state.stale_lock_seconds))
-        # Preserve legacy `stale` key alongside explicit `stale_heartbeat` & `reclaimable`
         return {
             **info,
             "stale": bool(info["stale_heartbeat"]),
@@ -479,18 +707,50 @@ class BackgroundResearchWorker:
         job_id: str,
         *,
         ttl_seconds: int = 900,
+        expected_config_fingerprint: str | None = None,
+        max_requests: int | None = None,
+        max_tokens: int | None = None,
     ) -> SingleJobExternalGrant:
-        """Issue one non-transferable, non-reusable external grant bound strictly to one queued job's exact config."""
-        jobs = self.load_queue()
-        job = next((j for j in jobs if j.job_id == job_id), None)
+        """Issue one non-transferable, non-reusable external grant bound strictly to one queued job's exact config.
+
+        Preconditions enforced BEFORE issuing any grant:
+          - SharedBudgetLedger is healthy (not corrupted), emergency stop is inactive,
+            global concurrency slot is free, and daily available request/token budgets cover the grant.
+          - Job exists, status is strictly `queued` (terminal/paused/running jobs rejected),
+            provider is `nvidia_nim`, dataset SHA-256 unchanged, config valid & fingerprint verified.
+        """
+        # Level 3 check (released before Level 2 queue lock to obey strict lock order!)
+        ledger_snap = self.budget_ledger.snapshot()
+        if ledger_snap.get("corrupted"):
+            raise CorruptedBudgetLedgerError(
+                str(ledger_snap.get("error") or "Shared budget ledger is corrupted; refusing to issue external grant.")
+            )
+        if ledger_snap.get("emergency_stop"):
+            raise EmergencyStopActiveError(
+                f"Cannot issue external grant while Emergency Stop is active: {ledger_snap.get('emergency_stop_reason')}."
+            )
+        if ledger_snap.get("global_concurrency", {}).get("locked"):
+            raise ConcurrencyLimitExceededError(
+                "Cannot issue external grant while another experiment occupies the global concurrency gate."
+            )
+
+        state = self.load_state()
+        if state.emergency_stop:
+            raise EmergencyStopActiveError("Cannot issue external grant while worker Emergency Stop is active.")
+
+        # Read job snapshot cleanly under Level 2 lock
+        jobs_snap = self.load_queue()
+        job = next((j for j in jobs_snap if j.job_id == job_id), None)
         if job is None:
             raise KeyError(f"Queued job [{job_id}] not found.")
-        if job.status != "queued":
+        if is_terminal_job_status(job.status) or job.status != "queued":
             raise ValueError(f"Can only issue external grant for queued job (current status={job.status}).")
         if job.requested_provider != "nvidia_nim":
             raise ValueError(f"Job [{job_id}] is local_deterministic; external NVIDIA grant is not applicable.")
 
         safe_ds = self.storage.resolve_safe_path(job.dataset_path)
+        if not safe_ds.is_file():
+            raise FileNotFoundError(f"Dataset file missing for job [{job_id}]: {safe_ds}")
         actual_sha = self.storage.compute_sha256(safe_ds)
         if job.dataset_sha256 and job.dataset_sha256 != actual_sha:
             raise ExternalGrantError(
@@ -521,8 +781,28 @@ class BackgroundResearchWorker:
         recomputed_fp = compute_job_config_fingerprint(_job_config_dict(job, dataset_sha256=actual_sha))
         if job.config_fingerprint and job.config_fingerprint != recomputed_fp:
             raise ExternalGrantError("Job configuration fingerprint mismatch before grant issuance.")
-        job.config_fingerprint = recomputed_fp
+        if expected_config_fingerprint is not None and expected_config_fingerprint.strip() != recomputed_fp:
+            raise ExternalGrantError(
+                f"Expected configuration fingerprint [{expected_config_fingerprint[:16]}] does not match job fingerprint [{recomputed_fp[:16]}]."
+            )
 
+        eff_reqs = int(max_requests if max_requests is not None else job.max_requests)
+        eff_toks = int(max_tokens if max_tokens is not None else job.token_budget)
+        if eff_reqs > job.max_requests or eff_toks > job.token_budget:
+            raise ValueError(
+                f"Grant limits ({eff_reqs} req / {eff_toks} tok) cannot exceed job configuration ({job.max_requests} req / {job.token_budget} tok)."
+            )
+        acct = ledger_snap["accounting"]
+        if eff_reqs > int(acct["available_requests"]):
+            raise BudgetLimitExceededError(
+                f"Insufficient available daily request budget ({acct['available_requests']}) for grant ({eff_reqs})."
+            )
+        if eff_toks > int(acct["available_tokens"]):
+            raise BudgetLimitExceededError(
+                f"Insufficient available daily token budget ({acct['available_tokens']}) for grant ({eff_toks})."
+            )
+
+        # Level 4: issue persistent bounded single-job grant
         grant = self.grant_store.issue_grant(
             job_id=job.job_id,
             config_fingerprint=recomputed_fp,
@@ -532,12 +812,23 @@ class BackgroundResearchWorker:
             dataset_sha256=actual_sha,
             strategy=job.strategy_override,
             params=dict(job.pinned_params or {}),
-            max_requests=job.max_requests,
-            max_tokens=job.token_budget,
+            max_requests=eff_reqs,
+            max_tokens=eff_toks,
             ttl_seconds=ttl_seconds,
         )
-        job.grant_id = grant.grant_id
-        self.save_queue(jobs)
+
+        # Level 2: attach grant_id atomically (re-verifying job is still queued!)
+        def _attach(j: QueuedResearchJob) -> None:
+            if j.status != "queued":
+                raise InvalidJobTransitionError(f"Job [{job_id}] left queued status ({j.status}) during grant issuance.")
+            j.config_fingerprint = recomputed_fp
+            j.grant_id = grant.grant_id
+
+        try:
+            self.mutate_job_atomic(job_id, _attach)
+        except Exception:
+            self.grant_store.revoke_grant(grant.grant_id, reason="job_no_longer_queued_at_grant_attach")
+            raise
         return grant
 
     # ------------------------------------------------------------------
@@ -572,7 +863,6 @@ class BackgroundResearchWorker:
         if schedule_interval_seconds is not None:
             state.schedule_interval_seconds = max(0, min(int(schedule_interval_seconds), 86400))
 
-        # Mirror shared policy updates atomically into SharedBudgetLedger (Level 2)
         self.budget_ledger.update_policy(
             max_requests_per_job=max_requests_per_experiment,
             max_tokens_per_job=token_budget,
@@ -632,7 +922,7 @@ class BackgroundResearchWorker:
             self.lock_manager.try_reclaim_dead_lock()
         elif act == "emergency_stop":
             stop_reason = reason or "Emergency stop activated by operator."
-            # Level 2 -> Level 3 order: preserve confirmed/unresolved spend, revoke ALL active grants immediately!
+            # Non-nested sequential lock acquisitions: Level 3 -> Level 4 -> Level 2 -> Level 1 check
             self.budget_ledger.trigger_emergency_stop(stop_reason)
             self.grant_store.revoke_all_active(reason=f"emergency_stop: {stop_reason}")
             state.enabled = False
@@ -641,29 +931,28 @@ class BackgroundResearchWorker:
             state.emergency_stop_reason = stop_reason
             state.shutdown_requested = True
             state.next_scheduled_cycle_utc = None
-            jobs = self.load_queue()
-            changed = False
-            for j in jobs:
-                if j.status == "queued":
-                    j.status = "paused"
-                    j.error_message = f"Paused by emergency stop: {stop_reason}"
-                    changed = True
-                elif j.status in ("running", "validating"):
-                    j.status = "interrupted"
-                    j.retry_eligible = False
-                    j.finished_at_utc = now_iso
-                    j.partial_evidence = {
-                        **(j.partial_evidence or {}),
-                        "interrupted_by": "emergency_stop",
-                        "interrupted_at_utc": now_iso,
-                        "last_stage": j.current_stage,
-                        "last_agent": j.current_agent,
-                        "completed_agents": list(j.completed_agents),
-                    }
-                    j.error_message = f"Interrupted by emergency stop: {stop_reason}"
-                    changed = True
-            if changed:
-                self.save_queue(jobs)
+
+            with self._queue_transaction() as jobs:
+                for j in jobs:
+                    if j.status == "queued":
+                        assert_valid_job_transition(j.status, "paused")
+                        j.status = "paused"
+                        j.error_message = f"Paused by emergency stop: {stop_reason}"
+                    elif j.status in ("running", "validating", "recoverable"):
+                        assert_valid_job_transition(j.status, "interrupted")
+                        j.status = "interrupted"
+                        j.retry_eligible = False
+                        j.finished_at_utc = now_iso
+                        j.partial_evidence = {
+                            **(j.partial_evidence or {}),
+                            "interrupted_by": "emergency_stop",
+                            "interrupted_at_utc": now_iso,
+                            "last_stage": j.current_stage,
+                            "last_agent": j.current_agent,
+                            "completed_agents": list(j.completed_agents),
+                        }
+                        j.error_message = f"Interrupted by emergency stop: {stop_reason}"
+
             state.current_job_id = None
             state.current_stage = None
             state.current_agent = None
@@ -686,7 +975,7 @@ class BackgroundResearchWorker:
         return self.save_state(state)
 
     # ------------------------------------------------------------------
-    # Queueing, Configuration Parity Validation, Duplicate Prevention & Cancellation
+    # Atomic Enqueue, Duplicate Prevention & Cancellation
     # ------------------------------------------------------------------
 
     def enqueue(
@@ -770,11 +1059,6 @@ class BackgroundResearchWorker:
         )
         validated_pinned = val_info["validated_pinned_params"]
 
-        jobs = self.load_queue()
-        active_depth = sum(1 for j in jobs if j.status in ACTIVE_JOB_STATUSES)
-        if active_depth >= state.max_queue_depth:
-            raise OverflowError(f"Background research queue is full ({active_depth}/{state.max_queue_depth}).")
-
         computed_sha = self.storage.compute_sha256(safe_ds)
         if dataset_sha256 and dataset_sha256.strip() != computed_sha:
             raise ValueError(
@@ -793,9 +1077,6 @@ class BackgroundResearchWorker:
             evaluation_mode,
             validated_pinned,
         )
-        for existing in jobs:
-            if existing.job_key == job_key and existing.status in ACTIVE_JOB_STATUSES:
-                raise ValueError(f"Duplicate job already queued or running (job_id={existing.job_id}).")
 
         if validated_pinned is not None:
             resolved_params = dict(validated_pinned)
@@ -857,39 +1138,45 @@ class BackgroundResearchWorker:
             retry_eligible=(requested_provider != "nvidia_nim"),
         )
         job.config_fingerprint = compute_job_config_fingerprint(_job_config_dict(job, dataset_sha256=resolved_sha))
-        jobs.append(job)
-        self.save_queue(jobs)
+
+        # Level 2 atomic read-modify-write transaction prevents lost concurrent enqueues!
+        with self._queue_transaction() as jobs:
+            active_depth = sum(1 for j in jobs if j.status in ACTIVE_JOB_STATUSES)
+            if active_depth >= state.max_queue_depth:
+                raise OverflowError(f"Background research queue is full ({active_depth}/{state.max_queue_depth}).")
+            for existing in jobs:
+                if existing.job_key == job_key and existing.status in ACTIVE_JOB_STATUSES:
+                    raise ValueError(f"Duplicate job already queued or running (job_id={existing.job_id}).")
+            jobs.append(job)
+
         return job
 
     def cancel_job(self, job_id: str) -> QueuedResearchJob:
-        jobs = self.load_queue()
-        for job in jobs:
-            if job.job_id == job_id:
-                if job.status in TERMINAL_JOB_STATUSES:
-                    raise ValueError(f"Cannot cancel job [{job_id}] in terminal status [{job.status}].")
-                job.status = "cancelled"
-                job.retry_eligible = False
-                job.finished_at_utc = datetime.now(timezone.utc).isoformat()
-                job.error_message = "Cancelled by operator."
-                self.grant_store.revoke_grants_for_job(job_id, reason="job_cancelled_by_operator")
-                self.save_queue(jobs)
-                return job
-        raise KeyError(f"Job [{job_id}] not found.")
+        """Atomically transition a non-terminal job to authoritative `cancelled` and revoke any bound grant."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        def _do_cancel(job: QueuedResearchJob) -> None:
+            assert_valid_job_transition(job.status, "cancelled")
+            job.status = "cancelled"
+            job.retry_eligible = False
+            job.finished_at_utc = now_iso
+            job.error_message = "Cancelled by operator."
+
+        try:
+            updated, _ = self.mutate_job_atomic(job_id, _do_cancel)
+        except InvalidJobTransitionError as exc:
+            raise ValueError(str(exc)) from exc
+
+        # Level 4 (after Level 2 released!): immediately revoke any grant bound to cancelled job
+        self.grant_store.revoke_grants_for_job(job_id, reason="job_cancelled_by_operator")
+        return updated
 
     # ------------------------------------------------------------------
     # Active-Process-Safe Crash Recovery & Dead-Lock Reclamation
     # ------------------------------------------------------------------
 
     def recover_stale_jobs_detailed(self, *, stale_after_seconds: int | None = None) -> dict[str, Any]:
-        """Verify process identity before reclaiming locks and safely recover dead jobs without stealing live locks.
-
-        SAFETY INVARIANTS:
-          - NEVER reclaims a lock owned by a verified-alive or unverifiable OS process (even if heartbeat is old).
-          - NEVER marks a job belonging to an active/unverifiable lock owner as interrupted.
-          - External NVIDIA interrupted jobs are NEVER automatically retried AND any bound grant is permanently revoked.
-          - Local deterministic interrupted jobs transition interrupted -> queued (up to max_local_retries).
-        """
-        jobs = self.load_queue()
+        """Verify process identity before reclaiming locks and atomically recover dead jobs without stealing live locks."""
         state = self.load_state()
         stale_s = int(stale_after_seconds if stale_after_seconds is not None else state.stale_lock_seconds)
         now = datetime.now(timezone.utc)
@@ -897,10 +1184,9 @@ class BackgroundResearchWorker:
         reclaimed_lock, lock_info = self.lock_manager.try_reclaim_dead_lock(stale_after_seconds=float(stale_s))
         live_locked_job_id: str | None = None
         if lock_info["locked"] and not reclaimed_lock:
-            # Active or unverifiable process owns the lock -> DO NOT touch its active job!
             live_locked_job_id = (lock_info.get("details") or {}).get("job_id")
 
-        # Also run orphaned-process reconciliation in SharedBudgetLedger (moves crashed in-flight calls -> unresolved!)
+        # Run orphaned-process reconciliation in SharedBudgetLedger (moves crashed in-flight calls -> unresolved!)
         try:
             self.budget_ledger.snapshot()
         except Exception:  # noqa: BLE001
@@ -909,88 +1195,99 @@ class BackgroundResearchWorker:
         recovered_to_queue = 0
         marked_interrupted_no_retry = 0
         exhausted_failed = 0
-        revoked_grants = 0
+        jobs_needing_grant_revocation: list[tuple[str, str]] = []
+        any_running_remaining = False
 
-        for job in jobs:
-            if live_locked_job_id is not None and job.job_id == live_locked_job_id:
-                continue
+        # Level 2 atomic queue transaction (never holds Level 4 grant lock inside!)
+        with self._queue_transaction() as jobs:
+            for job in jobs:
+                if live_locked_job_id is not None and job.job_id == live_locked_job_id:
+                    if job.status in ("running", "validating"):
+                        any_running_remaining = True
+                    continue
 
-            if job.status not in ("running", "validating", "recoverable"):
-                # Checkpoint 6: ensure terminal/interrupted jobs never leave active grants dangling!
-                if job.status in ("interrupted", "failed", "cancelled", "completed", "completed_degraded", "budget_exhausted"):
-                    revoked_grants += self.grant_store.revoke_grants_for_job(
-                        job.job_id, reason=f"recovery_cleanup_for_{job.status}_job"
-                    )
-                continue
+                if job.status not in ("running", "validating", "recoverable"):
+                    if is_terminal_job_status(job.status):
+                        jobs_needing_grant_revocation.append((job.job_id, f"recovery_cleanup_for_{job.status}_job"))
+                    continue
 
-            if job.status == "recoverable":
-                if job.requested_provider == "nvidia_nim" or not job.retry_eligible:
+                if job.status == "recoverable":
+                    if job.requested_provider == "nvidia_nim" or not job.retry_eligible:
+                        assert_valid_job_transition(job.status, "interrupted")
+                        job.status = "interrupted"
+                        job.retry_eligible = False
+                        job.finished_at_utc = now.isoformat()
+                        job.error_message = (
+                            "External NVIDIA job interrupted; automatic retry prohibited and grant permanently revoked."
+                        )
+                        jobs_needing_grant_revocation.append((job.job_id, "interrupted_external_job_recovery"))
+                        marked_interrupted_no_retry += 1
+                    else:
+                        assert_valid_job_transition(job.status, "queued")
+                        job.status = "queued"
+                        job.recovery_attempts += 1
+                        job.started_at_utc = None
+                        job.execution_owner_id = None
+                        job.current_stage = None
+                        job.current_agent = None
+                        recovered_to_queue += 1
+                    continue
+
+                ref_ts_str = job.heartbeat_utc or job.started_at_utc
+                ref_ts = datetime.fromisoformat(ref_ts_str.replace("Z", "+00:00")) if ref_ts_str else now
+                age_s = (now - ref_ts).total_seconds()
+                if not reclaimed_lock and age_s < stale_s:
+                    any_running_remaining = True
+                    continue
+
+                job.partial_evidence = {
+                    "interrupted_at_utc": now.isoformat(),
+                    "last_stage": job.current_stage,
+                    "last_agent": job.current_agent,
+                    "completed_agents": list(job.completed_agents),
+                    "stale_age_seconds": round(age_s, 1),
+                    "dead_lock_reclaimed": reclaimed_lock,
+                }
+
+                if job.requested_provider == "nvidia_nim":
+                    assert_valid_job_transition(job.status, "interrupted")
                     job.status = "interrupted"
                     job.retry_eligible = False
                     job.finished_at_utc = now.isoformat()
                     job.error_message = (
-                        "External NVIDIA job interrupted; automatic retry prohibited and grant permanently revoked."
+                        "Interrupted during external NVIDIA inference; automatic retry prohibited and grant permanently revoked."
                     )
-                    revoked_grants += self.grant_store.revoke_grants_for_job(
-                        job.job_id, reason="interrupted_external_job_recovery"
-                    )
+                    jobs_needing_grant_revocation.append((job.job_id, "interrupted_external_job_recovery"))
                     marked_interrupted_no_retry += 1
-                else:
+                    state.interrupted_job_count += 1
+                elif job.recovery_attempts < job.max_local_retries:
+                    assert_valid_job_transition(job.status, "recoverable")
+                    job.status = "recoverable"
+                    assert_valid_job_transition(job.status, "queued")
                     job.status = "queued"
                     job.recovery_attempts += 1
                     job.started_at_utc = None
-                    job.current_stage = None
+                    job.execution_owner_id = None
+                    job.current_stage = "recovered_pending_reclaim"
                     job.current_agent = None
+                    job.error_message = (
+                        f"Recovered from dead lock/interruption (attempt {job.recovery_attempts}/{job.max_local_retries}); requeued."
+                    )
                     recovered_to_queue += 1
-                continue
+                else:
+                    assert_valid_job_transition(job.status, "failed")
+                    job.status = "failed"
+                    job.retry_eligible = False
+                    job.finished_at_utc = now.isoformat()
+                    job.error_message = "Marked failed after exhausting local crash-recovery retry limit."
+                    exhausted_failed += 1
+                    state.failed_job_count += 1
 
-            ref_ts_str = job.heartbeat_utc or job.started_at_utc
-            ref_ts = datetime.fromisoformat(ref_ts_str.replace("Z", "+00:00")) if ref_ts_str else now
-            age_s = (now - ref_ts).total_seconds()
-            # Reclaim immediately if we just proved the owner process died, OR if unlocked and heartbeat is stale
-            if not reclaimed_lock and age_s < stale_s:
-                continue
+        # Level 4: revoke grants after releasing Level 2 queue lock
+        revoked_grants = 0
+        for jid, rev_reason in jobs_needing_grant_revocation:
+            revoked_grants += self.grant_store.revoke_grants_for_job(jid, reason=rev_reason)
 
-            job.partial_evidence = {
-                "interrupted_at_utc": now.isoformat(),
-                "last_stage": job.current_stage,
-                "last_agent": job.current_agent,
-                "completed_agents": list(job.completed_agents),
-                "stale_age_seconds": round(age_s, 1),
-                "dead_lock_reclaimed": reclaimed_lock,
-            }
-
-            if job.requested_provider == "nvidia_nim":
-                job.status = "interrupted"
-                job.retry_eligible = False
-                job.finished_at_utc = now.isoformat()
-                job.error_message = (
-                    "Interrupted during external NVIDIA inference; automatic retry prohibited and grant permanently revoked."
-                )
-                revoked_grants += self.grant_store.revoke_grants_for_job(
-                    job.job_id, reason="interrupted_external_job_recovery"
-                )
-                marked_interrupted_no_retry += 1
-                state.interrupted_job_count += 1
-            elif job.recovery_attempts < job.max_local_retries:
-                job.status = "queued"
-                job.recovery_attempts += 1
-                job.started_at_utc = None
-                job.current_stage = "recovered_pending_reclaim"
-                job.current_agent = None
-                job.error_message = (
-                    f"Recovered from dead lock/interruption (attempt {job.recovery_attempts}/{job.max_local_retries}); requeued."
-                )
-                recovered_to_queue += 1
-            else:
-                job.status = "failed"
-                job.retry_eligible = False
-                job.finished_at_utc = now.isoformat()
-                job.error_message = "Marked failed after exhausting local crash-recovery retry limit."
-                exhausted_failed += 1
-                state.failed_job_count += 1
-
-        # Also revoke any active grant marked `ever_started=True` when no live lock is running!
         if live_locked_job_id is None:
             active_grant = self.grant_store.get_active_grant()
             if active_grant is not None and active_grant.ever_started:
@@ -1003,11 +1300,10 @@ class BackgroundResearchWorker:
         total_changed = recovered_to_queue + marked_interrupted_no_retry + exhausted_failed
         if total_changed > 0 or reclaimed_lock:
             state.recovered_job_count += recovered_to_queue
-            if state.current_job_id and all(j.status not in ("running", "validating") for j in jobs):
+            if state.current_job_id and not any_running_remaining:
                 state.current_job_id = None
                 state.current_stage = None
                 state.current_agent = None
-            self.save_queue(jobs)
             self.save_state(state)
 
         return {
@@ -1024,7 +1320,7 @@ class BackgroundResearchWorker:
         return int(self.recover_stale_jobs_detailed(stale_after_seconds=stale_after_seconds)["total_recovered"])
 
     # ------------------------------------------------------------------
-    # Single-Job Claiming & Execution (All 6 Grant Checkpoints + Independent Heartbeat)
+    # Single-Job Claiming & Execution (Atomic Queue + Fencing + Wall-Clock Deadline)
     # ------------------------------------------------------------------
 
     def process_one(
@@ -1036,8 +1332,16 @@ class BackgroundResearchWorker:
         stale_after_seconds: int | None = None,
         heartbeat_interval_seconds: float = 5.0,
     ) -> dict[str, Any]:
-        """Atomically claim and execute at most one queued job within all centralized safety, lock & grant controls."""
-        recovery_summary = self.recover_stale_jobs_detailed(stale_after_seconds=stale_after_seconds)
+        """Atomically claim and execute at most one queued job with fencing, terminal protection & hard deadlines."""
+        try:
+            recovery_summary = self.recover_stale_jobs_detailed(stale_after_seconds=stale_after_seconds)
+        except CorruptedWorkerQueueError as q_err:
+            return {
+                "processed": False,
+                "reason": f"Fail-closed: {q_err}",
+                "corrupted_queue": True,
+            }
+
         state = self.load_state()
         ledger_snap = self.budget_ledger.snapshot()
 
@@ -1087,24 +1391,34 @@ class BackgroundResearchWorker:
                 "recovery": recovery_summary,
             }
 
-        jobs = self.load_queue()
-        target = next((j for j in jobs if j.status == "queued"), None)
-        if target is None:
+        try:
+            queued_snapshot = self.load_queue()
+        except CorruptedWorkerQueueError as q_err:
+            return {
+                "processed": False,
+                "reason": f"Fail-closed: {q_err}",
+                "corrupted_queue": True,
+                "recovery": recovery_summary,
+            }
+
+        candidate = next((j for j in queued_snapshot if j.status == "queued"), None)
+        if candidate is None:
             self.update_heartbeat(stage="idle", agent=None)
             return {"processed": False, "reason": "Queue is empty.", "recovery": recovery_summary}
 
-        # Level 1 Lock: Acquire active-process-safe single-worker lock BEFORE mutating job state
+        job_id = candidate.job_id
+
+        # Level 1 Lock: Acquire active-process-safe single-worker lock BEFORE claiming job
         try:
-            lock_doc = self.acquire_worker_lock(job_id=target.job_id, stale_after_seconds=stale_after_seconds)
+            lock_doc = self.acquire_worker_lock(job_id=job_id, stale_after_seconds=stale_after_seconds)
             owner_id = str(lock_doc["owner_id"])
         except (LockOwnershipError, RuntimeError) as lock_err:
             return {"processed": False, "reason": str(lock_err), "recovery": recovery_summary}
 
-        # Independent heartbeat thread keeps lock fresh even during 120s NVIDIA HTTP requests!
         hb_thread = LockHeartbeatThread(
             lock_manager=self.lock_manager,
             owner_id=owner_id,
-            job_id=target.job_id,
+            job_id=job_id,
             interval_seconds=heartbeat_interval_seconds,
         )
         hb_thread.start()
@@ -1114,18 +1428,37 @@ class BackgroundResearchWorker:
         resolved_grant_id: str | None = None
         grant_revocation_reason: str | None = None
         grant_terminal_status: Literal["consumed_completed", "revoked"] = "revoked"
-        effective_provider = target.requested_provider
+        effective_provider = candidate.requested_provider
+        exec_generation: int | None = None
+        claimed_target: QueuedResearchJob = candidate
+        local_stage_transitions: list[dict[str, Any]] = []
+        last_stage: str | None = None
+        last_agent: str | None = None
+        last_completed_agents: list[str] = []
 
-        def _record_transition(stage_name: str, agent_name: str | None = None) -> None:
-            target.stage_transitions.append(
-                {
-                    "stage": stage_name,
-                    "agent": agent_name,
-                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                }
-            )
+        def _append_transition(job_obj: QueuedResearchJob, stage_name: str, agent_name: str | None = None) -> None:
+            entry = {
+                "stage": stage_name,
+                "agent": agent_name,
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            job_obj.stage_transitions.append(entry)
+            local_stage_transitions.append(entry)
 
         try:
+            # Re-read fresh job state under Level 2 lock before validating
+            fresh_jobs = self.load_queue()
+            target = next((j for j in fresh_jobs if j.job_id == job_id), None)
+            if target is None or target.status != "queued":
+                return {
+                    "processed": False,
+                    "job_id": job_id,
+                    "reason": f"Job [{job_id}] is no longer queued (status={target.status if target else 'missing'}).",
+                    "recovery": recovery_summary,
+                }
+            claimed_target = target
+            effective_provider = target.requested_provider
+
             # Re-validate dataset integrity & complete job configuration BEFORE claiming!
             safe_ds = self.storage.resolve_safe_path(target.dataset_path)
             if not safe_ds.is_file():
@@ -1166,7 +1499,6 @@ class BackgroundResearchWorker:
                 raise ExternalGrantError(
                     "Immutable job configuration fingerprint mismatch; job config was modified after enqueue."
                 )
-            target.config_fingerprint = recomputed_fp
 
             # CHECKPOINT 1 (Before claiming an external job): Validate SingleJobExternalGrant!
             if effective_provider == "nvidia_nim":
@@ -1174,8 +1506,8 @@ class BackgroundResearchWorker:
                 try:
                     self.grant_store.validate_grant(
                         grant_id=resolved_grant_id,
-                        job_id=target.job_id,
-                        config_fingerprint=target.config_fingerprint,
+                        job_id=job_id,
+                        config_fingerprint=recomputed_fp,
                         model=target.model_override or DEFAULT_NVIDIA_MODEL,
                         dataset_sha256=actual_sha,
                         provider="nvidia_nim",
@@ -1184,50 +1516,75 @@ class BackgroundResearchWorker:
                         forbid_if_ever_started=True,
                     )
                 except ExternalGrantError as grant_err:
-                    target.status = "failed"
-                    target.retry_eligible = False
-                    target.finished_at_utc = datetime.now(timezone.utc).isoformat()
-                    target.error_message = f"Blocked unauthorized external NVIDIA background job: {grant_err}"
+                    err_msg = f"Blocked unauthorized external NVIDIA background job: {grant_err}"
+
+                    def _mark_unauth(j: QueuedResearchJob) -> None:
+                        j.status = "failed"
+                        j.retry_eligible = False
+                        j.finished_at_utc = datetime.now(timezone.utc).isoformat()
+                        j.error_message = err_msg
+
+                    self.mutate_job_atomic(job_id, _mark_unauth, allow_terminal_audit=True)
+                    state = self.load_state()
                     state.failed_job_count += 1
                     state.current_job_id = None
                     state.current_stage = None
                     state.current_agent = None
-                    self.save_queue(jobs)
                     self.save_state(state)
                     return {
                         "processed": True,
-                        "job_id": target.job_id,
+                        "job_id": job_id,
                         "status": "failed",
-                        "error": target.error_message,
+                        "error": err_msg,
                         "recovery": recovery_summary,
                     }
 
-            # Stage 1: Validating
-            target.status = "validating"
-            target.current_stage = "validating_inputs_and_budgets"
-            target.current_agent = None
-            target.completed_agents = []
-            target.started_at_utc = datetime.now(timezone.utc).isoformat()
-            target.heartbeat_utc = target.started_at_utc
-            _record_transition("validating_inputs_and_budgets")
-            self.save_queue(jobs)
+            # Stage 1: Atomic Claim & Fencing Generation Assignment (Level 2)
+            now_claim = datetime.now(timezone.utc).isoformat()
+
+            def _claim_job(j: QueuedResearchJob) -> None:
+                if j.status != "queued":
+                    raise InvalidJobTransitionError(f"Job [{job_id}] changed to [{j.status}] before atomic claim.")
+                j.status = "validating"
+                j.execution_owner_id = owner_id
+                j.execution_generation = int(j.execution_generation) + 1
+                j.config_fingerprint = recomputed_fp
+                j.current_stage = "validating_inputs_and_budgets"
+                j.current_agent = None
+                j.completed_agents = []
+                j.started_at_utc = now_claim
+                j.heartbeat_utc = now_claim
+                _append_transition(j, "validating_inputs_and_budgets")
+
+            claimed_target, claim_ok = self.mutate_job_atomic(job_id, _claim_job)
+            if not claim_ok:
+                return {
+                    "processed": False,
+                    "job_id": job_id,
+                    "status": claimed_target.status,
+                    "reason": f"Job [{job_id}] reached terminal state [{claimed_target.status}] before claim.",
+                    "recovery": recovery_summary,
+                }
+            exec_generation = claimed_target.execution_generation
+            last_stage = "validating_inputs_and_budgets"
+
             self.update_heartbeat(
                 owner_id=owner_id,
-                job_id=target.job_id,
+                job_id=job_id,
                 stage="validating_inputs_and_budgets",
                 agent=None,
                 completed_agents=[],
             )
 
             # CHECKPOINT 4 (Before reserving request & token budgets): Re-validate grant caps!
-            req_need = target.max_requests if effective_provider == "nvidia_nim" else 0
-            tok_need = target.token_budget if effective_provider == "nvidia_nim" else 0
+            req_need = claimed_target.max_requests if effective_provider == "nvidia_nim" else 0
+            tok_need = claimed_target.token_budget if effective_provider == "nvidia_nim" else 0
             if effective_provider == "nvidia_nim" and resolved_grant_id is not None:
                 self.grant_store.validate_grant(
                     grant_id=resolved_grant_id,
-                    job_id=target.job_id,
-                    config_fingerprint=target.config_fingerprint,
-                    model=target.model_override or DEFAULT_NVIDIA_MODEL,
+                    job_id=job_id,
+                    config_fingerprint=recomputed_fp,
+                    model=claimed_target.model_override or DEFAULT_NVIDIA_MODEL,
                     dataset_sha256=actual_sha,
                     provider="nvidia_nim",
                     require_remaining_requests=req_need,
@@ -1235,11 +1592,11 @@ class BackgroundResearchWorker:
                     forbid_if_ever_started=True,
                 )
 
-            # Level 2 Lock: Atomic global concurrency (=1) + shared daily budget reservation
+            # Level 3 Lock: Atomic global concurrency (=1) + shared daily budget reservation
             try:
                 reservation = self.budget_ledger.reserve_job_budget(
                     source="background_worker",
-                    job_id=target.job_id,
+                    job_id=job_id,
                     requests_needed=req_need,
                     tokens_needed=tok_need,
                     enforce_min_interval=enforce_min_interval,
@@ -1247,49 +1604,81 @@ class BackgroundResearchWorker:
                 )
                 reservation_id = reservation.reservation_id
             except ConcurrencyLimitExceededError as conc_err:
-                # Leave queued so it is NOT marked failed while a manual Lab run holds the single global slot!
-                target.status = "queued"
-                target.started_at_utc = None
-                target.current_stage = None
-                self.save_queue(jobs)
+                def _requeue_conc(j: QueuedResearchJob) -> None:
+                    j.status = "queued"
+                    j.execution_owner_id = None
+                    j.started_at_utc = None
+                    j.current_stage = None
+
+                self.mutate_job_atomic(
+                    job_id,
+                    _requeue_conc,
+                    expected_owner_id=owner_id,
+                    expected_generation=exec_generation,
+                    allow_terminal_audit=True,
+                    late_event_label="concurrency_requeue_skipped_terminal",
+                )
                 return {
                     "processed": False,
-                    "job_id": target.job_id,
+                    "job_id": job_id,
                     "status": "queued",
                     "concurrency_blocked": True,
                     "reason": str(conc_err),
                     "recovery": recovery_summary,
                 }
             except EmergencyStopActiveError as estop_err:
-                target.status = "paused"
-                target.error_message = str(estop_err)
                 grant_revocation_reason = "emergency_stop_during_validation"
+
+                def _pause_estop(j: QueuedResearchJob) -> None:
+                    j.status = "paused"
+                    j.error_message = str(estop_err)
+
+                updated_e, _ = self.mutate_job_atomic(
+                    job_id,
+                    _pause_estop,
+                    expected_owner_id=owner_id,
+                    expected_generation=exec_generation,
+                    allow_terminal_audit=True,
+                    late_event_label="estop_during_validation_preserved_terminal",
+                )
+                state = self.load_state()
                 state.status = "emergency_stopped"
                 state.enabled = False
                 state.current_job_id = None
-                self.save_queue(jobs)
                 self.save_state(state)
                 return {
                     "processed": False,
-                    "job_id": target.job_id,
-                    "status": "paused",
+                    "job_id": job_id,
+                    "status": updated_e.status,
                     "reason": str(estop_err),
                     "recovery": recovery_summary,
                 }
             except BudgetLimitExceededError as bud_err:
-                target.status = "budget_exhausted"
-                target.finished_at_utc = datetime.now(timezone.utc).isoformat()
-                target.error_message = str(bud_err)
                 grant_revocation_reason = "shared_budget_exhausted"
+
+                def _mark_bud(j: QueuedResearchJob) -> None:
+                    j.status = "budget_exhausted"
+                    j.retry_eligible = False
+                    j.finished_at_utc = datetime.now(timezone.utc).isoformat()
+                    j.error_message = str(bud_err)
+
+                updated_b, _ = self.mutate_job_atomic(
+                    job_id,
+                    _mark_bud,
+                    expected_owner_id=owner_id,
+                    expected_generation=exec_generation,
+                    allow_terminal_audit=True,
+                    late_event_label="budget_exhausted_preserved_terminal",
+                )
+                state = self.load_state()
                 state.status = "paused"
                 state.current_job_id = None
                 state.current_stage = "budget_exhausted"
-                self.save_queue(jobs)
                 self.save_state(state)
                 return {
                     "processed": True,
-                    "job_id": target.job_id,
-                    "status": "budget_exhausted",
+                    "job_id": job_id,
+                    "status": updated_b.status,
                     "error": str(bud_err),
                     "recovery": recovery_summary,
                 }
@@ -1298,93 +1687,126 @@ class BackgroundResearchWorker:
             if effective_provider == "nvidia_nim" and resolved_grant_id is not None:
                 self.grant_store.validate_grant(
                     grant_id=resolved_grant_id,
-                    job_id=target.job_id,
-                    config_fingerprint=target.config_fingerprint,
-                    model=target.model_override or DEFAULT_NVIDIA_MODEL,
+                    job_id=job_id,
+                    config_fingerprint=recomputed_fp,
+                    model=claimed_target.model_override or DEFAULT_NVIDIA_MODEL,
                     dataset_sha256=actual_sha,
                     provider="nvidia_nim",
                     require_remaining_requests=1,
                     require_remaining_tokens=1,
                     forbid_if_ever_started=True,
                 )
-                self.grant_store.mark_started(resolved_grant_id, job_id=target.job_id)
+                self.grant_store.mark_started(resolved_grant_id, job_id=job_id)
 
-            # Stage 2: Running
-            target.status = "running"
-            target.current_stage = "loading_dataset"
-            _record_transition("loading_dataset")
-            self.save_queue(jobs)
+            # Stage 2: Atomic Transition validating -> running (aborts immediately if cancelled on disk!)
+            def _mark_running(j: QueuedResearchJob) -> None:
+                j.status = "running"
+                j.current_stage = "loading_dataset"
+                _append_transition(j, "loading_dataset")
+
+            running_job, run_applied = self.mutate_job_atomic(
+                job_id,
+                _mark_running,
+                expected_owner_id=owner_id,
+                expected_generation=exec_generation,
+                allow_terminal_audit=True,
+                late_event_label="start_aborted_already_terminal",
+            )
+            if not run_applied:
+                raise ExperimentCancelledError(
+                    f"Job [{job_id}] reached terminal state [{running_job.status}] before entering running stage."
+                )
+            last_stage = "loading_dataset"
             self.update_heartbeat(
                 owner_id=owner_id,
-                job_id=target.job_id,
+                job_id=job_id,
                 stage="loading_dataset",
                 agent=None,
                 completed_agents=[],
             )
 
-            df = self.storage.read_parquet(target.dataset_path)
+            df = self.storage.read_parquet(claimed_target.dataset_path)
             memory = ResearchMemoryStore(self.storage)
 
             nim_cfg = NvidiaNimConfig.from_env(
                 allow_external_transmission=(effective_provider == "nvidia_nim" and resolved_grant_id is not None),
-                model_override=target.model_override,
-                max_requests_per_cycle=target.max_requests,
-                token_budget_per_cycle=target.token_budget,
-                max_completion_tokens=target.max_completion_tokens,
-                reasoning_mode=target.reasoning_mode,
+                model_override=claimed_target.model_override,
+                max_requests_per_cycle=claimed_target.max_requests,
+                token_budget_per_cycle=claimed_target.token_budget,
+                max_completion_tokens=claimed_target.max_completion_tokens,
+                reasoning_mode=claimed_target.reasoning_mode,
             )
-            nim_cfg.timeout_seconds = float(target.timeout_seconds)
-            nim_cfg.experiment_deadline_seconds = float(target.deadline_seconds)
+            nim_cfg.timeout_seconds = float(claimed_target.timeout_seconds)
+            nim_cfg.experiment_deadline_seconds = float(claimed_target.deadline_seconds)
             nim_cfg.max_retries = 1  # Zero automatic external retries in background worker!
             if effective_provider == "nvidia_nim" and resolved_grant_id is not None:
                 nim_cfg.enabled = True
 
             if nim_provider is not None:
                 provider = nim_provider
-                # Ensure injected test providers STILL enforce grant + crash-safe budget ledger when running external jobs!
                 if effective_provider == "nvidia_nim":
                     if provider._budget_ledger is None:
                         provider._budget_ledger = self.budget_ledger
                     if provider._budget_job_id is None:
-                        provider._budget_job_id = target.job_id
+                        provider._budget_job_id = job_id
                     provider._budget_source = "background_worker"
                     if provider._grant_store is None and resolved_grant_id is not None:
                         provider._grant_store = self.grant_store
                         provider._grant_id = resolved_grant_id
-                        provider._grant_job_id = target.job_id
-                        provider._grant_config_fingerprint = target.config_fingerprint
+                        provider._grant_job_id = job_id
+                        provider._grant_config_fingerprint = recomputed_fp
                         provider._grant_dataset_sha256 = actual_sha
             else:
                 provider = NvidiaNimProvider(
                     config=nim_cfg,
                     storage=self.storage,
-                    rng_seed=target.random_seed,
+                    rng_seed=claimed_target.random_seed,
                     budget_ledger=self.budget_ledger if effective_provider == "nvidia_nim" else None,
-                    budget_job_id=target.job_id,
+                    budget_job_id=job_id,
                     budget_source="background_worker",
                     grant_store=self.grant_store if effective_provider == "nvidia_nim" else None,
                     grant_id=resolved_grant_id,
-                    grant_job_id=target.job_id,
-                    grant_config_fingerprint=target.config_fingerprint,
+                    grant_job_id=job_id,
+                    grant_config_fingerprint=recomputed_fp,
                     grant_dataset_sha256=actual_sha,
                 )
 
             coordinator = ResearchCoordinatorAgent(memory=memory, nim_provider=provider)
 
             def _on_stage(stage_name: str, agent_name: str | None, done_agents: list[str]) -> None:
+                nonlocal last_stage, last_agent, last_completed_agents
                 hb = self.update_heartbeat(
                     owner_id=owner_id,
-                    job_id=target.job_id,
+                    job_id=job_id,
                     stage=stage_name,
                     agent=agent_name,
                     completed_agents=done_agents,
                 )
-                target.current_stage = stage_name
-                target.current_agent = agent_name
-                target.completed_agents = list(done_agents)
-                target.heartbeat_utc = hb
-                _record_transition(stage_name, agent_name)
-                self.save_queue(jobs)
+                last_stage = stage_name
+                last_agent = agent_name
+                last_completed_agents = list(done_agents)
+
+                def _stage_mut(j: QueuedResearchJob) -> None:
+                    j.current_stage = stage_name
+                    j.current_agent = agent_name
+                    j.completed_agents = list(done_agents)
+                    j.heartbeat_utc = hb
+                    _append_transition(j, stage_name, agent_name)
+
+                # Atomic fenced update: if cancelled/interrupted concurrently, preserves terminal state & raises!
+                j_after, applied = self.mutate_job_atomic(
+                    job_id,
+                    _stage_mut,
+                    expected_owner_id=owner_id,
+                    expected_generation=exec_generation,
+                    allow_terminal_audit=True,
+                    late_event_label="late_stage_callback_blocked",
+                    late_event_details={"stage": stage_name, "agent": agent_name},
+                )
+                if not applied:
+                    raise ExperimentCancelledError(
+                        f"Job [{job_id}] reached terminal state [{j_after.status}] before stage [{stage_name}]."
+                    )
 
             def _should_cancel() -> bool:
                 cur_state = self.load_state()
@@ -1392,58 +1814,58 @@ class BackgroundResearchWorker:
                 if cur_state.emergency_stop or cur_snap.get("emergency_stop") or cur_snap.get("corrupted"):
                     return True
                 cur_jobs = self.load_queue()
-                me = next((x for x in cur_jobs if x.job_id == target.job_id), None)
-                return bool(me is not None and me.status == "cancelled")
+                me = next((x for x in cur_jobs if x.job_id == job_id), None)
+                return bool(me is not None and is_terminal_job_status(me.status))
 
             output = coordinator.run_cycle(
                 df,
-                symbol=target.symbol,
-                timeframe=target.timeframe,
-                dataset_ref=target.dataset_path,
-                dataset_id=target.dataset_id,
+                symbol=claimed_target.symbol,
+                timeframe=claimed_target.timeframe,
+                dataset_ref=claimed_target.dataset_path,
+                dataset_id=claimed_target.dataset_id,
                 dataset_sha256=actual_sha,
-                experiment_id=target.job_id,
-                seed=target.random_seed,
+                experiment_id=job_id,
+                seed=claimed_target.random_seed,
                 requested_provider=effective_provider,  # type: ignore[arg-type]
-                model_override=target.model_override,
-                strategy_override=target.strategy_override,
-                pinned_params=target.pinned_params,
-                initial_equity=target.initial_equity,
-                fixed_lots=target.fixed_lots,
-                cost_model_config=target.cost_model_config or None,
-                risk_config=target.risk_config or None,
-                max_rounds=target.max_rounds,
-                evaluation_mode=target.evaluation_mode,  # type: ignore[arg-type]
-                unlock_final_holdout=target.unlock_final_holdout,
-                experiment_deadline_seconds=float(target.deadline_seconds),
+                model_override=claimed_target.model_override,
+                strategy_override=claimed_target.strategy_override,
+                pinned_params=claimed_target.pinned_params,
+                initial_equity=claimed_target.initial_equity,
+                fixed_lots=claimed_target.fixed_lots,
+                cost_model_config=claimed_target.cost_model_config or None,
+                risk_config=claimed_target.risk_config or None,
+                max_rounds=claimed_target.max_rounds,
+                evaluation_mode=claimed_target.evaluation_mode,  # type: ignore[arg-type]
+                unlock_final_holdout=claimed_target.unlock_final_holdout,
+                experiment_deadline_seconds=float(claimed_target.deadline_seconds),
                 cancel_check=_should_cancel,
                 stage_callback=_on_stage,
                 storage=self.storage,
                 save_artifacts=True,
-                reconsideration_reason=target.reconsideration_reason,
+                reconsideration_reason=claimed_target.reconsideration_reason,
             )
 
-            # Idempotent report persistence
-            report_rel = Path("experiments") / f"{target.job_id}_worker_report.json"
-            report_path = self.storage.atomic_write_json(report_rel, output, overwrite=True)
-
+            # Finalize resource accounting FIRST (strictly separate from job-state finalization!)
+            per_call_reconciled = bool(
+                effective_provider == "nvidia_nim"
+                and provider is not None
+                and provider._budget_ledger is self.budget_ledger
+            )
+            api_u = output.get("api_usage") or {}
             is_degraded = bool(output.get("degraded", False))
-            target.status = "completed_degraded" if is_degraded else "completed"
-            target.finished_at_utc = datetime.now(timezone.utc).isoformat()
-            target.current_stage = "completed"
-            target.current_agent = None
-            target.result_persisted = True
-            target.report_path = str(report_path)
-            _record_transition("completed")
-            target.result_summary = {
-                "experiment_name": target.experiment_name,
-                "config_fingerprint": target.config_fingerprint,
+            finished_iso = datetime.now(timezone.utc).isoformat()
+            report_rel = Path("experiments") / f"{job_id}_worker_report.json"
+
+            # Check on-disk authoritative status atomically BEFORE saving final completion!
+            proposed_summary = {
+                "experiment_name": claimed_target.experiment_name,
+                "config_fingerprint": recomputed_fp,
                 "grant_id": resolved_grant_id,
                 "cycle_status": output.get("cycle_status", "completed"),
                 "degraded": is_degraded,
                 "degraded_reason": output.get("degraded_reason"),
-                "evaluation_mode": target.evaluation_mode,
-                "parameters_pinned": target.pinned_params is not None,
+                "evaluation_mode": claimed_target.evaluation_mode,
+                "parameters_pinned": claimed_target.pinned_params is not None,
                 "agent_execution_summary": output.get("agent_execution_summary"),
                 "evidence_validation_summary": output.get("evidence_validation_summary"),
                 "failure_categories": output.get("failure_categories", []),
@@ -1451,9 +1873,79 @@ class BackgroundResearchWorker:
                 "net_profit": output["backtest_summary"]["metrics"]["net_profit"],
                 "max_drawdown_pct": output["backtest_summary"]["metrics"]["max_drawdown_pct"],
                 "trade_count": output["backtest_summary"]["metrics"]["trade_count"],
-                "api_usage": output["api_usage"],
+                "api_usage": api_u,
                 "heartbeat_beats": hb_thread.beat_count,
             }
+
+            report_path_str: str | None = None
+
+            def _complete_mut(j: QueuedResearchJob) -> None:
+                nonlocal report_path_str
+                rp = self.storage.atomic_write_json(report_rel, output, overwrite=True)
+                report_path_str = str(rp)
+                j.status = "completed_degraded" if is_degraded else "completed"
+                j.finished_at_utc = finished_iso
+                j.current_stage = "completed"
+                j.current_agent = None
+                j.result_persisted = True
+                j.report_path = report_path_str
+                j.result_summary = proposed_summary
+                _append_transition(j, "completed")
+
+            final_job, completed_applied = self.mutate_job_atomic(
+                job_id,
+                _complete_mut,
+                expected_owner_id=owner_id,
+                expected_generation=exec_generation,
+                allow_terminal_audit=True,
+                late_event_label="late_completion_blocked_terminal_preserved",
+                late_event_details={
+                    "late_cycle_status": output.get("cycle_status"),
+                    "late_api_requests_used": int(api_u.get("requests_used", 0)),
+                    "late_api_tokens_used": int(api_u.get("tokens_used", 0)),
+                },
+            )
+
+            self.budget_ledger.commit_job_outcome(
+                reservation_id=reservation_id,
+                succeeded=completed_applied,
+                actual_requests=int(api_u.get("requests_used", 0)),
+                actual_tokens=int(api_u.get("tokens_used", 0)),
+                requests_already_reconciled_per_call=per_call_reconciled,
+                record_failure_streak=False,
+            )
+            reservation_id = None
+
+            if not completed_applied:
+                # Authoritative terminal state (e.g. cancelled/interrupted) was preserved!
+                # Retain late output only as a separate audit file; NEVER promote to completed!
+                late_audit_path = self.storage.atomic_write_json(
+                    Path("experiments") / f"{job_id}_late_arrival_audit.json",
+                    {
+                        "authoritative_status": final_job.status,
+                        "note": "Worker cycle returned after job was already finalized as terminal; outcome NOT promoted.",
+                        "api_usage": api_u,
+                        "messages_count": len(output.get("messages") or []),
+                        "recorded_at_utc": finished_iso,
+                    },
+                    overwrite=True,
+                )
+                grant_terminal_status = "revoked"
+                grant_revocation_reason = f"late_completion_discarded_after_{final_job.status}"
+                state = self.load_state()
+                state.current_job_id = None
+                state.current_stage = None
+                state.current_agent = None
+                state.completed_agents = []
+                self.save_state(state)
+                return {
+                    "processed": True,
+                    "job_id": job_id,
+                    "status": final_job.status,
+                    "terminal_state_preserved": True,
+                    "late_audit_path": str(late_audit_path),
+                    "recovery": recovery_summary,
+                }
 
             if is_degraded:
                 grant_terminal_status = "revoked"
@@ -1462,24 +1954,9 @@ class BackgroundResearchWorker:
                 grant_terminal_status = "consumed_completed"
                 grant_revocation_reason = "job_completed"
 
-            per_call_reconciled = bool(
-                effective_provider == "nvidia_nim"
-                and provider is not None
-                and provider._budget_ledger is self.budget_ledger
-            )
-            api_u = output.get("api_usage") or {}
-            self.budget_ledger.commit_job_outcome(
-                reservation_id=reservation_id,
-                succeeded=True,
-                actual_requests=int(api_u.get("requests_used", 0)),
-                actual_tokens=int(api_u.get("tokens_used", 0)),
-                requests_already_reconciled_per_call=per_call_reconciled,
-            )
-            reservation_id = None
-
             state = self.load_state()
             state.session_completed_count += 1
-            state.last_successful_cycle_utc = target.finished_at_utc
+            state.last_successful_cycle_utc = finished_iso
             state.current_job_id = None
             state.current_stage = None
             state.current_agent = None
@@ -1488,33 +1965,104 @@ class BackgroundResearchWorker:
                 state.enabled = False
                 state.status = "stopped"
                 state.shutdown_requested = False
-            self.save_queue(jobs)
             self.save_state(state)
 
             return {
                 "processed": True,
-                "job_id": target.job_id,
-                "status": target.status,
-                "report_path": str(report_path),
-                "result_summary": target.result_summary,
-                "stage_transitions": list(target.stage_transitions),
+                "job_id": job_id,
+                "status": final_job.status,
+                "report_path": report_path_str,
+                "result_summary": final_job.result_summary,
+                "stage_transitions": list(final_job.stage_transitions),
                 "heartbeat_beats": hb_thread.beat_count,
+                "recovery": recovery_summary,
+            }
+        except ExperimentDeadlineExceededError as dl_exc:
+            finished_iso = datetime.now(timezone.utc).isoformat()
+            grant_revocation_reason = "deadline_exceeded"
+            partial = {
+                "interrupted_by": "overall_wall_clock_deadline",
+                "last_stage": last_stage,
+                "last_agent": last_agent,
+                "completed_agents": list(last_completed_agents),
+                "confirmed_requests_before_deadline": int(provider.budget.requests_used if provider else 0),
+                "confirmed_tokens_before_deadline": int(provider.budget.tokens_used if provider else 0),
+            }
+
+            def _mark_deadline(j: QueuedResearchJob) -> None:
+                j.status = "interrupted"
+                j.deadline_exceeded = True
+                j.retry_eligible = False
+                j.finished_at_utc = finished_iso
+                j.error_message = str(dl_exc)[:400]
+                j.partial_evidence = partial
+
+            final_dl, _ = self.mutate_job_atomic(
+                job_id,
+                _mark_deadline,
+                expected_owner_id=owner_id,
+                expected_generation=exec_generation,
+                allow_terminal_audit=True,
+                late_event_label="deadline_handler_preserved_terminal",
+                late_event_details={"error": str(dl_exc)[:240]},
+            )
+            per_call_reconciled = bool(
+                effective_provider == "nvidia_nim"
+                and provider is not None
+                and provider._budget_ledger is self.budget_ledger
+            )
+            self.budget_ledger.commit_job_outcome(
+                reservation_id=reservation_id,
+                succeeded=False,
+                actual_requests=int(provider.budget.requests_used if provider else 0),
+                actual_tokens=int(provider.budget.tokens_used if provider else 0),
+                requests_already_reconciled_per_call=per_call_reconciled,
+                record_failure_streak=False,
+            )
+            reservation_id = None
+            state = self.load_state()
+            state.interrupted_job_count += 1
+            state.current_job_id = None
+            state.current_stage = None
+            state.current_agent = None
+            state.completed_agents = []
+            self.save_state(state)
+            return {
+                "processed": True,
+                "job_id": job_id,
+                "status": final_dl.status,
+                "deadline_exceeded": True,
+                "error": str(dl_exc)[:400],
                 "recovery": recovery_summary,
             }
         except (ExperimentCancelledError, EmergencyStopActiveError) as cancel_exc:
             estop_now = bool(self.budget_ledger.snapshot().get("emergency_stop", False))
-            target.status = "interrupted" if estop_now else "cancelled"
-            target.retry_eligible = False
-            target.finished_at_utc = datetime.now(timezone.utc).isoformat()
-            target.error_message = str(cancel_exc)
-            target.partial_evidence = {
-                "last_stage": target.current_stage,
-                "last_agent": target.current_agent,
-                "completed_agents": list(target.completed_agents),
+            finished_iso = datetime.now(timezone.utc).isoformat()
+            grant_revocation_reason = "emergency_stop_interrupt" if estop_now else "job_cancelled"
+            partial = {
+                "last_stage": last_stage,
+                "last_agent": last_agent,
+                "completed_agents": list(last_completed_agents),
                 "confirmed_requests_before_interrupt": int(provider.budget.requests_used if provider else 0),
                 "confirmed_tokens_before_interrupt": int(provider.budget.tokens_used if provider else 0),
             }
-            grant_revocation_reason = "emergency_stop_interrupt" if estop_now else "job_cancelled"
+
+            def _mark_cancel(j: QueuedResearchJob) -> None:
+                j.status = "interrupted" if estop_now else "cancelled"
+                j.retry_eligible = False
+                j.finished_at_utc = finished_iso
+                j.error_message = str(cancel_exc)[:400]
+                j.partial_evidence = partial
+
+            final_c, _ = self.mutate_job_atomic(
+                job_id,
+                _mark_cancel,
+                expected_owner_id=owner_id,
+                expected_generation=exec_generation,
+                allow_terminal_audit=True,
+                late_event_label="cancel_handler_preserved_terminal",
+                late_event_details={"error": str(cancel_exc)[:240]},
+            )
             per_call_reconciled = bool(
                 effective_provider == "nvidia_nim"
                 and provider is not None
@@ -1533,32 +2081,52 @@ class BackgroundResearchWorker:
             state.current_job_id = None
             state.current_stage = None
             state.current_agent = None
+            state.completed_agents = []
             if estop_now:
                 state.status = "emergency_stopped"
                 state.enabled = False
                 state.emergency_stop = True
-            self.save_queue(jobs)
             self.save_state(state)
             return {
                 "processed": True,
-                "job_id": target.job_id,
-                "status": target.status,
-                "error": target.error_message,
+                "job_id": job_id,
+                "status": final_c.status,
+                "error": final_c.error_message or str(cancel_exc),
                 "recovery": recovery_summary,
             }
         except Exception as exc:  # noqa: BLE001
-            target.status = "failed"
-            target.retry_eligible = False if effective_provider == "nvidia_nim" else target.retry_eligible
-            target.finished_at_utc = datetime.now(timezone.utc).isoformat()
-            target.error_message = str(exc)[:400]
-            target.partial_evidence = {
-                "last_stage": target.current_stage,
-                "last_agent": target.current_agent,
-                "completed_agents": list(target.completed_agents),
+            finished_iso = datetime.now(timezone.utc).isoformat()
+            grant_revocation_reason = f"job_failed:{type(exc).__name__}"
+            partial = {
+                "last_stage": last_stage,
+                "last_agent": last_agent,
+                "completed_agents": list(last_completed_agents),
                 "confirmed_requests_before_failure": int(provider.budget.requests_used if provider else 0),
                 "confirmed_tokens_before_failure": int(provider.budget.tokens_used if provider else 0),
             }
-            grant_revocation_reason = f"job_failed:{type(exc).__name__}"
+
+            def _mark_fail(j: QueuedResearchJob) -> None:
+                j.status = "failed"
+                j.retry_eligible = False if effective_provider == "nvidia_nim" else j.retry_eligible
+                j.finished_at_utc = finished_iso
+                j.error_message = str(exc)[:400]
+                j.partial_evidence = partial
+
+            try:
+                final_f, applied_fail = self.mutate_job_atomic(
+                    job_id,
+                    _mark_fail,
+                    expected_owner_id=owner_id if exec_generation is not None else None,
+                    expected_generation=exec_generation,
+                    allow_terminal_audit=True,
+                    late_event_label="late_exception_blocked_terminal_preserved",
+                    late_event_details={"exception": type(exc).__name__, "message": str(exc)[:240]},
+                )
+                out_status = final_f.status
+            except Exception:  # noqa: BLE001
+                applied_fail = False
+                out_status = "failed"
+
             per_call_reconciled = bool(
                 effective_provider == "nvidia_nim"
                 and provider is not None
@@ -1571,31 +2139,31 @@ class BackgroundResearchWorker:
                     actual_requests=int(provider.budget.requests_used if provider else 0),
                     actual_tokens=int(provider.budget.tokens_used if provider else 0),
                     requests_already_reconciled_per_call=per_call_reconciled,
-                    record_failure_streak=True,
+                    record_failure_streak=applied_fail,
                 )
             except Exception:  # noqa: BLE001
                 pass
             reservation_id = None
             state = self.load_state()
-            state.failed_job_count += 1
+            if applied_fail:
+                state.failed_job_count += 1
             state.current_job_id = None
             state.current_stage = None
             state.current_agent = None
+            state.completed_agents = []
             snap = self.budget_ledger.snapshot()
             if snap.get("healthy") and snap["consecutive_failures"] >= snap["policy"]["max_consecutive_failures"]:
                 state.status = "paused"
                 state.enabled = False
-            self.save_queue(jobs)
             self.save_state(state)
             return {
                 "processed": True,
-                "job_id": target.job_id,
-                "status": "failed",
-                "error": target.error_message,
+                "job_id": job_id,
+                "status": out_status,
+                "error": str(exc)[:400],
                 "recovery": recovery_summary,
             }
         finally:
-            # Always revoke any single-job external grant on exit (never remains active after job finishes/fails/interrupts!)
             if resolved_grant_id is not None:
                 try:
                     self.grant_store.revoke_grant(
@@ -1622,14 +2190,21 @@ class BackgroundResearchWorker:
                     )
                 except Exception:  # noqa: BLE001
                     pass
-            # Cleanly terminate independent heartbeat thread BEFORE releasing owner-verified Level 1 lock
             hb_thread.stop()
             self.lock_manager.release(owner_id)
 
     def status_snapshot(self) -> dict[str, Any]:
         """Return authoritative live worker, owner-verified lock, grant, budget, storage, memory & registry telemetry."""
         state = self.load_state()
-        jobs = self.load_queue()
+        queue_healthy = True
+        queue_error: str | None = None
+        try:
+            jobs = self.load_queue()
+        except CorruptedWorkerQueueError as exc:
+            jobs = []
+            queue_healthy = False
+            queue_error = str(exc)
+
         budget_snap = self.budget_ledger.snapshot()
         grant_snap = self.grant_store.snapshot()
         reg_summary = self.registry.summarize()
@@ -1648,6 +2223,9 @@ class BackgroundResearchWorker:
 
         return {
             "state": asdict(state),
+            "queue_healthy": queue_healthy,
+            "queue_corrupted": not queue_healthy,
+            "queue_error": queue_error,
             "lock": self.inspect_lock(),
             "external_authorization": grant_snap,
             "queue_depth": sum(1 for j in jobs if j.status == "queued"),

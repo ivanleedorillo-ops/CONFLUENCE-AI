@@ -1,19 +1,25 @@
-"""Centralized, crash-safe, atomically locked global concurrency & shared budget ledger (V1.4.1).
+"""Centralized, crash-safe, atomically locked global concurrency & shared budget ledger (V1.4.1b).
 
 NON-NEGOTIABLE INVARIANTS:
   - Single authoritative global concurrency gate (`max_concurrent_experiments = 1`) shared across
     manual AI Experimentation Lab runs, background worker jobs, CLI executions, and Laravel jobs.
-  - Lock acquisition hierarchy: Level 2 (acquired AFTER Level 1 worker.lock if held, BEFORE Level 3 external_grant.lock).
+  - Lock acquisition hierarchy: Level 3 (after Level 1 worker.lock and Level 2 .worker_queue.lock,
+    before Level 4 .external_grant.lock).
   - Explicitly distinguishes:
       available budget | reserved budget | confirmed actual consumption |
-      unresolved potential consumption | released unused reservations | detected budget violations.
+      unresolved potential consumption | released unused reservations |
+      reconciled late responses | detected budget violations | integrity warnings.
   - Tracks every external request with a unique `request_id` persisted BEFORE HTTP dispatch.
   - Interrupted/crashed requests move to `unresolved_requests` (NEVER assumed 0 tokens, NEVER auto-released).
+  - Late authoritative responses for requests in `unresolved_requests` reconcile cleanly into confirmed usage
+    (deduplicated by `request_id`, zero double-counting, releasing only genuinely unused allowance, and
+    flagging conflicting duplicates with integrity warnings without silently mutating confirmed totals).
   - Historical `logs/nim_usage_telemetry.json` consumption is reconciled idempotently (exactly once per UTC day;
     zero double-counting; original telemetry file untouched).
   - Corrupted ledger files FAIL CLOSED (`CorruptedBudgetLedgerError`) rather than silently resetting budgets to zero!
-  - Emergency stop preserves confirmed spend AND moves in-flight reservations to `unresolved_requests` (never erases them).
-  - Clearing emergency stop NEVER resets daily usage, NEVER erases unresolved spend, and NEVER reactivates revoked grants.
+  - Cross-midnight accounting policy: every request is charged strictly to its originating `day_utc` recorded
+    at dispatch (`begin_external_request`); UTC day rollover never double-charges across two days and never
+    erases prior unresolved entries.
 """
 
 from __future__ import annotations
@@ -165,6 +171,9 @@ class SharedBudgetLedger:
             "active_reservations": [],
             "in_flight_requests": [],
             "unresolved_requests": [],
+            "reconciled_requests": {},
+            "late_reconciliations": [],
+            "integrity_warnings": [],
             "reconciled_telemetry_baselines": {},
             "budget_violations": [],
             "days": {},
@@ -211,6 +220,12 @@ class SharedBudgetLedger:
             doc["in_flight_requests"] = []
         if not isinstance(doc.get("unresolved_requests"), list):
             doc["unresolved_requests"] = []
+        if not isinstance(doc.get("reconciled_requests"), dict):
+            doc["reconciled_requests"] = {}
+        if not isinstance(doc.get("late_reconciliations"), list):
+            doc["late_reconciliations"] = []
+        if not isinstance(doc.get("integrity_warnings"), list):
+            doc["integrity_warnings"] = []
         if not isinstance(doc.get("reconciled_telemetry_baselines"), dict):
             doc["reconciled_telemetry_baselines"] = {}
         if not isinstance(doc.get("budget_violations"), list):
@@ -683,27 +698,164 @@ class SharedBudgetLedger:
         self,
         *,
         request_id: str,
-        confirmed_tokens: int,
+        confirmed_tokens: int | None,
         succeeded: bool = True,
         http_status: int | None = None,
+        job_id: str | None = None,
+        grant_id: str | None = None,
+        authoritative_usage_available: bool = True,
     ) -> dict[str, Any]:
-        """Reconcile a dispatched external request with authoritative provider usage (idempotent by request_id)."""
+        """Reconcile an external request from `in_flight_requests` OR `unresolved_requests` (strictly idempotent).
+
+        SAFETY INVARIANTS:
+          - Supports late authoritative provider responses for entries already moved to `unresolved_requests`
+            (e.g., after emergency stop or interruption) without double-counting.
+          - Duplicate identical reconciliations are no-ops; conflicting duplicates emit an integrity warning
+            and NEVER silently overwrite confirmed totals.
+          - Unknown `request_id` values NEVER fabricate consumption records.
+          - Missing or negative authoritative usage NEVER assumes zero tokens; retains/moves entry as unresolved.
+          - Charges strictly to the originating `day_utc` recorded at dispatch (clean across UTC midnight rollover).
+        """
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
             self._reconcile_historical_telemetry_unlocked(doc)
-            inflight = next((r for r in doc["in_flight_requests"] if r.get("request_id") == request_id), None)
-            if inflight is None:
-                return {"reconciled": False, "reason": "request_id_not_in_flight"}
+            now_iso = datetime.now(timezone.utc).isoformat()
 
-            doc["in_flight_requests"] = [r for r in doc["in_flight_requests"] if r.get("request_id") != request_id]
-            day_key = str(inflight.get("day_utc") or self._today_utc())
+            # 1. Check already-reconciled registry first (handles exact & conflicting duplicate responses!)
+            prior = doc["reconciled_requests"].get(request_id)
+            if isinstance(prior, dict):
+                prior_tokens = int(prior.get("confirmed_tokens", 0))
+                if (
+                    authoritative_usage_available
+                    and confirmed_tokens is not None
+                    and int(confirmed_tokens) != prior_tokens
+                ):
+                    warn = {
+                        "type": "conflicting_duplicate_reconciliation",
+                        "request_id": request_id,
+                        "job_id": prior.get("job_id"),
+                        "prior_confirmed_tokens": prior_tokens,
+                        "conflicting_tokens": int(confirmed_tokens),
+                        "recorded_at_utc": now_iso,
+                        "message": (
+                            f"Conflicting duplicate reconciliation for [{request_id}]: prior confirmed={prior_tokens} "
+                            f"vs incoming={int(confirmed_tokens)}; original totals preserved pending investigation."
+                        ),
+                    }
+                    doc["integrity_warnings"].append(warn)
+                    self._write_doc_unlocked(doc)
+                    return {
+                        "reconciled": False,
+                        "duplicate": True,
+                        "conflicting": True,
+                        "reason": "conflicting_duplicate_reconciliation",
+                        "warning": warn["message"],
+                    }
+                return {
+                    "reconciled": False,
+                    "duplicate": True,
+                    "conflicting": False,
+                    "reason": "duplicate_reconciliation_ignored",
+                }
+
+            # 2. Locate original request record in either in_flight_requests OR unresolved_requests
+            source_bucket: str | None = None
+            record = next((r for r in doc["in_flight_requests"] if r.get("request_id") == request_id), None)
+            if record is not None:
+                source_bucket = "in_flight"
+            else:
+                record = next((r for r in doc["unresolved_requests"] if r.get("request_id") == request_id), None)
+                if record is not None:
+                    source_bucket = "unresolved"
+
+            if record is None or source_bucket is None:
+                # Also guard legacy days[*].confirmed_request_ids without reconciled_requests entry
+                for d_bucket in doc["days"].values():
+                    if isinstance(d_bucket, dict) and request_id in (d_bucket.get("confirmed_request_ids") or []):
+                        return {
+                            "reconciled": False,
+                            "duplicate": True,
+                            "conflicting": False,
+                            "reason": "duplicate_reconciliation_ignored",
+                        }
+                return {"reconciled": False, "reason": "unknown_request_id"}
+
+            # 3. Verify job_id & grant_id association when supplied
+            if job_id is not None and str(record.get("job_id")) != str(job_id):
+                warn = {
+                    "type": "reconciliation_job_mismatch",
+                    "request_id": request_id,
+                    "expected_job_id": record.get("job_id"),
+                    "provided_job_id": job_id,
+                    "recorded_at_utc": now_iso,
+                }
+                doc["integrity_warnings"].append(warn)
+                self._write_doc_unlocked(doc)
+                return {"reconciled": False, "reason": "job_id_mismatch"}
+
+            if grant_id is not None and record.get("grant_id") is not None and str(record.get("grant_id")) != str(grant_id):
+                warn = {
+                    "type": "reconciliation_grant_mismatch",
+                    "request_id": request_id,
+                    "expected_grant_id": record.get("grant_id"),
+                    "provided_grant_id": grant_id,
+                    "recorded_at_utc": now_iso,
+                }
+                doc["integrity_warnings"].append(warn)
+                self._write_doc_unlocked(doc)
+                return {"reconciled": False, "reason": "grant_id_mismatch"}
+
+            # 4. Validate authoritative provider usage — NEVER assume missing/invalid usage equals zero!
+            if (not authoritative_usage_available) or confirmed_tokens is None or int(confirmed_tokens) < 0:
+                if source_bucket == "in_flight":
+                    doc["in_flight_requests"] = [
+                        r for r in doc["in_flight_requests"] if r.get("request_id") != request_id
+                    ]
+                    doc["unresolved_requests"].append(
+                        {
+                            **record,
+                            "status": "unresolved",
+                            "unresolved_at_utc": now_iso,
+                            "unresolved_reason": "missing_or_invalid_authoritative_usage",
+                        }
+                    )
+                    parent_job = str(record.get("job_id"))
+                    reserved_in = int(record.get("reserved_tokens", 0))
+                    for res in doc["active_reservations"]:
+                        if str(res.get("job_id")) == parent_job:
+                            res["requests_reserved"] = max(0, int(res.get("requests_reserved", 0)) - 1)
+                            res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - reserved_in)
+                            break
+                    self._write_doc_unlocked(doc)
+                return {
+                    "reconciled": False,
+                    "retained_unresolved": True,
+                    "reason": "missing_or_invalid_authoritative_usage",
+                }
+
+            # 5. Remove atomically from originating bucket (in_flight OR unresolved)
+            if source_bucket == "in_flight":
+                doc["in_flight_requests"] = [
+                    r for r in doc["in_flight_requests"] if r.get("request_id") != request_id
+                ]
+            else:
+                doc["unresolved_requests"] = [
+                    r for r in doc["unresolved_requests"] if r.get("request_id") != request_id
+                ]
+
+            day_key = str(record.get("day_utc") or self._today_utc())
             day = self._day_bucket(doc, day_key)
             if request_id in day["confirmed_request_ids"]:
                 self._write_doc_unlocked(doc)
-                return {"reconciled": False, "reason": "duplicate_reconciliation_ignored"}
+                return {
+                    "reconciled": False,
+                    "duplicate": True,
+                    "conflicting": False,
+                    "reason": "duplicate_reconciliation_ignored",
+                }
 
-            reserved = int(inflight.get("reserved_tokens", 0))
-            actual = max(0, int(confirmed_tokens))
+            reserved = int(record.get("reserved_tokens", 0))
+            actual = int(confirmed_tokens)
             day["api_requests"] = int(day["api_requests"]) + 1
             day["api_tokens"] = int(day["api_tokens"]) + actual
             day["confirmed_request_ids"].append(request_id)
@@ -717,27 +869,53 @@ class SharedBudgetLedger:
                 doc["budget_violations"].append(
                     {
                         "request_id": request_id,
-                        "job_id": inflight.get("job_id"),
+                        "job_id": record.get("job_id"),
+                        "grant_id": record.get("grant_id"),
                         "day_utc": day_key,
+                        "reconciled_from": source_bucket,
                         "reserved_tokens": reserved,
                         "confirmed_tokens": actual,
                         "overshoot_tokens": actual - reserved,
-                        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+                        "recorded_at_utc": now_iso,
                     }
                 )
 
-            # Decrement remaining parent job reservation by 1 request and reserved/actual tokens
-            parent_job = str(inflight.get("job_id"))
-            for res in doc["active_reservations"]:
-                if str(res.get("job_id")) == parent_job:
-                    res["requests_reserved"] = max(0, int(res.get("requests_reserved", 0)) - 1)
-                    res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - max(reserved, actual))
-                    break
+            audit_rec = {
+                "request_id": request_id,
+                "job_id": record.get("job_id"),
+                "grant_id": record.get("grant_id"),
+                "model": record.get("model"),
+                "day_utc": day_key,
+                "reconciled_from": source_bucket,
+                "reserved_tokens": reserved,
+                "confirmed_tokens": actual,
+                "released_unused_tokens": released,
+                "budget_overshoot": overshoot,
+                "http_status": http_status,
+                "succeeded": succeeded,
+                "reconciled_at_utc": now_iso,
+            }
+            doc["reconciled_requests"][request_id] = audit_rec
+            if source_bucket == "unresolved":
+                doc["late_reconciliations"].append(audit_rec)
+
+            # Decrement parent job reservation ONLY when transitioning from in_flight
+            # (unresolved entries already adjusted/cleared parent reservation upon transition).
+            if source_bucket == "in_flight":
+                parent_job = str(record.get("job_id"))
+                for res in doc["active_reservations"]:
+                    if str(res.get("job_id")) == parent_job:
+                        res["requests_reserved"] = max(0, int(res.get("requests_reserved", 0)) - 1)
+                        res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - max(reserved, actual))
+                        break
 
             self._write_doc_unlocked(doc)
             return {
                 "reconciled": True,
+                "reconciled_from": source_bucket,
+                "late_reconciliation": source_bucket == "unresolved",
                 "day_utc": day_key,
+                "reserved_tokens": reserved,
                 "confirmed_tokens": actual,
                 "released_unused_tokens": released,
                 "budget_overshoot": overshoot,
@@ -875,6 +1053,10 @@ class SharedBudgetLedger:
             "in_flight_requests_count": len(doc["in_flight_requests"]),
             "unresolved_requests_count": len(doc["unresolved_requests"]),
             "unresolved_requests": doc["unresolved_requests"][-10:],
+            "reconciled_requests_count": len(doc["reconciled_requests"]),
+            "late_reconciliations_count": len(doc["late_reconciliations"]),
+            "late_reconciliations": doc["late_reconciliations"][-10:],
+            "integrity_warnings": doc["integrity_warnings"][-10:],
             "reserved_requests": acct["reserved_requests"],
             "reserved_tokens": acct["reserved_tokens"],
             "accounting": acct,

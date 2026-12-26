@@ -35,7 +35,7 @@ from agents.budget_ledger import (
     SharedBudgetLedger,
 )
 from agents.external_grants import ExternalGrantError, ExternalGrantStore
-from agents.schemas import AgentExecutionOutcome
+from agents.schemas import AgentExecutionOutcome, ExternalRequestState
 from engine.storage import ResearchStorage
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -247,7 +247,7 @@ def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
 
 
 class NimRequestDiagnosticsError(RuntimeError):
-    """Structured non-sensitive failure carrying failing hostname, request stage, error category, status, latency, and allowlisted provider error."""
+    """Structured non-sensitive failure carrying failing hostname, request stage, error category, status, latency, request_id, and allowlisted provider error."""
 
     def __init__(
         self,
@@ -260,6 +260,7 @@ class NimRequestDiagnosticsError(RuntimeError):
         latency_ms: float | None = None,
         provider_error: dict[str, Any] | None = None,
         usage_record: "NimUsageRecord | None" = None,
+        request_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.hostname = hostname
@@ -269,6 +270,7 @@ class NimRequestDiagnosticsError(RuntimeError):
         self.latency_ms = latency_ms
         self.provider_error = provider_error
         self.usage_record = usage_record
+        self.request_id = request_id or (usage_record.request_id if usage_record is not None else None)
 
 
 def sanitize_error_text(text: str) -> str:
@@ -278,10 +280,10 @@ def sanitize_error_text(text: str) -> str:
     return cleaned[:400]
 
 
-def extract_safe_provider_error(resp: httpx.Response) -> dict[str, Any] | None:
+def extract_safe_provider_error(resp: httpx.Response, *, raw_bytes: bytes | None = None) -> dict[str, Any] | None:
     """Safely extract ONLY allowlisted diagnostic fields from a provider error response body."""
     try:
-        body = resp.json()
+        body = json.loads(raw_bytes.decode("utf-8")) if raw_bytes is not None else resp.json()
     except Exception:  # noqa: BLE001
         return None
 
@@ -395,6 +397,7 @@ class NimUsageRecord:
     tokens_estimated: bool
     latency_ms: float
     status_code: int
+    request_id: str | None = None
     finish_reason: str | None = None
     reserved_tokens: int = 0
     effective_max_tokens: int = 0
@@ -530,6 +533,8 @@ class StructuredCompletionOutcome:
     prompt_tokens: int
     completion_tokens: int
     tokens_used: int
+    request_id: str | None = None
+    external_request_state: ExternalRequestState = "not_attempted"
 
 
 class NvidiaNimProvider:
@@ -887,7 +892,7 @@ class NvidiaNimProvider:
             )
 
         effective_timeout = (
-            min(float(self.config.timeout_seconds), max(5.0, remaining_deadline))
+            min(float(self.config.timeout_seconds), max(1.0, remaining_deadline))
             if remaining_deadline is not None
             else float(self.config.timeout_seconds)
         )
@@ -981,6 +986,8 @@ class NvidiaNimProvider:
                             confirmed_tokens=confirmed_tokens,
                             succeeded=succeeded,
                             http_status=http_status,
+                            job_id=self._budget_job_id or self._grant_job_id or "direct",
+                            grant_id=self._grant_id,
                         )
                         ledger_request_open = False
                     if self._grant_store is not None and self._grant_id is not None:
@@ -1008,13 +1015,29 @@ class NvidiaNimProvider:
                 try:
                     self._last_request_monotonic = t0
                     self.budget.requests_used += 1
-                    resp = client.post(url, headers=headers, json=payload, timeout=effective_timeout)
+                    raw_body_chunks: list[bytes] = []
+                    with client.stream("POST", url, headers=headers, json=payload, timeout=effective_timeout) as resp:
+                        status_code = resp.status_code
+                        resp_headers = resp.headers
+                        for chunk in resp.iter_bytes():
+                            if (
+                                self._cycle_deadline_monotonic is not None
+                                and time.monotonic() >= self._cycle_deadline_monotonic
+                            ):
+                                _mark_dispatched_unresolved("deadline_exceeded_mid_stream")
+                                dl_err = ExperimentDeadlineExceededError(
+                                    "Overall wall-clock research deadline exceeded while receiving NVIDIA NIM response chunks."
+                                )
+                                setattr(dl_err, "request_id", request_id)
+                                raise dl_err
+                            raw_body_chunks.append(chunk)
+                    raw_body_bytes = b"".join(raw_body_chunks)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-                    last_http_status = resp.status_code
+                    last_http_status = status_code
                     last_latency_ms = latency_ms
 
-                    if resp.status_code == 429:
-                        provider_err = extract_safe_provider_error(resp)
+                    if status_code == 429:
+                        provider_err = extract_safe_provider_error(resp, raw_bytes=raw_body_bytes)
                         self.budget.rate_limit_hits += 1
                         _reconcile_dispatched(0, succeeded=False, http_status=429)
                         self._record_daily_telemetry(
@@ -1030,7 +1053,7 @@ class NvidiaNimProvider:
                         last_error_msg = "NVIDIA NIM rate limit exceeded (HTTP 429)."
                         if attempt < attempts - 1:
                             self.budget.retry_attempts += 1
-                            retry_after = resp.headers.get("Retry-After")
+                            retry_after = resp_headers.get("Retry-After")
                             if retry_after and retry_after.replace(".", "", 1).isdigit():
                                 wait_s = min(float(retry_after), 10.0)
                             else:
@@ -1045,34 +1068,36 @@ class NvidiaNimProvider:
                             http_status=429,
                             latency_ms=latency_ms,
                             provider_error=provider_err,
+                            request_id=request_id,
                         )
 
                     # Permanent HTTP 4xx errors — NEVER retry!
-                    if resp.status_code in (401, 403):
-                        provider_err = extract_safe_provider_error(resp)
+                    if status_code in (401, 403):
+                        provider_err = extract_safe_provider_error(resp, raw_bytes=raw_body_bytes)
                         self.budget.provider_errors += 1
-                        _reconcile_dispatched(0, succeeded=False, http_status=resp.status_code)
+                        _reconcile_dispatched(0, succeeded=False, http_status=status_code)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
                             rate_limited=False,
                             error=True,
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             error_category="authentication_failed",
                             latency_ms=latency_ms,
                         )
                         raise NimRequestDiagnosticsError(
-                            f"NVIDIA NIM authentication failed (HTTP {resp.status_code}). Check NVIDIA_NIM_API_KEY.",
+                            f"NVIDIA NIM authentication failed (HTTP {status_code}). Check NVIDIA_NIM_API_KEY.",
                             hostname=parsed.hostname,
                             request_stage="http_request",
                             error_category="authentication_failed",
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             latency_ms=latency_ms,
                             provider_error=provider_err,
+                            request_id=request_id,
                         )
 
-                    if resp.status_code == 410:
-                        provider_err = extract_safe_provider_error(resp)
+                    if status_code == 410:
+                        provider_err = extract_safe_provider_error(resp, raw_bytes=raw_body_bytes)
                         self.budget.provider_errors += 1
                         _reconcile_dispatched(0, succeeded=False, http_status=410)
                         self._record_daily_telemetry(
@@ -1092,10 +1117,11 @@ class NvidiaNimProvider:
                             http_status=410,
                             latency_ms=latency_ms,
                             provider_error=provider_err,
+                            request_id=request_id,
                         )
 
-                    if resp.status_code == 404:
-                        provider_err = extract_safe_provider_error(resp)
+                    if status_code == 404:
+                        provider_err = extract_safe_provider_error(resp, raw_bytes=raw_body_bytes)
                         self.budget.provider_errors += 1
                         _reconcile_dispatched(0, succeeded=False, http_status=404)
                         self._record_daily_telemetry(
@@ -1115,51 +1141,53 @@ class NvidiaNimProvider:
                             http_status=404,
                             latency_ms=latency_ms,
                             provider_error=provider_err,
+                            request_id=request_id,
                         )
 
-                    if 400 <= resp.status_code < 500:
-                        provider_err = extract_safe_provider_error(resp)
+                    if 400 <= status_code < 500:
+                        provider_err = extract_safe_provider_error(resp, raw_bytes=raw_body_bytes)
                         self.budget.provider_errors += 1
-                        _reconcile_dispatched(0, succeeded=False, http_status=resp.status_code)
+                        _reconcile_dispatched(0, succeeded=False, http_status=status_code)
                         err_blob = json.dumps(provider_err or {}).lower()
                         if any(tok in err_blob for tok in ("chat_template_kwargs", "enable_thinking", "reasoning_budget")):
                             category = "unsupported_reasoning_parameter"
                         else:
-                            category = "bad_request" if resp.status_code == 400 else "http_client_error"
+                            category = "bad_request" if status_code == 400 else "http_client_error"
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
                             rate_limited=False,
                             error=True,
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             error_category=category,
                             latency_ms=latency_ms,
                         )
                         raise NimRequestDiagnosticsError(
-                            f"NVIDIA NIM rejected request for model [{model}] (HTTP {resp.status_code}, category={category}).",
+                            f"NVIDIA NIM rejected request for model [{model}] (HTTP {status_code}, category={category}).",
                             hostname=parsed.hostname,
                             request_stage="http_request",
                             error_category=category,
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             latency_ms=latency_ms,
                             provider_error=provider_err,
+                            request_id=request_id,
                         )
 
-                    if resp.status_code >= 500:
-                        provider_err = extract_safe_provider_error(resp)
+                    if status_code >= 500:
+                        provider_err = extract_safe_provider_error(resp, raw_bytes=raw_body_bytes)
                         self.budget.provider_errors += 1
-                        _reconcile_dispatched(0, succeeded=False, http_status=resp.status_code)
+                        _reconcile_dispatched(0, succeeded=False, http_status=status_code)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
                             rate_limited=False,
                             error=True,
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             error_category="server_error",
                             latency_ms=latency_ms,
                         )
                         last_stage, last_category = "http_request", "server_error"
-                        last_error_msg = f"NVIDIA NIM transient server error (HTTP {resp.status_code})."
+                        last_error_msg = f"NVIDIA NIM transient server error (HTTP {status_code})."
                         if attempt < attempts - 1:
                             self.budget.retry_attempts += 1
                             wait_s = self.config.backoff_base_seconds * (2**attempt) + self._rng.uniform(0.0, 0.2)
@@ -1170,22 +1198,23 @@ class NvidiaNimProvider:
                             hostname=parsed.hostname,
                             request_stage="http_request",
                             error_category="server_error",
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             latency_ms=latency_ms,
                             provider_error=provider_err,
+                            request_id=request_id,
                         )
 
-                    body = resp.json()
+                    body = json.loads(raw_body_bytes.decode("utf-8"))
                     choices = body.get("choices")
                     if not isinstance(choices, list) or not choices:
                         self.budget.provider_errors += 1
-                        _reconcile_dispatched(0, succeeded=False, http_status=resp.status_code)
+                        _reconcile_dispatched(0, succeeded=False, http_status=status_code)
                         self._record_daily_telemetry(
                             requests_delta=1,
                             tokens_delta=0,
                             rate_limited=False,
                             error=True,
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             error_category="malformed_response",
                             latency_ms=latency_ms,
                         )
@@ -1194,8 +1223,9 @@ class NvidiaNimProvider:
                             hostname=parsed.hostname,
                             request_stage="response_parsing",
                             error_category="malformed_response",
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             latency_ms=latency_ms,
+                            request_id=request_id,
                         )
                     choice0 = choices[0] if isinstance(choices[0], dict) else {}
                     finish_reason_raw = choice0.get("finish_reason")
@@ -1227,7 +1257,7 @@ class NvidiaNimProvider:
                     _reconcile_dispatched(
                         t_tok,
                         succeeded=(finish_reason != "length" and bool(content.strip())),
-                        http_status=resp.status_code,
+                        http_status=status_code,
                     )
 
                     exceeded_res = (t_tok > reserved_total) or (self.budget.tokens_used > self.budget.token_budget_per_cycle)
@@ -1249,7 +1279,7 @@ class NvidiaNimProvider:
                         tokens_delta=t_tok,
                         rate_limited=False,
                         error=(finish_reason == "length" or not content.strip()),
-                        http_status=resp.status_code,
+                        http_status=status_code,
                         error_category=(
                             "output_truncated_max_tokens"
                             if finish_reason == "length"
@@ -1265,7 +1295,8 @@ class NvidiaNimProvider:
                         total_tokens=t_tok,
                         tokens_estimated=estimated,
                         latency_ms=latency_ms,
-                        status_code=resp.status_code,
+                        status_code=status_code,
+                        request_id=request_id,
                         finish_reason=finish_reason,
                         reserved_tokens=reserved_total,
                         effective_max_tokens=effective_max_tokens,
@@ -1284,9 +1315,10 @@ class NvidiaNimProvider:
                             hostname=parsed.hostname,
                             request_stage="response_parsing",
                             error_category="malformed_response",
-                            http_status=resp.status_code,
+                            http_status=status_code,
                             latency_ms=latency_ms,
                             usage_record=rec,
+                            request_id=request_id,
                         )
 
                     return content, rec
@@ -1330,6 +1362,7 @@ class NvidiaNimProvider:
                         error_category=last_category,
                         http_status=None,
                         latency_ms=latency_ms,
+                        request_id=request_id,
                     ) from exc
                 except BaseException as exc:
                     if ledger_request_open:
@@ -1616,6 +1649,8 @@ class NvidiaNimProvider:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         tokens_used: int = 0,
+        request_id: str | None = None,
+        external_request_state: ExternalRequestState = "rejected_before_dispatch",
     ) -> StructuredCompletionOutcome:
         """Execute deterministic fallback when permitted, or honestly report no_usable_output."""
         if allow_fallback:
@@ -1640,6 +1675,8 @@ class NvidiaNimProvider:
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     tokens_used=tokens_used,
+                    request_id=request_id,
+                    external_request_state=external_request_state,
                 )
             except Exception as fb_exc:  # noqa: BLE001
                 fallback_reason = (
@@ -1665,6 +1702,8 @@ class NvidiaNimProvider:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             tokens_used=tokens_used,
+            request_id=request_id,
+            external_request_state=external_request_state,
         )
 
     def complete_structured(
@@ -1704,6 +1743,8 @@ class NvidiaNimProvider:
                 prompt_tokens=0,
                 completion_tokens=0,
                 tokens_used=0,
+                request_id=None,
+                external_request_state="not_attempted",
             )
 
         # Requested NVIDIA NIM: verify safety gates first!
@@ -1790,6 +1831,8 @@ class NvidiaNimProvider:
                     prompt_tokens=rec.prompt_tokens,
                     completion_tokens=rec.completion_tokens,
                     tokens_used=rec.total_tokens,
+                    request_id=rec.request_id,
+                    external_request_state="attempted_invalid_output",
                 )
 
             parsed = _extract_json_object(raw_content)
@@ -1813,6 +1856,8 @@ class NvidiaNimProvider:
                 prompt_tokens=rec.prompt_tokens,
                 completion_tokens=rec.completion_tokens,
                 tokens_used=rec.total_tokens,
+                request_id=rec.request_id,
+                external_request_state="attempted_valid_output",
             )
         except (json.JSONDecodeError, ValidationError, ValueError) as exc:
             self.budget.invalid_output_count += 1
@@ -1836,9 +1881,12 @@ class NvidiaNimProvider:
                 prompt_tokens=rec.prompt_tokens if rec is not None else 0,
                 completion_tokens=rec.completion_tokens if rec is not None else 0,
                 tokens_used=rec.total_tokens if rec is not None else 0,
+                request_id=rec.request_id if rec is not None else None,
+                external_request_state="attempted_invalid_output" if rec is not None else "rejected_before_dispatch",
             )
         except ExperimentDeadlineExceededError as exc:
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            req_id_dl = getattr(exc, "request_id", None)
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
                 fallback_fn=fallback_fn,
@@ -1848,6 +1896,8 @@ class NvidiaNimProvider:
                 fallback_category="deadline_exceeded",
                 fallback_reason=f"Bounded experiment deadline reached: {sanitize_error_text(str(exc))}",
                 actual_latency_ms=actual_latency,
+                request_id=req_id_dl,
+                external_request_state="attempted_interrupted" if req_id_dl else "rejected_before_dispatch",
             )
         except ProviderBudgetExhaustedError as exc:
             actual_latency = round((time.monotonic() - attempt_t0) * 1000.0, 2)
@@ -1860,6 +1910,8 @@ class NvidiaNimProvider:
                 fallback_category="budget_exhausted",
                 fallback_reason=f"NVIDIA provider fallback triggered: {sanitize_error_text(str(exc))}",
                 actual_latency_ms=actual_latency,
+                request_id=None,
+                external_request_state="rejected_before_dispatch",
             )
         except NimRequestDiagnosticsError as exc:
             # Propagate actual measured HTTP / transport timeout latency (never mask with 0ms fallback time!)
@@ -1868,6 +1920,11 @@ class NvidiaNimProvider:
                 float(exc.latency_ms)
                 if exc.latency_ms is not None
                 else round((time.monotonic() - attempt_t0) * 1000.0, 2)
+            )
+            ext_state: ExternalRequestState = (
+                "attempted_invalid_output"
+                if exc.error_category == "malformed_response"
+                else "attempted_interrupted"
             )
             return self._run_fallback_or_no_output(
                 schema_cls=schema_cls,
@@ -1884,6 +1941,8 @@ class NvidiaNimProvider:
                 prompt_tokens=u_rec.prompt_tokens if u_rec is not None else 0,
                 completion_tokens=u_rec.completion_tokens if u_rec is not None else 0,
                 tokens_used=u_rec.total_tokens if u_rec is not None else 0,
+                request_id=exc.request_id,
+                external_request_state=ext_state,
             )
         except (
             ExternalTransmissionBlockedError,
