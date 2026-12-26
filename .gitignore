@@ -16,7 +16,7 @@
 **/__pycache__/
 **/.pytest_cache/
 
-# Laravel generated files
+# Laravel generated files & runtime databases
 web/storage/logs/
 web/storage/framework/
 web/bootstrap/cache/*.php
@@ -24,6 +24,10 @@ web/public/build/
 web/public/hot
 web/database/*.sqlite
 web/database/*.sqlite-*
+*.sqlite
+*.sqlite3
+*.sql
+*.dump
 
 # Local setup backups
 **/setup-backup-*/
@@ -31,17 +35,23 @@ web/database/*.sqlite-*
 *.bak-*
 *.backup-*
 
-# Research data and generated outputs
-market_data/
-research_memory/
-experiments/
-backtest_results/
-checkpoints/
-logs/
-reports/
-backups/
+# Research data, broker datasets, worker state, and generated outputs
+/data/
+/demo_data/
+/market_data/
+/research_memory/
+/experiments/
+/backtest_results/
+/checkpoints/
+/logs/
+/reports/
+/backups/
+external_grants.json
+shared_budget_ledger.json
+worker_queue.json
 *.parquet
 *.feather
+*.log
 
 # Editor and OS files
 .vscode/

@@ -1,10 +1,10 @@
 {
     "$schema": "https://getcomposer.org/schema.json",
-    "name": "laravel/laravel",
+    "name": "confluence-ai/web",
     "type": "project",
-    "description": "The skeleton application for the Laravel framework.",
-    "keywords": ["laravel", "framework"],
-    "license": "MIT",
+    "description": "CONFLUENCE AI local-first multi-agent historical market research laboratory web application (built on Laravel 13, Inertia.js, and React 19).",
+    "keywords": ["confluence-ai", "quantitative-research", "multi-agent", "backtesting", "laravel", "react"],
+    "license": "Apache-2.0",
     "require": {
         "php": "^8.3",
         "inertiajs/inertia-laravel": "^3.8",

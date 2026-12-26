@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a reproducible defect in the Python engine, multi-agent workflow, backtester, or Laravel/React dashboard
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a defect in CONFLUENCE AI.
+        **NEVER include API keys, `.env` files, database passwords, broker account IDs, or private datasets.**
+  - type: textarea
+    id: summary
+    attributes:
+      label: Defect Summary
+      description: Clear, concise description of the bug and which module is affected.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Deterministic Backtesting Engine (backtesting/)
+        - Five-Agent Workflow & Evidence Guard (agents/)
+        - Adaptive Research Memory / Lineage / Trial Registry (agents/)
+        - Historical Market Library / Data Quality (engine/)
+        - Laravel API & Services (web/app/)
+        - React Dashboard UI (web/resources/js/)
+        - Installation / Portability / CI
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, PHP version, Node version, and Git commit hash.
+      placeholder: |
+        - OS: Windows 11 / Ubuntu 24.04
+        - Python: 3.12.x
+        - PHP: 8.3.x
+        - Node: 22.x
+        - Commit:
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce (Using Synthetic Data)
+      description: Provide exact commands or minimal synthetic reproduction steps (no proprietary broker data).
+    validations:
+      required: true
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Include relevant sanitized traceback or assertion failure.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety & Sanitization Checklist
+      options:
+        - label: I have verified this report contains NO API keys, passwords, tokens, or proprietary broker datasets.
+          required: true

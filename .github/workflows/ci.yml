@@ -1,0 +1,184 @@
+name: CONFLUENCE AI Offline CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+# Minimal read-only permissions so untrusted pull requests never receive elevated tokens or secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests-and-demo:
+    name: Python Tests & Zero-Credential Demo
+    runs-on: ubuntu-latest
+    env:
+      CONFLUENCE_AI_PROVIDER: local
+      CONFLUENCE_BACKGROUND_WORKER_ENABLED: "false"
+      NVIDIA_NIM_ENABLED: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies (platform-portable)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run full offline Python test suite
+        run: pytest -v
+
+      - name: Verify zero-credential synthetic demonstration mode
+        run: |
+          python -m engine.cli --data-root /tmp/confluence_ci_demo demo-run --bars 400 --seed 42
+          rm -rf /tmp/confluence_ci_demo
+
+  laravel-and-frontend:
+    name: Laravel Tests, TypeScript & Vite Build
+    runs-on: ubuntu-latest
+    env:
+      CONFLUENCE_AI_PROVIDER: local
+      CONFLUENCE_BACKGROUND_WORKER_ENABLED: "false"
+      NVIDIA_NIM_ENABLED: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: mbstring, pdo_sqlite, sqlite3, xml, curl, zip
+          tools: composer:v2
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Set up Python 3.12 for bridge tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Composer dependencies
+        working-directory: web
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Configure isolated test environment
+        working-directory: web
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          touch database/database.sqlite
+
+      - name: Run Laravel automated test suite
+        working-directory: web
+        env:
+          CONFLUENCE_PYTHON_BIN: python3
+          CONFLUENCE_DATA_ROOT: /tmp/confluence_laravel_ci_data
+        run: |
+          mkdir -p /tmp/confluence_laravel_ci_data
+          php artisan test
+
+      - name: Install npm dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: web
+        run: npx tsc --noEmit
+
+      - name: Production Vite build
+        working-directory: web
+        run: npm run build
+
+      - name: Composer & npm advisory audit (non-secret)
+        working-directory: web
+        continue-on-error: true
+        run: |
+          composer audit --locked
+          npm audit --omit=dev --audit-level=high
+
+  secret-and-hygiene-scan:
+    name: Static Secret & Exclusion Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Scan tracked files for forbidden secrets and excluded artifacts
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden_paths = []
+          secret_hits = []
+          patterns = [
+              ("NVIDIA_KEY", re.compile(r"nvapi-[A-Za-z0-9_\-]{10,}")),
+              ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}")),
+              ("GOOGLE_KEY", re.compile(r"AIza[0-9A-Za-z_\-]{20,}")),
+              ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
+              ("AWS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+              ("LARAVEL_KEY", re.compile(r"APP_KEY=base64:[A-Za-z0-9+/=]{20,}")),
+          ]
+
+          for rel in tracked:
+              low = rel.lower()
+              name = pathlib.PurePosixPath(low).name
+              if (
+                  (name == ".env" or (name.startswith(".env.") and name != ".env.example"))
+                  or low.endswith((".parquet", ".pem", ".key", ".sqlite", ".sqlite3", ".sql", ".dump"))
+                  or low.startswith(("data/", "market_data/", "research_memory/", "checkpoints/"))
+              ):
+                  forbidden_paths.append(rel)
+              p = pathlib.Path(rel)
+              if not p.is_file() or rel.endswith((".lock", "package-lock.json", ".svg", ".ico")):
+                  continue
+              raw = p.read_bytes()
+              if b"\x00" in raw[:4096]:
+                  continue
+              text = raw.decode("utf-8", errors="ignore")
+              is_test = "test" in low
+              for label, pat in patterns:
+                  for m in pat.finditer(text):
+                      if is_test and label == "NVIDIA_KEY":
+                          continue
+                      secret_hits.append(f"{label} in {rel}")
+
+          print(f"Scanned {len(tracked)} tracked files.")
+          if forbidden_paths:
+              print("ERROR: Forbidden runtime/secret paths tracked:", forbidden_paths)
+          if secret_hits:
+              print("ERROR: Potential secret patterns found:", secret_hits)
+          if forbidden_paths or secret_hits:
+              sys.exit(1)
+          print("PASS: Zero forbidden files and zero non-test secret patterns detected.")
+          PY

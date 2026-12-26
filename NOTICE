@@ -1,0 +1,24 @@
+CONFLUENCE AI
+Copyright 2026 Ivan Lee Dorillo
+
+This product includes original software developed by Ivan Lee Dorillo
+for CONFLUENCE AI ("Imagine. Plan. Build."), licensed under the Apache
+License, Version 2.0.
+
+Third-Party Components and Attribution:
+- The web application in `web/` is built on the Laravel application
+  skeleton and Laravel Framework (MIT License, Copyright Taylor Otwell)
+  and React / Inertia.js / Tailwind CSS / Vite (MIT License).
+- The Python research engine depends on open-source scientific libraries
+  including NumPy, pandas, PyArrow, Pydantic, httpx, and pytest.
+- Full dependency license disclosures and third-party boundary notices
+  are documented in `THIRD_PARTY_NOTICES.md`.
+
+External Third-Party Services and Software (Not Distributed Here):
+- MetaTrader 5 desktop terminal software is proprietary software of
+  MetaQuotes Ltd. and is NOT distributed with CONFLUENCE AI.
+- NVIDIA NIM API endpoints and hosted foundation models (such as Qwen)
+  are optional external services governed by their respective provider
+  and model license terms and are NOT distributed with CONFLUENCE AI.
+- Proprietary broker historical market datasets are NOT distributed in
+  this repository.

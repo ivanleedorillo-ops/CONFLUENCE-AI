@@ -1,0 +1,40 @@
+name: Feature or Research Proposal
+description: Propose a scientific research improvement, deterministic evaluation capability, or engineering enhancement
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        CONFLUENCE AI is strictly a **historical research and deterministic simulation platform**.
+        Proposals requesting live trading, demo-account trading, or broker order execution cannot be accepted.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Research or Engineering Problem
+      description: What scientific, reliability, or usability limitation does this proposal address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe the proposed module, schema, metric, or UI change and how deterministic math stays separated from LLM prose.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Offline Verification Strategy
+      description: How can this proposal be verified offline with synthetic fixtures and zero external API credentials?
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Scientific & Safety Invariants
+      options:
+        - label: This proposal strictly preserves research-only operation (no live/demo broker execution).
+          required: true
+        - label: This proposal preserves protected holdout isolation and look-ahead bias prevention.
+          required: true

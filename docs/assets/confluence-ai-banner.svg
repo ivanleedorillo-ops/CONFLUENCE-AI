@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="CONFLUENCE AI — Imagine. Plan. Build.">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070d17" />
+      <stop offset="55%" stop-color="#0b1526" />
+      <stop offset="100%" stop-color="#091a24" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee" />
+      <stop offset="50%" stop-color="#34d399" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.6" opacity="0.45" />
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="300" rx="16" fill="url(#bg)" />
+  <rect width="1200" height="300" rx="16" fill="url(#grid)" />
+  <rect x="2" y="2" width="1196" height="296" rx="14" fill="none" stroke="#1e3a5f" stroke-width="1.5" />
+
+  <!-- Subtle synthetic deterministic equity/confluence flow lines -->
+  <path d="M 60 225 C 210 215, 290 150, 440 165 C 580 180, 690 95, 860 118 C 980 135, 1060 72, 1145 86" fill="none" stroke="#22d3ee" stroke-width="2" opacity="0.28" />
+  <path d="M 60 245 C 240 230, 350 190, 520 198 C 670 205, 760 140, 910 148 C 1020 154, 1085 112, 1145 120" fill="none" stroke="#34d399" stroke-width="1.6" opacity="0.24" />
+
+  <!-- Emblem: converging deterministic paths into a research node -->
+  <g transform="translate(88, 92)">
+    <rect x="0" y="0" width="112" height="112" rx="22" fill="#0f172a" stroke="#22d3ee" stroke-width="2" />
+    <path d="M 22 76 C 42 76, 48 56, 62 56 L 90 56" fill="none" stroke="#22d3ee" stroke-width="4" stroke-linecap="round" />
+    <path d="M 22 36 C 42 36, 48 56, 62 56" fill="none" stroke="#34d399" stroke-width="4" stroke-linecap="round" />
+    <circle cx="22" cy="36" r="5" fill="#34d399" />
+    <circle cx="22" cy="76" r="5" fill="#22d3ee" />
+    <circle cx="62" cy="56" r="6" fill="#f8fafc" stroke="#22d3ee" stroke-width="2.5" />
+    <circle cx="90" cy="56" r="5" fill="#38bdf8" />
+  </g>
+
+  <!-- Title & Motto -->
+  <text x="234" y="138" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="52" font-weight="800" letter-spacing="3" fill="#f8fafc">CONFLUENCE AI</text>
+  <rect x="234" y="152" width="380" height="3" rx="1.5" fill="url(#accent)" />
+  <text x="234" y="186" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="22" font-weight="600" letter-spacing="4" fill="#67e8f9">IMAGINE. PLAN. BUILD.</text>
+  <text x="234" y="220" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" fill="#94a3b8">Local-First Multi-Agent AI Market Research Laboratory &amp; Deterministic Backtesting Engine</text>
+
+  <!-- Honest Status Pill -->
+  <g transform="translate(234, 240)">
+    <rect x="0" y="0" width="390" height="30" rx="15" fill="#0f172a" stroke="#334155" stroke-width="1" />
+    <circle cx="18" cy="15" r="4.5" fill="#34d399" />
+    <text x="32" y="20" font-family="Consolas, monospace" font-size="12.5" fill="#cbd5e1">V1.6 EXPERIMENTAL PREVIEW • RESEARCH &amp; SIMULATION ONLY</text>
+  </g>
+</svg>
