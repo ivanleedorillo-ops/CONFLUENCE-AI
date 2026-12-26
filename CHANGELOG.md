@@ -4,6 +4,23 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [1.6.1-alpha.1] — V1.6.1 Controlled Directional Research & Cross-Platform CI Repair (2026-12-27)
+
+### Fixed (Cross-Platform Linux GitHub Actions CI)
+- Guarded Windows-only `ctypes.wintypes` and `_FILETIME` declarations inside `if os.name == "nt":` in `agents/process_lock.py` (restoring Linux POSIX `/proc/{pid}/stat` import safety).
+- Updated `web/app/Services/Research/SafePathValidator.php` to normalize and compare paths using `DIRECTORY_SEPARATOR` instead of Windows-only backslashes.
+- Fixed empty-string env fallbacks in `web/config/confluence.php`, added PATH binary resolution + `HOME`/`PYTHONPATH` preservation in `web/app/Services/Research/PythonEngineBridge.php`, mocked `os.name == "nt"` in the Windows SystemRoot diagnostic regression test, and ordered Vite asset build ahead of `php artisan test` in `.github/workflows/ci.yml`.
+
+### Added
+- Deterministic 4-arm directional & causal ATR ablation orchestrator (`agents/directional_ablation.py`, CLI `run-v161-ablation`) with mandatory baseline regression gate, predeclared training-only ATR selection, full annual/regime/walk-forward/benchmark/cost/financing sensitivity reporting, Strategy Lineage & Trial Registry logging, and training-vs-validation memory separation.
+- Interactive V1.6.1 four-arm comparison tables and SVG equity/drawdown curves in `AdaptiveResearchCenter.tsx` (keeping the 3-group learning-effectiveness comparison strictly `"Not evaluated"`).
+- Offline V1.6.1 unit & isolation test suite (`tests/test_v161_directional_ablation.py`) and bounded V1.6.2 learning-effectiveness experimental plan (`docs/V1_6_2_LEARNING_EFFECTIVENESS_PLAN.md`).
+
+### Executed (Deterministic Local Research — 0 External AI Calls, Holdout Locked)
+- Executed V1.6.1 4-arm exploratory `XAUUSD H1` ablation (`chronological_pre_exposure_60_20_20`, cutoff `2026-09-28T00:00:00Z`): Arm 1 reproduced baseline bit-for-bit (`+$1,541.98`, `406` trades); Arm 2 `long_only` (`+$2,971.84` combined / `+$2,015.62` val vs `+$2,531.42` passive long); Arm 3 `short_only` (`-$1,429.86`); Arm 4 `long_only` + training-selected `3.0x` ATR stop (`+$2,701.19` combined, `6.79%` combined MaxDD vs `7.80%`, but `4.88%` vs `4.30%` validation MaxDD).
+
+---
+
 ## [1.6.0-alpha.1] — V1.6 Adaptive Research Intelligence & Open-Source Release Preparation (2026-12-27)
 
 ### Classification

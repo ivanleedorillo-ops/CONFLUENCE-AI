@@ -97,6 +97,23 @@ def build_adaptive_research_overview(storage: ResearchStorage) -> dict[str, Any]
     four_arm_plan = build_four_arm_gold_exploratory_plan()
     three_group_plan = build_three_group_learning_comparison_blueprint()
 
+    # Load actual persisted V1.6.1 4-arm ablation report if executed (read-only; NEVER fabricated!)
+    v161_results: dict[str, Any] | None = None
+    v161_path = storage.resolve_safe_path(Path("experiments/v161_four_arm_gold_ablation_report.json"))
+    if v161_path.is_file():
+        try:
+            loaded_v161 = json.loads(v161_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_v161, dict) and loaded_v161.get("ok") is True and isinstance(loaded_v161.get("arms"), list):
+                v161_results = loaded_v161
+                four_arm_plan["execution_status"] = "completed_deterministic_exploratory"
+                four_arm_plan["executed_in_production"] = True
+                by_id = {a["arm_id"]: a for a in loaded_v161["arms"] if isinstance(a, dict) and "arm_id" in a}
+                for arm in four_arm_plan["arms"]:
+                    if arm["arm_id"] in by_id:
+                        arm["status"] = "completed_deterministic"
+        except Exception:  # noqa: BLE001
+            v161_results = None
+
     # Deterministic priority breakdown over the predeclared exploratory arms (recommendation ONLY!)
     prior_xau_runs = sum(
         1 for e in exposure_entries if e.symbol == "XAUUSD" and e.timeframe == "H1"
@@ -161,6 +178,7 @@ def build_adaptive_research_overview(storage: ResearchStorage) -> dict[str, Any]
             "candidates": prioritized,
         },
         "four_arm_gold_plan": four_arm_plan,
+        "v161_four_arm_results": v161_results,
         "learning_effectiveness": three_group_plan,
         "trial_registry": trial_summary,
         "historical_exposure_restrictions": {

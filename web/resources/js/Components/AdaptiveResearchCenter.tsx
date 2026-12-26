@@ -179,6 +179,115 @@ export interface AdaptiveResearchOverviewState {
         outperforms_benchmark: boolean;
         holdout_evaluated: boolean;
     } | null;
+    v161_four_arm_results?: {
+        ok: boolean;
+        experiment_id: string;
+        schema_version: string;
+        provider: string;
+        external_nvidia_requests: number;
+        external_ai_tokens: number;
+        protected_holdout_evaluated: boolean;
+        epistemic_classification: string;
+        three_group_learning_comparison_status: string;
+        dataset: {
+            symbol: string;
+            timeframe: string;
+            dataset_uuid: string;
+            dataset_sha256: string;
+            evaluation_protocol: string;
+            exclusive_cutoff_utc: string;
+            eligible_bars: number;
+            training_bars: number;
+            validation_bars: number;
+            protected_holdout_bars_locked: number;
+        };
+        baseline_regression_verification: {
+            passed: boolean;
+            checks: Record<string, boolean>;
+        };
+        atr_training_only_selection: {
+            atr_period: number;
+            selected_stop_loss_atr_mult: number;
+            selection_reason: string;
+            validation_partition_accessed: boolean;
+            training_candidates_evaluated: Array<{
+                stop_loss_atr_mult: number;
+                training_net_profit_usd: number;
+                training_max_drawdown_pct: number;
+                training_trade_count: number;
+                training_stop_loss_exits: number;
+                training_calmar_style_ratio: number | null;
+            }>;
+        };
+        scientific_verdict: {
+            epistemic_classification: string;
+            independent_profitability_established: boolean;
+            primary_ledger_status: string;
+            primary_verdict: string;
+            primary_evidence_summary: string;
+            secondary_ledger_status: string;
+            secondary_verdict: string;
+            secondary_evidence_summary: string;
+        };
+        arms: Array<{
+            arm_id: string;
+            title: string;
+            mutation_type: string;
+            is_baseline_regression: boolean;
+            strategy_spec_id: string;
+            combined_metrics: {
+                net_profit_usd: number;
+                total_return_pct: number;
+                annualized_return_pct: number | null;
+                final_equity_usd: number;
+                max_drawdown_pct: number;
+                trade_count: number;
+                win_rate_pct: number | null;
+                profit_factor: number | null;
+                sharpe_ratio: number | null;
+                sortino_ratio: number | null;
+                calmar_ratio: number | null;
+                market_exposure_pct: number;
+                total_transaction_costs_usd: number;
+            };
+            training_metrics: { net_profit_usd: number; max_drawdown_pct: number; trade_count: number; profit_factor: number | null };
+            validation_metrics: { net_profit_usd: number; max_drawdown_pct: number; trade_count: number; profit_factor: number | null; calmar_ratio: number | null };
+            validation_passive_benchmark_net_usd: number;
+            benchmark_relative_combined: {
+                benchmarks: {
+                    passive_long: { net_profit_usd: number; total_return_pct: number; max_drawdown_pct: number };
+                    simulated_passive_short?: { net_profit_usd: number; total_return_pct: number; max_drawdown_pct: number } | null;
+                };
+                comparisons: {
+                    vs_primary_benchmark: { benchmark_name: string; excess_net_usd: number; excess_return_pct: number; drawdown_difference_pct: number };
+                    exposure_matched_vs_passive_long: { exposure_ratio: number | null; excess_net_usd: number | null; excess_return_pct: number | null };
+                };
+            };
+            benchmark_relative_validation: {
+                comparisons: {
+                    vs_primary_benchmark: { benchmark_name: string; excess_net_usd: number; excess_return_pct: number; drawdown_difference_pct: number };
+                    exposure_matched_vs_passive_long: { exposure_ratio: number | null; excess_net_usd: number | null; excess_return_pct: number | null };
+                };
+            };
+            cost_sensitivity_combined: Array<{ cost_multiplier: number; net_profit: number; max_drawdown_pct: number; profit_factor: number | null; total_costs_usd: number }>;
+            financing_sensitivity_combined: {
+                overnight_exposure: {
+                    long_billing_days: number;
+                    short_billing_days: number;
+                    breakeven_swap_usd_per_lot_per_billing_night: number | null;
+                };
+                scenarios: Array<{
+                    config: { scenario_label: string; mode: string };
+                    simulated_financing_pnl_usd: number;
+                    financing_adjusted_net_profit_usd: number;
+                    sign_flipped_by_financing: boolean;
+                }>;
+            };
+            annual_breakdown: Array<{ year: number; trade_count: number; net_profit_usd: number; win_rate_pct: number | null; profit_factor: number | null }>;
+            walk_forward: { n_folds: number; positive_oos_folds: number; mean_oos_net_profit: number | null };
+            equity_curve_compact: Array<{ t: string; equity: number; dd_pct: number }>;
+        }>;
+    } | null;
     research_limitations?: string[];
     error?: string;
 }
@@ -189,6 +298,9 @@ const LIFECYCLE_BADGE_MAP: Record<string, { label: string; cls: string }> = {
     running: { label: 'Running', cls: 'border-cyan-700 bg-cyan-950 text-cyan-300' },
     completed: { label: 'Completed', cls: 'border-emerald-700 bg-emerald-950 text-emerald-300' },
     completed_degraded: { label: 'Degraded', cls: 'border-amber-700 bg-amber-950 text-amber-300' },
+    completed_deterministic: { label: 'Completed (Deterministic)', cls: 'border-emerald-700 bg-emerald-950 text-emerald-300' },
+    completed_deterministic_exploratory: { label: 'Completed (Exploratory)', cls: 'border-cyan-700 bg-cyan-950 text-cyan-200' },
+    candidate_for_extended_validation: { label: 'Candidate (Exploratory)', cls: 'border-cyan-700 bg-cyan-950 text-cyan-200' },
     degraded: { label: 'Degraded', cls: 'border-amber-700 bg-amber-950 text-amber-300' },
     failed: { label: 'Failed', cls: 'border-rose-700 bg-rose-950 text-rose-300' },
     budget_exhausted: { label: 'Failed (Budget)', cls: 'border-rose-700 bg-rose-950 text-rose-300' },
@@ -209,6 +321,109 @@ function LifecycleBadge({ status }: { status: string }) {
         <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${item.cls}`}>
             {item.label}
         </span>
+    );
+}
+
+const ARM_COLORS: Record<string, { stroke: string; label: string; short: string }> = {
+    arm_1_baseline_bidirectional: { stroke: '#38bdf8', label: 'Arm 1: Bidirectional', short: 'Arm 1 (Bi)' },
+    arm_2_directional_long_only: { stroke: '#34d399', label: 'Arm 2: Long-Only', short: 'Arm 2 (Long)' },
+    arm_3_directional_short_only: { stroke: '#fb7185', label: 'Arm 3: Short-Only', short: 'Arm 3 (Short)' },
+    arm_4_long_only_causal_atr_stop: { stroke: '#fbbf24', label: 'Arm 4: Long + ATR SL', short: 'Arm 4 (Long+ATR)' },
+};
+
+function FourArmCurveChart({
+    arms,
+    mode,
+}: {
+    arms: NonNullable<AdaptiveResearchOverviewState['v161_four_arm_results']>['arms'];
+    mode: 'equity' | 'drawdown';
+}) {
+    const W = 560;
+    const H = 190;
+    const padL = 52;
+    const padR = 14;
+    const padT = 14;
+    const padB = 24;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const allVals: number[] = [];
+    for (const a of arms) {
+        for (const pt of a.equity_curve_compact ?? []) {
+            allVals.push(mode === 'equity' ? pt.equity : -Math.abs(pt.dd_pct));
+        }
+    }
+    if (allVals.length === 0) {
+        return <div className="text-xs text-slate-500">No curve data available.</div>;
+    }
+
+    const rawMin = Math.min(...allVals, mode === 'equity' ? 9800 : -1);
+    const rawMax = Math.max(...allVals, mode === 'equity' ? 10200 : 0);
+    const span = Math.max(1e-6, rawMax - rawMin);
+    const yOf = (v: number) => padT + ((rawMax - v) / span) * plotH;
+
+    const firstArm = arms[0];
+    const startLabel = firstArm?.equity_curve_compact?.[0]?.t ?? '';
+    const endLabel = firstArm?.equity_curve_compact?.[firstArm.equity_curve_compact.length - 1]?.t ?? '';
+
+    return (
+        <div className="space-y-2">
+            <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-48 rounded-lg border border-slate-800 bg-slate-950/80">
+                {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+                    const y = padT + frac * plotH;
+                    const val = rawMax - frac * span;
+                    return (
+                        <g key={frac}>
+                            <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="#1e293b" strokeWidth="1" />
+                            <text x={padL - 6} y={y + 3} textAnchor="end" fill="#64748b" fontSize="9.5" fontFamily="monospace">
+                                {mode === 'equity' ? `$${Math.round(val)}` : `${val.toFixed(1)}%`}
+                            </text>
+                        </g>
+                    );
+                })}
+                {mode === 'equity' && (
+                    <line
+                        x1={padL}
+                        y1={yOf(10000)}
+                        x2={W - padR}
+                        y2={yOf(10000)}
+                        stroke="#475569"
+                        strokeDasharray="3,3"
+                        strokeWidth="1"
+                    />
+                )}
+                {arms.map((arm) => {
+                    const pts = arm.equity_curve_compact ?? [];
+                    if (pts.length < 2) return null;
+                    const d = pts
+                        .map((pt, idx) => {
+                            const x = padL + (idx / (pts.length - 1)) * plotW;
+                            const y = yOf(mode === 'equity' ? pt.equity : -Math.abs(pt.dd_pct));
+                            return `${idx === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
+                        })
+                        .join(' ');
+                    const color = ARM_COLORS[arm.arm_id]?.stroke ?? '#cbd5e1';
+                    return <path key={arm.arm_id} d={d} fill="none" stroke={color} strokeWidth="1.8" />;
+                })}
+                <text x={padL} y={H - 6} fill="#64748b" fontSize="9.5" fontFamily="monospace">
+                    {startLabel}
+                </text>
+                <text x={W - padR} y={H - 6} textAnchor="end" fill="#64748b" fontSize="9.5" fontFamily="monospace">
+                    {endLabel} (Holdout Locked)
+                </text>
+            </svg>
+            <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
+                {arms.map((arm) => {
+                    const meta = ARM_COLORS[arm.arm_id] ?? { stroke: '#cbd5e1', short: arm.arm_id };
+                    return (
+                        <span key={arm.arm_id} className="inline-flex items-center gap-1.5">
+                            <span className="inline-block h-2 w-3 rounded-sm" style={{ backgroundColor: meta.stroke }} />
+                            <span>{meta.short}</span>
+                        </span>
+                    );
+                })}
+            </div>
+        </div>
     );
 }
 
@@ -250,6 +465,7 @@ export function AdaptiveResearchCenter({
     const trials = state?.trial_registry;
     const exp = state?.historical_exposure_restrictions;
     const bench = state?.benchmark_relative_latest;
+    const v161 = state?.v161_four_arm_results;
 
     return (
         <div className="space-y-6">
@@ -506,30 +722,248 @@ export function AdaptiveResearchCenter({
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/70">
-                            {(prio?.candidates ?? []).map((c) => (
-                                <tr key={c.candidate_id}>
-                                    <td className="p-2">
-                                        <div className="font-medium text-slate-200">{c.title}</div>
-                                        <div className="font-mono text-[10px] text-slate-500">{c.candidate_id}</div>
-                                    </td>
-                                    <td className="p-2 font-mono text-cyan-300">{c.direction_mode}</td>
-                                    <td className="p-2 font-mono font-semibold text-slate-100">
-                                        {c.heuristic_priority_score.toFixed(3)}
-                                    </td>
-                                    <td className="p-2 font-mono text-[10px] text-slate-400">
-                                        nov={c.factor_scores.structural_novelty}, fail={c.factor_scores.targeted_failure_mode},
-                                        cost={c.factor_scores.estimated_research_cost}, dupPen=-{c.penalties.duplicate_penalty},
-                                        expPen=-{c.penalties.exposure_restriction_penalty}
-                                    </td>
-                                    <td className="p-2">
-                                        <LifecycleBadge status="not_executed_planned" />
-                                    </td>
-                                </tr>
-                            ))}
+                            {(prio?.candidates ?? []).map((c) => {
+                                const matchingArm = plan?.arms?.find((a) => a.arm_id === c.candidate_id);
+                                return (
+                                    <tr key={c.candidate_id}>
+                                        <td className="p-2">
+                                            <div className="font-medium text-slate-200">{c.title}</div>
+                                            <div className="font-mono text-[10px] text-slate-500">{c.candidate_id}</div>
+                                        </td>
+                                        <td className="p-2 font-mono text-cyan-300">{c.direction_mode}</td>
+                                        <td className="p-2 font-mono font-semibold text-slate-100">
+                                            {c.heuristic_priority_score.toFixed(3)}
+                                        </td>
+                                        <td className="p-2 font-mono text-[10px] text-slate-400">
+                                            nov={c.factor_scores.structural_novelty}, fail={c.factor_scores.targeted_failure_mode},
+                                            cost={c.factor_scores.estimated_research_cost}, dupPen=-{c.penalties.duplicate_penalty},
+                                            expPen=-{c.penalties.exposure_restriction_penalty}
+                                        </td>
+                                        <td className="p-2">
+                                            <LifecycleBadge status={matchingArm?.status ?? 'not_executed_planned'} />
+                                        </td>
+                                    </tr>
+                                );
+                            })}
                         </tbody>
                     </table>
                 </div>
             </div>
+
+            {/* V1.6.1 Actual Four-Arm Deterministic Results (Rendered ONLY when persisted) */}
+            {v161 && (
+                <div className="rounded-xl border border-cyan-900/60 bg-slate-900 p-4 space-y-5">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                            <h2 className="text-base font-semibold text-cyan-200">
+                                V1.6.1 Controlled Four-Arm Deterministic Ablation — {v161.dataset.symbol} {v161.dataset.timeframe}
+                            </h2>
+                            <p className="text-[11px] text-slate-400">
+                                Protocol: {v161.dataset.evaluation_protocol} (cutoff {v161.dataset.exclusive_cutoff_utc}) ·
+                                Provider: {v161.provider} · External AI calls: {v161.external_nvidia_requests} ·
+                                Baseline Regression: {v161.baseline_regression_verification.passed ? 'EXACT PASS' : 'FAILED'} ·
+                                Protected Holdout ({v161.dataset.protected_holdout_bars_locked} bars): LOCKED
+                            </p>
+                        </div>
+                        <div className="flex gap-2">
+                            <LifecycleBadge status={v161.scientific_verdict.primary_ledger_status} />
+                            <LifecycleBadge status={v161.scientific_verdict.secondary_ledger_status} />
+                        </div>
+                    </div>
+
+                    {/* Four-Arm Performance Table */}
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                            <thead className="border-b border-slate-800 text-slate-400">
+                                <tr>
+                                    <th className="p-2">Arm</th>
+                                    <th className="p-2">Combined Net</th>
+                                    <th className="p-2">Train Net</th>
+                                    <th className="p-2">Val Net</th>
+                                    <th className="p-2">Val vs Pass. Long</th>
+                                    <th className="p-2">Comb. MaxDD</th>
+                                    <th className="p-2">Trades / WR</th>
+                                    <th className="p-2">PF / Calmar</th>
+                                    <th className="p-2">Sharpe / Sortino</th>
+                                    <th className="p-2">Exp. % / WF</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70 font-mono">
+                                {v161.arms.map((a) => {
+                                    const valEx = a.validation_metrics.net_profit_usd - a.validation_passive_benchmark_net_usd;
+                                    return (
+                                        <tr key={a.arm_id}>
+                                            <td className="p-2 font-sans">
+                                                <div className="font-medium text-slate-100">{ARM_COLORS[a.arm_id]?.label ?? a.title}</div>
+                                                <div className="text-[10px] text-slate-500">{a.mutation_type}</div>
+                                            </td>
+                                            <td className={`p-2 font-semibold ${a.combined_metrics.net_profit_usd >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                {a.combined_metrics.net_profit_usd >= 0 ? '+' : ''}${a.combined_metrics.net_profit_usd.toFixed(2)}
+                                            </td>
+                                            <td className={`p-2 ${a.training_metrics.net_profit_usd >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                {a.training_metrics.net_profit_usd >= 0 ? '+' : ''}${a.training_metrics.net_profit_usd.toFixed(2)}
+                                            </td>
+                                            <td className={`p-2 ${a.validation_metrics.net_profit_usd >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                {a.validation_metrics.net_profit_usd >= 0 ? '+' : ''}${a.validation_metrics.net_profit_usd.toFixed(2)}
+                                            </td>
+                                            <td className={`p-2 ${valEx >= 0 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                                                {valEx >= 0 ? '+' : ''}${valEx.toFixed(2)}
+                                            </td>
+                                            <td className="p-2 text-slate-200">{a.combined_metrics.max_drawdown_pct.toFixed(2)}%</td>
+                                            <td className="p-2 text-slate-300">
+                                                {a.combined_metrics.trade_count} / {a.combined_metrics.win_rate_pct?.toFixed(1) ?? '—'}%
+                                            </td>
+                                            <td className="p-2 text-slate-200">
+                                                {a.combined_metrics.profit_factor?.toFixed(3) ?? '—'} / {a.combined_metrics.calmar_ratio?.toFixed(2) ?? '—'}
+                                            </td>
+                                            <td className="p-2 text-slate-300">
+                                                {a.combined_metrics.sharpe_ratio?.toFixed(2) ?? '—'} / {a.combined_metrics.sortino_ratio?.toFixed(2) ?? '—'}
+                                            </td>
+                                            <td className="p-2 text-slate-300">
+                                                {a.combined_metrics.market_exposure_pct.toFixed(1)}% · {a.walk_forward.positive_oos_folds}/{a.walk_forward.n_folds}
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    </div>
+
+                    {/* Interactive Equity & Drawdown SVG Curves */}
+                    <div className="grid gap-4 lg:grid-cols-2">
+                        <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                            <div className="text-xs font-semibold text-slate-200">Combined Equity Curves (Train + Validation, Holdout Locked)</div>
+                            <FourArmCurveChart arms={v161.arms} mode="equity" />
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                            <div className="text-xs font-semibold text-slate-200">Combined Underwater Drawdown Curves (%)</div>
+                            <FourArmCurveChart arms={v161.arms} mode="drawdown" />
+                        </div>
+                    </div>
+
+                    {/* Annual Breakdown + Cost & Hypothetical Financing Sensitivity */}
+                    <div className="grid gap-4 lg:grid-cols-3">
+                        <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs space-y-2">
+                            <div className="font-semibold text-slate-200">Annual Net P&amp;L Breakdown (USD)</div>
+                            <table className="w-full text-left text-[11px] font-mono">
+                                <thead className="border-b border-slate-800 text-slate-400">
+                                    <tr>
+                                        <th className="py-1">Year</th>
+                                        <th className="py-1">Bi</th>
+                                        <th className="py-1">Long</th>
+                                        <th className="py-1">Short</th>
+                                        <th className="py-1">L+ATR</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800/60">
+                                    {[2021, 2022, 2023, 2024, 2025].map((yr) => (
+                                        <tr key={yr}>
+                                            <td className="py-1 text-slate-400">{yr}</td>
+                                            {v161.arms.map((a) => {
+                                                const row = a.annual_breakdown.find((r) => r.year === yr);
+                                                const v = row?.net_profit_usd;
+                                                return (
+                                                    <td
+                                                        key={a.arm_id}
+                                                        className={`py-1 ${v === undefined ? 'text-slate-600' : v >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}
+                                                    >
+                                                        {v === undefined ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(0)}`}
+                                                    </td>
+                                                );
+                                            })}
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs space-y-2">
+                            <div className="font-semibold text-slate-200">Transaction-Cost Sensitivity (Combined Net USD)</div>
+                            <table className="w-full text-left text-[11px] font-mono">
+                                <thead className="border-b border-slate-800 text-slate-400">
+                                    <tr>
+                                        <th className="py-1">Arm</th>
+                                        <th className="py-1">0.5x</th>
+                                        <th className="py-1">1.0x</th>
+                                        <th className="py-1">1.5x</th>
+                                        <th className="py-1">2.0x</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800/60">
+                                    {v161.arms.map((a) => (
+                                        <tr key={a.arm_id}>
+                                            <td className="py-1 text-slate-300">{ARM_COLORS[a.arm_id]?.short ?? a.arm_id}</td>
+                                            {[0.5, 1.0, 1.5, 2.0].map((m) => {
+                                                const r = a.cost_sensitivity_combined.find((c) => Math.abs(c.cost_multiplier - m) < 1e-6);
+                                                const v = r?.net_profit ?? 0;
+                                                return (
+                                                    <td key={m} className={`py-1 ${v >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                        {v >= 0 ? '+' : ''}{v.toFixed(0)}
+                                                    </td>
+                                                );
+                                            })}
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs space-y-2">
+                            <div className="font-semibold text-slate-200">Hypothetical Financing Sensitivity &amp; Break-Even</div>
+                            <table className="w-full text-left text-[11px] font-mono">
+                                <thead className="border-b border-slate-800 text-slate-400">
+                                    <tr>
+                                        <th className="py-1">Arm</th>
+                                        <th className="py-1">Mod. Carry</th>
+                                        <th className="py-1">Severe</th>
+                                        <th className="py-1">Break-Even</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800/60">
+                                    {v161.arms.map((a) => {
+                                        const mod = a.financing_sensitivity_combined.scenarios[2]?.financing_adjusted_net_profit_usd;
+                                        const sev = a.financing_sensitivity_combined.scenarios[3]?.financing_adjusted_net_profit_usd;
+                                        const be = a.financing_sensitivity_combined.overnight_exposure.breakeven_swap_usd_per_lot_per_billing_night;
+                                        return (
+                                            <tr key={a.arm_id}>
+                                                <td className="py-1 text-slate-300">{ARM_COLORS[a.arm_id]?.short ?? a.arm_id}</td>
+                                                <td className={`py-1 ${mod !== undefined && mod >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                    {mod !== undefined ? `$${mod.toFixed(0)}` : '—'}
+                                                </td>
+                                                <td className={`py-1 ${sev !== undefined && sev >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                    {sev !== undefined ? `$${sev.toFixed(0)}` : '—'}
+                                                </td>
+                                                <td className="py-1 text-amber-200">{be !== null ? `$${be.toFixed(0)}/lot` : 'N/A'}</td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                            <p className="text-[10px] text-slate-500">
+                                Hypothetical sensitivity bounds ONLY (Wed 3x swap, 21:00 UTC rollover). Authoritative historical broker swap rates are unavailable; margin/liquidation not modeled.
+                            </p>
+                        </div>
+                    </div>
+
+                    {/* Training-Only ATR Selection & Scientific Verdict */}
+                    <div className="grid gap-3 md:grid-cols-2 text-xs">
+                        <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1">
+                            <div className="font-semibold text-amber-200">
+                                Predeclared Training-Only ATR(14) Selection (Selected: {v161.atr_training_only_selection.selected_stop_loss_atr_mult.toFixed(1)}x)
+                            </div>
+                            <p className="text-[11px] text-slate-400">{v161.atr_training_only_selection.selection_reason}</p>
+                            <div className="text-[10px] text-slate-500 font-mono">
+                                Validation accessed during ATR selection: {v161.atr_training_only_selection.validation_partition_accessed ? 'YES' : 'NO (Training-Only)'}
+                            </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1">
+                            <div className="font-semibold text-cyan-200">Exploratory Scientific Outcome (Holdout Locked)</div>
+                            <p className="text-[11px] text-slate-300">{v161.scientific_verdict.primary_evidence_summary}</p>
+                            <p className="text-[11px] text-slate-400">{v161.scientific_verdict.secondary_evidence_summary}</p>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             {/* Controlled Three-Group Learning Effectiveness Comparison (Not Evaluated) */}
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3">

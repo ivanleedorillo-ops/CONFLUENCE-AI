@@ -80,14 +80,21 @@ class SafePathValidator
 
     private function normalizePath(string $path): string
     {
-        $replaced = str_replace('/', '\\', $path);
-        $collapsed = preg_replace('/\\\\+/', '\\', $replaced) ?? $replaced;
+        $sep = DIRECTORY_SEPARATOR;
+        $replaced = str_replace(['/', '\\'], $sep, $path);
+        $escapedSep = preg_quote($sep, '/');
+        $collapsed = preg_replace('/'.$escapedSep.'+/', $sep, $replaced) ?? $replaced;
 
-        return rtrim($collapsed, '\\');
+        if ($collapsed === $sep) {
+            return $sep;
+        }
+
+        return rtrim($collapsed, $sep);
     }
 
     private function isWithinRoot(string $candidate, string $root): bool
     {
+        $sep = DIRECTORY_SEPARATOR;
         $isWindows = PHP_OS_FAMILY === 'Windows' || preg_match('/^[A-Za-z]:\\\\/', $root) === 1;
         $candCompare = $isWindows ? strtolower($candidate) : $candidate;
         $rootCompare = $isWindows ? strtolower($root) : $root;
@@ -96,6 +103,6 @@ class SafePathValidator
             return false;
         }
 
-        return str_starts_with($candCompare, $rootCompare.'\\');
+        return str_starts_with($candCompare, $rootCompare.$sep);
     }
 }

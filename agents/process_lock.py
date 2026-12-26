@@ -11,7 +11,6 @@ SAFETY INVARIANTS:
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes
 import json
 import os
 import socket
@@ -23,6 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+if os.name == "nt":
+    import ctypes.wintypes
+
 from engine.storage import ResearchStorage
 
 ProcessIdentityState = Literal["alive", "dead", "pid_reused", "unverifiable"]
@@ -32,16 +34,15 @@ _STILL_ACTIVE = 259
 _ERROR_INVALID_PARAMETER = 87
 _ERROR_ACCESS_DENIED = 5
 
+if os.name == "nt":
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", ctypes.wintypes.DWORD),
+            ("dwHighDateTime", ctypes.wintypes.DWORD),
+        ]
 
-class _FILETIME(ctypes.Structure):
-    _fields_ = [
-        ("dwLowDateTime", ctypes.wintypes.DWORD),
-        ("dwHighDateTime", ctypes.wintypes.DWORD),
-    ]
-
-
-def _filetime_to_int(ft: _FILETIME) -> int:
-    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+    def _filetime_to_int(ft: _FILETIME) -> int:
+        return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
 
 
 def get_process_creation_time(pid: int) -> tuple[bool | None, int | None]:

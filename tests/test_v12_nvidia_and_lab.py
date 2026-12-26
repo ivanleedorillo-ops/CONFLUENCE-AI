@@ -489,6 +489,7 @@ def test_nim_url_normalization_and_errno_11003_safe_diagnostics_regression(
         raise httpx.ConnectError("[Errno 11003] getaddrinfo failed") from socket.gaierror(11003, "getaddrinfo failed")
 
     # Simulate Windows subprocess with stripped SystemRoot (the exact cli-server bug!)
+    monkeypatch.setattr("agents.providers.nvidia_nim.os.name", "nt")
     monkeypatch.delenv("SYSTEMROOT", raising=False)
     monkeypatch.delenv("SystemRoot", raising=False)
 

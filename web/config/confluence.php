@@ -17,12 +17,11 @@ return [
     | Research Storage Root (Portable Default with Existing E:\CONFLUENCE-DATA Compatibility)
     |--------------------------------------------------------------------------
     */
-    'data_root' => env(
-        'CONFLUENCE_DATA_ROOT',
-        (PHP_OS_FAMILY === 'Windows' && is_dir('E:\\CONFLUENCE-DATA'))
+    'data_root' => ($envDataRoot = trim((string) env('CONFLUENCE_DATA_ROOT', ''))) !== ''
+        ? $envDataRoot
+        : ((PHP_OS_FAMILY === 'Windows' && is_dir('E:\\CONFLUENCE-DATA'))
             ? 'E:\\CONFLUENCE-DATA'
-            : dirname(base_path()).DIRECTORY_SEPARATOR.'data'
-    ),
+            : dirname(base_path()).DIRECTORY_SEPARATOR.'data'),
 
     /*
     |--------------------------------------------------------------------------
@@ -30,12 +29,11 @@ return [
     |--------------------------------------------------------------------------
     */
     'repo_root' => dirname(base_path()),
-    'python_bin' => env(
-        'CONFLUENCE_PYTHON_BIN',
-        PHP_OS_FAMILY === 'Windows'
+    'python_bin' => ($envPythonBin = trim((string) env('CONFLUENCE_PYTHON_BIN', ''))) !== ''
+        ? $envPythonBin
+        : (PHP_OS_FAMILY === 'Windows'
             ? dirname(base_path()).DIRECTORY_SEPARATOR.'.venv'.DIRECTORY_SEPARATOR.'Scripts'.DIRECTORY_SEPARATOR.'python.exe'
-            : dirname(base_path()).DIRECTORY_SEPARATOR.'.venv'.DIRECTORY_SEPARATOR.'bin'.DIRECTORY_SEPARATOR.'python'
-    ),
+            : dirname(base_path()).DIRECTORY_SEPARATOR.'.venv'.DIRECTORY_SEPARATOR.'bin'.DIRECTORY_SEPARATOR.'python'),
 
     /*
     |--------------------------------------------------------------------------

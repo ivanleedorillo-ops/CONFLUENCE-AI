@@ -33,9 +33,26 @@ class PythonEngineBridge
 
     public function isPythonAvailable(): bool
     {
-        $bin = $this->pythonBinary();
+        $bin = trim($this->pythonBinary());
+        if ($bin === '') {
+            return false;
+        }
 
-        return $bin !== '' && is_file($bin);
+        if (is_file($bin)) {
+            return true;
+        }
+
+        // Allow bare executable name (e.g. 'python3') if resolvable on PATH
+        if (! str_contains($bin, '/') && ! str_contains($bin, '\\')) {
+            $pathEnv = getenv('PATH') ?: '';
+            foreach (explode(PATH_SEPARATOR, $pathEnv) as $dir) {
+                if ($dir !== '' && is_file(rtrim($dir, '/\\').DIRECTORY_SEPARATOR.$bin)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1124,6 +1141,8 @@ class PythonEngineBridge
             'COMSPEC',
             'PATH',
             'PATHEXT',
+            'HOME',
+            'PYTHONPATH',
             'TEMP',
             'TMP',
             'USERPROFILE',

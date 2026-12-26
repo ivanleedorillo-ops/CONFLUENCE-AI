@@ -34,7 +34,7 @@
 
 All verification tests ran 100% offline with synthetic fixtures and mocked HTTP transports (zero live NVIDIA requests, zero broker execution):
 
-- **Python Test Suite (`pytest`):** `126` passing tests (`0` failures) covering V1.0 through V1.6 Phases A–P.
+- **Python Test Suite (`pytest`):** `128` passing tests (`0` failures) covering V1.0 through V1.6.1.
 - **Laravel Test Suite (`php artisan test`):** `38` passing tests (`433` assertions, `0` failures).
 - **Frontend Validation:** `npx tsc --noEmit` (`0` errors) and `npm run build` (clean production bundle).
 - **Exact Deterministic Regressions Verified:**
@@ -47,10 +47,11 @@ All verification tests ran 100% offline with synthetic fixtures and mocked HTTP 
 ## 3. Production-Validated vs. Degraded / Incomplete Experiments
 
 - **Previously Production-Validated Components (V1.3.2 – V1.5.3):** Single-job scoped external authorization grants, atomic cross-process locking, crash-safe shared budget ledger, Compact Evidence Protocol (`cep_v1.5.2`), adaptive cycle budget planner, and multi-year deterministic backtesting on local historical archives.
-- **Degraded / Incomplete Production Runs:**
+- **Deterministic Exploratory Execution (`V1.6.1`):** Four-arm `XAUUSD H1` directional & training-only causal ATR(14) ablation completed deterministically (`0` external AI calls, protected holdout locked). Arm 1 reproduced the exact baseline (`+$1,541.98`, `406` trades); Arm 2 `long_only` improved combined net (`+$2,971.84`) and reduced MaxDD (`7.80%` vs `10.85%`) yet still trailed raw passive long gold on validation (`+$2,015.62` vs `+$2,531.42`); Arm 3 `short_only` was negative across all years (`-$1,429.86`); Arm 4 `long_only` + training-selected `3.0x` ATR stop cut combined MaxDD (`6.79%`) but degraded validation net (`+$1,746.71`) and validation MaxDD (`4.88%` vs `4.30%`).
+- **Degraded / Incomplete & Unexecuted Experiments:**
   - `V1.5.3` multi-year external validation (`job-19ad1ece6e`) completed with status `completed_degraded` (`4/5` genuine NVIDIA completions; Agent 4 experienced a transient HTTP `502` gateway error and fell back deterministically; `5,878 / 12,000` cycle tokens consumed).
   - Earlier `V1.4.3B` (`job-326b689f5d`) terminated cleanly on a timeout with 1 preserved historical unresolved request (`req-91a85419926a`, `4,162` tokens).
-  - **V1.6 adaptive modules, 4-arm gold directional ablation, and 3-group learning-effectiveness comparisons have NOT yet been executed in production** (`Not evaluated`).
+  - **The three-group learning-effectiveness comparison (Deterministic vs. Memory-Off AI vs. Memory-On AI) has NOT been executed** (`Not evaluated`).
 
 ---
 

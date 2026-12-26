@@ -77,6 +77,24 @@ To provide transparent, reproducible scientific evidence, below are the verified
 
 *(Note: The separate short-window `EURUSD H1` technical regression baseline — `breakout 20/10`, `0.10` lots, `1,537` bars — produces `-$323.60` net P&L, `48` trades, and profit factor `0.579303`, and is retained strictly as an immutable numerical regression fixture.)*
 
+### 4B. V1.6.1 Controlled Exploratory Four-Arm Gold Ablation (`local_deterministic`, Holdout Locked)
+
+Under the identical `XAUUSD H1` pre-exposure protocol (`22,388` train+validation bars, cutoff `2026-09-28T00:00:00Z`, `$10,000` equity, `0.02` lots, seed `42`, `0` external AI calls), four predeclared arms were evaluated sequentially after verifying Arm 1 reproduced the exact baseline regression:
+
+| Arm | Strategy / Mode | Combined Net | Train Net | Val Net | Val vs Passive Long (`+$2,531.42`) | Comb. MaxDD | Trades | PF | Calmar | Exposure |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Arm 1** | MA 20/60 `bidirectional` (Baseline) | `+$1,541.98` | `-$79.98` | `+$1,571.44` | `-$959.98` (`-9.60%`) | `10.85%` | `406` | `1.185` | `0.36` | `99.7%` |
+| **Arm 2** | MA 20/60 `long_only` | `+$2,971.84` | `+$896.80` | `+$2,015.62` | `-$515.80` (`-5.16%`) | `7.80%` | `203` | `1.788` | `0.91` | `54.7%` |
+| **Arm 3** | MA 20/60 `short_only` | `-$1,429.86` | `-$976.78` | `-$444.18` | `-$2,975.60` | `14.44%` | `203` | `0.686` | `-0.28` | `45.0%` |
+| **Arm 4** | MA 20/60 `long_only` + Causal ATR(14) `3.0x` SL* | `+$2,701.19` | `+$902.42` | `+$1,746.71` | `-$784.71` (`-7.85%`) | `6.79%` | `203` (`91` SL) | `1.767` | `0.96` | `49.0%` |
+
+*\*Arm 4's `3.0x` ATR multiplier was selected strictly on the 60% training partition (`2021-12-27` to `2024-10-25`) from predeclared candidates `[2.0, 2.5, 3.0]` with zero validation access.*
+
+**Key Balanced Findings (Exploratory Only):**
+- Removing the short leg (`Arm 2`) improved combined net profit (`+$2,971.84` vs `+$1,541.98`), flipped training positive (`+$896.80`), cut combined MaxDD (`7.80%` vs `10.85%`), halved transaction costs (`$107.70` vs `$215.40`), and beat an exposure-matched passive benchmark (`+$578.17` combined / `+$535.68` validation), **yet still underperformed raw passive long gold on both combined (`-$1,401.72`) and validation (`-$515.80`)**.
+- Adding the training-selected `3.0x` causal ATR stop (`Arm 4`) reduced combined MaxDD (`6.79%` vs `7.80%`) and raised combined Calmar (`0.96` vs `0.91`), **but degraded standalone validation performance relative to Arm 2 (`+$1,746.71` vs `+$2,015.62` net; `4.88%` vs `4.30%` validation MaxDD)**—demonstrating why stop-loss benefits cannot be generalized from training data alone.
+- All four arms remain strictly **exploratory** (motivated by previously inspected gold data), subject to unmodeled historical overnight carry, and have **not** been tested on the locked 20% final holdout (`5,598` bars).
+
 ---
 
 ## 5. Equally Prominent Limitations & Scientific Disclaimers

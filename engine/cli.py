@@ -261,6 +261,17 @@ def main(argv: list[str] | None = None) -> int:
     dr.add_argument("--seed", type=int, default=42)
     ma = sub.add_parser("memory-audit-v153", help="Idempotently apply V1.6 Phase A append-only correction overlays to V1.5.3 records.")
     ma.add_argument("--experiment-id", default="job-19ad1ece6e")
+    v161 = sub.add_parser(
+        "run-v161-ablation",
+        help="Execute the authorized V1.6.1 deterministic 4-arm directional & causal ATR ablation (zero external AI calls).",
+    )
+    v161.add_argument("--dataset-path", required=True)
+    v161.add_argument("--dataset-uuid", default="01a2b2dd-62da-7753-8baf-6b9eb401984a")
+    v161.add_argument("--expected-sha256", default="26fbd6d8853f407e8f2c5d415f02df3dc8f7bf53d97618db15a319af703f58c7")
+    v161.add_argument("--symbol", default="XAUUSD")
+    v161.add_argument("--timeframe", default="H1")
+    v161.add_argument("--end-utc", default="2026-09-28T00:00:00Z")
+    v161.add_argument("--skip-baseline-regression-gate", action="store_true")
 
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
@@ -835,6 +846,25 @@ def main(argv: list[str] | None = None) -> int:
         mem = ResearchMemoryStore(storage)
         res = mem.apply_v153_targeted_corrections(experiment_id=args.experiment_id)
         return _emit({"ok": True, **res})
+
+    if args.command == "run-v161-ablation":
+        from agents.directional_ablation import run_v161_four_arm_directional_ablation
+
+        try:
+            res = run_v161_four_arm_directional_ablation(
+                storage=storage,
+                dataset_path=Path(args.dataset_path),
+                dataset_uuid=args.dataset_uuid,
+                expected_dataset_sha256=args.expected_sha256 or None,
+                symbol=args.symbol,
+                timeframe=args.timeframe,
+                exclusive_cutoff_utc=args.end_utc,
+                enforce_xauusd_baseline_regression=not bool(args.skip_baseline_regression_gate),
+                persist_ledgers=True,
+            )
+            return _emit(res)
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
 
     return 1
 

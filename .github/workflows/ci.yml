@@ -85,22 +85,6 @@ jobs:
         working-directory: web
         run: composer install --no-interaction --prefer-dist --no-progress
 
-      - name: Configure isolated test environment
-        working-directory: web
-        run: |
-          cp .env.example .env
-          php artisan key:generate
-          touch database/database.sqlite
-
-      - name: Run Laravel automated test suite
-        working-directory: web
-        env:
-          CONFLUENCE_PYTHON_BIN: python3
-          CONFLUENCE_DATA_ROOT: /tmp/confluence_laravel_ci_data
-        run: |
-          mkdir -p /tmp/confluence_laravel_ci_data
-          php artisan test
-
       - name: Install npm dependencies
         working-directory: web
         run: npm ci
@@ -112,6 +96,21 @@ jobs:
       - name: Production Vite build
         working-directory: web
         run: npm run build
+
+      - name: Configure isolated test environment
+        working-directory: web
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          touch database/database.sqlite
+
+      - name: Run Laravel automated test suite
+        working-directory: web
+        env:
+          CONFLUENCE_DATA_ROOT: /tmp/confluence_laravel_ci_data
+        run: |
+          mkdir -p /tmp/confluence_laravel_ci_data
+          CONFLUENCE_PYTHON_BIN="$(which python)" php artisan test
 
       - name: Composer & npm advisory audit (non-secret)
         working-directory: web
