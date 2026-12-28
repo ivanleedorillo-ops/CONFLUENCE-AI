@@ -46,3 +46,27 @@ All 6 research tables preserve auto-incrementing unsigned BIGINT `id` primary ke
 - Foreign key: `research_agent_id` -> `research_agents.id` (`NULL ON DELETE`, nullable)
 - Columns: `event_type` (100), `severity` (20), `actor_type` (50), `actor_identifier` (150), `subject_type` (100), `subject_identifier` (150), `correlation_id` (100), `context` (json), `occurred_at` (timestamp), timestamps
 - Indexes: `(event_type, occurred_at)`, `correlation_id`
+
+---
+
+## V1.8 MT5 Trading Laboratory Tables (15 Additive Tables)
+
+Added non-destructively via `web/database/migrations/2026_12_28_235001_create_v18_mt5_trading_laboratory_tables.php`. Every table uses UUID public identifiers, explicit foreign keys, unique constraints for idempotency/ticket identity, and `RejectsCredentialsInJson` protection on JSON columns (no raw MT5 passwords or logins persisted).
+
+1. `mt5_account_snapshots` — Masked login, `account_fingerprint` (SHA-256), server, `terminal_identity`, official `trade_mode` (`DEMO|CONTEST|REAL|UNKNOWN`), `margin_mode`, balance/equity/margin/leverage, connectivity.
+2. `trading_sessions` — Operating mode (`HISTORICAL_RESEARCH`..`MT5_DEMO`..`REAL_ACCOUNT_READ_ONLY`), symbol, allocation cap, risk %, pause/emergency flags.
+3. `session_authorizations` — Account-bound, terminal-bound, strategy-fingerprint-bound, risk-fingerprint-bound, boot-bound `DemoSessionGrant` records (`grant_id` unique).
+4. `frozen_strategy_assignments` — Immutable Engine A strategy binding linked to `trading_sessions` and optional `strategies`.
+5. `trade_signals` — Deterministic strategy signals (`signal_id` unique, `record_class`, `consumed` lockout flag).
+6. `broker_execution_intents` — Durable execution intents with unique `intent_id`, unique `command_id`, and unique `idempotency_key`.
+7. `broker_orders` — Broker-confirmed orders with unique `(account_fingerprint, broker_order_ticket)`.
+8. `broker_deals` — Broker-confirmed fills/deals with unique `(account_fingerprint, broker_deal_ticket)`.
+9. `position_ownerships` — Durable trade ownership (`AI_OWNED`, `MANUAL_UNMANAGED`, `MANUAL_TAKEOVER`), management status, original AI intent vs. live broker state, unique `(trading_session_id, broker_position_ticket)`.
+10. `manual_intervention_events` — Immutable human-override audit log (`event_id` unique, original AI intent, actual human action, resulting broker state, stop-removal/exposure alerts).
+11. `risk_decisions` — Deterministic `RiskGate` sizing decisions, cash risk, margin estimates, entry vs. cost-adjusted breakeven levels.
+12. `trade_journal_entries` — Append-only revision journal (`journal_id` unique, `before_entry`, `during_position`, `after_exit`, `memory_eligible`).
+13. `post_trade_reviews` — 5-agent post-trade review results, 13-category failure taxonomy, anti-overreaction gate decision.
+14. `performance_snapshots` — Strictly separated performance buckets (`record_class`, `manually_modified`, undefined metrics preserved as `NULL`).
+15. `runtime_health_events` — Engine A/B heartbeats, disk headroom, active grant counts, clock gate status.
+
+High-volume historical Parquet archives, JSONL research memory, execution event streams, and journal revisions remain stored under `E:\CONFLUENCE-DATA\` (`market_data/`, `research_memory/`, `experiments/`, `backtest_results/`, `trading_sessions/`, `trade_journal/`, `execution_events/`, `risk_reports/`, `checkpoints/`, `reports/`, `logs/`).

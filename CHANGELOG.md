@@ -4,6 +4,22 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V1.8] — MT5 Integrated Adaptive Trading Laboratory (2026-12-28)
+
+### Added
+- **Operating Modes & Isolated Demo Gateway (`engine/execution/`):** Added 6-mode state machine (`HISTORICAL_RESEARCH`, `PAPER_SIMULATION`, `MT5_OBSERVATION`, `MT5_SHADOW`, `MT5_DEMO`, `REAL_ACCOUNT_READ_ONLY`), continuous account identity & switching monitor using official `ACCOUNT_TRADE_MODE` enums, operator equity allocation capping, account/terminal/strategy/risk/boot-bound `DemoSessionGrant`, versioned local-only HMAC-SHA256 bridge protocol, and isolated `DemoExecutionGateway` with durable idempotency, partial-fill handling, timeout unknown-outcome quarantine (no blind retries), and non-liquidating emergency stop. Preserved `MT5ReadOnlyAdapter` strictly read-only and permanently prohibited real-money execution.
+- **Native MQL5 Expert Advisor (`mql5/ConfluenceAI_ExecutionBridge.mq5`):** Zero-DLL native MQL5 EA implementing pure-MQL5 RFC 2104 HMAC-SHA256 verification, EA-side `ACCOUNT_TRADE_MODE_DEMO` & fingerprint checks before every mutation, mandatory protective stop enforcement, duplicate/expiry rejection, periodic heartbeats, and `OnTradeTransaction` streaming for manual intervention detection. Compiled cleanly via local `MetaEditor64.exe` (`0 errors, 0 warnings`, `84,934` bytes `.ex5`).
+- **Human Intervention Precedence & Trade Ownership (`engine/execution/intervention.py`):** Durable ownership registry, hedging & netting collision protection, manual close/partial/SL/TP/breakeven/stop-removal/exposure-increase detection, signal-ID lockout preventing immediate reopening, and 9-category exit outcome taxonomy.
+- **Production Deterministic Risk Gate & XAUUSD MTF Intelligence (`engine/execution/risk_gate.py`, `engine/execution/market_intelligence.py`):** Broker-spec dynamic sizing with strict volume-step flooring (never rounding up to `volume_min`), margin verification, entry vs. cost-adjusted breakeven, prohibited-behavior guard, M1/M5/M15/H1/H4 deterministic features (tick volume disclosed), and 10-point `ClockIntegrityGate` preserving all 2,721 quarantined samples.
+- **Trade Journal, Dual-Engine Coordinator, Strategy Lifecycle, V1.6.2 & V1.7.3 Integration:** Append-only before/during/after `TradeJournalStore`, 13-category failure taxonomy, `AntiOverreactionPolicy`, 5-agent post-trade review & prompt sanitizer (`agents/post_trade_agents.py`), `DualEngineCoordinator` enforcing frozen Engine A strategy immutability, 8-stage `StrategyLifecycleRegistry`, `agents/v162_orchestrator.py`, and `agents/v173_runner.py`.
+- **Database, Laravel APIs, Live Control Center UI & Local Supervisor:** 15 additive MariaDB tables (`2026_12_28_235001_create_v18_mt5_trading_laboratory_tables.php`), Eloquent models with `RejectsCredentialsInJson`, loopback-only `GET /api/v18/status` and `POST /research/v18/session/control`, 13-section Live MT5 Control Center UI (`Mt5ControlCenter.tsx`, `Dashboard.tsx`), and 6 PowerShell supervisor scripts in `scripts/`.
+- **Comprehensive Offline & Integration Tests + Full V1.8 Documentation:** Added `tests/test_v18_mt5_trading_lab.py`, `tests/test_v18_research_and_integration.py`, `web/tests/Feature/Mt5LaboratoryV18Test.php`, and updated all 15 repository documentation files.
+
+### Verified
+- `273` Python tests passing (`2` private-fixture skipped), `42` Laravel tests passing (`477` assertions), `0` TypeScript errors, clean Vite production build, clean `MetaEditor64.exe` compilation (`0 errors, 0 warnings`), localhost HTTP 200 & headless Chrome desktop/mobile layout verification, zero secrets/excluded artifacts tracked, and 100% preservation of all historical datasets, memories, overlays, trials, quarantined samples, and unresolved API accounting (`req-91a85419926a`, `4,162` tokens). Zero live demo orders submitted.
+
+---
+
 ## V1.7.3
 
 - Added stop-based sizing with decimal flooring, explicit rejections and shared marked-equity limits.

@@ -44,3 +44,40 @@
 - Disabled by default (`enabled=false`, `status="stopped"`).
 - Persists state and bounded queue (default max depth 20) to `E:\CONFLUENCE-DATA\checkpoints\worker_state.json` and `worker_queue.json`.
 - Prevents duplicate jobs via SHA-256 `job_key`, recovers stale `running` locks after crashes, blocks unauthorized external NVIDIA calls (`allow_external_provider=false` by default), and stops cleanly whenever the local PC shuts down.
+
+---
+
+## V1.8 Integrated Dual-Engine & Native MT5 Architecture
+
+```text
+                 OWNER / OPERATOR (Localhost 127.0.0.1:8000)
+                                    |
+                     CONFLUENCE AI CONTROL CENTER (13 Tabs)
+                                    |
+        +---------------------------+---------------------------+
+        |                                                       |
+   ENGINE A — Live Market & Execution                    ENGINE B — Historical Research
+   (Higher Priority, Frozen Strategy)                    (Bounded Background Worker)
+        |                                                       |
+   MT5ReadOnlyAdapter (Read-Only Quotes/Bars)            Historical Parquet Library
+        |                                                       |
+   Clock Integrity Gate (10-Point Quarantine)            Five AI Research Agents
+        |                                                       |
+   Deterministic Signal Engine                           Deterministic Backtester
+        |                                                       |
+   Deterministic Risk Gate (Floor Sizing + SL)           V1.6.2 / V1.7.3 Studies
+        |                                                       |
+   DemoSessionGrant (Account/Terminal/Boot Bound)        Adaptive Research Memory
+        |                                                       |
+   Isolated DemoExecutionGateway (HMAC-SHA256 IPC)              |
+        |                                                       |
+   ConfluenceAI_ExecutionBridge.mq5 (Zero-DLL EA)               |
+        |                                                       |
+   MT5 Demo Positions & OnTradeTransaction                      |
+        |                                                       |
+   Human Intervention Precedence & Trade Journal -------> Post-Trade Review & Memory
+```
+
+- **Strict Isolation:** `MT5ReadOnlyAdapter` remains read-only (`READ_ONLY_ONLY = True`). `DemoExecutionGateway` (`engine/execution/gateway.py`) is the sole demo-order authority, never exposed to LLMs, and permanently rejects real-money accounts (`REAL_ACCOUNT_READ_ONLY`).
+- **Frozen Strategy Immutability:** Engine B (`agents/worker.py`) can propose future candidates through `StrategyLifecycleRegistry` (`agents/strategy_lifecycle.py`), but raises `FrozenStrategyAssignmentError` if any research agent attempts to mutate Engine A's active frozen strategy.
+- **Complete References:** See [MT5_INTEGRATION.md](MT5_INTEGRATION.md), [RISK_MANAGEMENT.md](RISK_MANAGEMENT.md), [MANUAL_INTERVENTION.md](MANUAL_INTERVENTION.md), [DEMO_EXECUTION_RUNBOOK.md](DEMO_EXECUTION_RUNBOOK.md), and [LOCAL_OPERATION_GUIDE.md](LOCAL_OPERATION_GUIDE.md).

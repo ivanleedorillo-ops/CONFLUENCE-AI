@@ -49,3 +49,12 @@
 7. **Emergency-Stop Semantics**:
    - Blocks new external requests/jobs, revokes all active grants, pauses queued jobs, preserves confirmed spend, and moves in-flight requests to `unresolved_requests`.
    - Clearing emergency stop NEVER reactivates revoked grants, NEVER resets daily usage, NEVER erases unresolved spend, and NEVER resumes interrupted NVIDIA jobs.
+
+## V1.8 Narrowly Scoped Demo Execution Isolation Invariants
+
+1. **Permanent Real-Money Prohibition (`REAL_ACCOUNT_READ_ONLY`):** No real-money execution path exists in V1.8. Both Python (`DemoExecutionGateway`, `AccountIdentityMonitor`, `DemoSessionGrantStore`) and MQL5 (`ConfluenceAI_ExecutionBridge.mq5`) enforce `ACCOUNT_TRADE_MODE == ACCOUNT_TRADE_MODE_DEMO (0)` immediately prior to any broker mutation.
+2. **Read-Only Adapter Untouched:** `MT5ReadOnlyAdapter` retains `READ_ONLY_ONLY = True` and permanently blocks `order_send` and all account-mutating MT5 calls.
+3. **Zero MT5 DLL Imports & Zero Network Trading Ports:** `ConfluenceAI_ExecutionBridge.mq5` communicates strictly via local atomic files inside `MQL5/Files/ConfluenceAI/` authenticated with pure-MQL5 RFC 2104 HMAC-SHA256 (`CryptEncode(CRYPT_HASH_SHA256)`).
+4. **Account/Terminal/Strategy/Risk/Boot Grant Binding:** `DemoSessionGrant` binds every demo session to account fingerprint, terminal identity, strategy fingerprint, risk config fingerprint, symbol, permitted actions, TTL, and `process_boot_id`. Restarts, account switches, and emergency stops permanently revoke active grants.
+5. **Zero LLM Broker Access & Prompt Sanitization:** LLM agents have no reference to `DemoExecutionGateway` or MT5 order APIs. `assert_prompt_payload_sanitized()` rejects passwords, API keys, tokens, logins, or raw trade dumps from external prompts.
+6. **Non-Liquidating Emergency Stop:** `emergency_stop` halts new entries and revokes grants without automatically liquidating existing or manually controlled positions.

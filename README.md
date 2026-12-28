@@ -8,20 +8,13 @@
 
 **Founder & Maintainer:** Ivan Lee Dorillo  
 **License:** Apache License 2.0  
-**Release classification** V1.7.3 local offline research and protected replay preview
+**Release classification:** V1.8 — MT5 Integrated Adaptive Trading Laboratory (Offline & Integration Verified; Native Demo Smoke Test Awaiting Clock Recovery & Operator Authorization)
 
-[Protected historical execution](docs/HISTORICAL_EXECUTION_MODEL.md) · [Risk policy](docs/RISK_MANAGEMENT_POLICY.md) · [Strategy parity](docs/STRATEGY_PARITY.md) · [Experiment registry](docs/EXPERIMENT_REGISTRY.md) · [Clock recovery](docs/CLOCK_RECOVERY_RUNBOOK.md)
+[Native MT5 integration](docs/MT5_INTEGRATION.md) · [Demo execution runbook](docs/DEMO_EXECUTION_RUNBOOK.md) · [Risk management](docs/RISK_MANAGEMENT.md) · [Manual intervention](docs/MANUAL_INTERVENTION.md) · [Clock recovery](docs/CLOCK_RECOVERY_RUNBOOK.md) · [Local operation guide](docs/LOCAL_OPERATION_GUIDE.md)
 
-V1.7.3 supports synthetic protected replay. Both dashboards display the frozen proposals and a local sizing preview. Entry, inference and new evaluations require separate authorization. Run `python -m pytest` for the offline suite. Set `CF_ARCHIVED_REGRESSIONS=1` with local `CF_PRIVATE_FIXTURES` for archive-only verification.
+> **Non-Negotiable V1.8 Safety Restrictions:** CONFLUENCE AI is an open-source, locally operated adaptive market research and trading laboratory. **Real-money broker execution is permanently prohibited (`REAL_ACCOUNT_READ_ONLY` only).** `MT5ReadOnlyAdapter` remains strictly read-only. Controlled native **demo** execution is isolated exclusively inside `engine/execution/gateway.py` + `mql5/ConfluenceAI_ExecutionBridge.mq5` (zero DLL imports, HMAC-SHA256 local file IPC, official `ACCOUNT_TRADE_MODE_DEMO` verification, account-bound time-limited `DemoSessionGrant`, verified 10-point clock/feed integrity gate, deterministic risk sizing, human MT5 override precedence, and zero LLM broker access). Past backtested or demo results never guarantee future returns.
 
-[V1.7.2 historical study and clock recovery](docs/V1_7_2_TRAINING_STUDY.md)
-
-**INTERNAL PAPER TRADING ONLY**
-**REAL AND DEMO BROKER ORDERS DISABLED**
-
-See [V1.7.1 observation and research](docs/V1_7_1_OBSERVATION_AND_RESEARCH.md) for clock diagnostics, grant requirements and training preparation. Start with the [implementation status](IMPLEMENTATION_STATUS.md) and [operator runbook](docs/SESSION_OPERATOR_RUNBOOK.md). The Paper Terminal supports a separately confirmed observation session. Entry strategies are restricted to offline replay. No external pilot, live entry session or startup task is enabled by this preview. See the [frozen learning protocol](docs/V1_6_2_LEARNING_EFFECTIVENESS_PLAN.md) before interpreting a comparison.
-
-> **Non-Negotiable Safety Restriction:** CONFLUENCE AI is an open-source, local-first quantitative market research and deterministic simulation platform. **Real-money order execution, demo-account trading, automated broker deployment, and autonomous source-code self-modification are permanently prohibited.** MetaTrader 5 integration is strictly read-only. Past simulated results never guarantee future returns.
+*V1.7.3 historical studies & protected replay preserved:* [Protected historical execution](docs/HISTORICAL_EXECUTION_MODEL.md) · [Risk policy](docs/RISK_MANAGEMENT_POLICY.md) · [Strategy parity](docs/STRATEGY_PARITY.md) · [Experiment registry](docs/EXPERIMENT_REGISTRY.md) · [V1.7.2 study](docs/V1_7_2_TRAINING_STUDY.md) · [Frozen V1.6.2 learning protocol](docs/V1_6_2_LEARNING_EFFECTIVENESS_PLAN.md). Run `python -m pytest` for the offline suite. Set `CF_ARCHIVED_REGRESSIONS=1` with local `CF_PRIVATE_FIXTURES` for archive-only verification.
 
 ---
 
