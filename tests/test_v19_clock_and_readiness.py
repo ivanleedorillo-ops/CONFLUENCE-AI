@@ -130,6 +130,11 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
     storage.ensure_structure()
     bridge_root = tmp_path / "mt5_bridge"
     (bridge_root / "state").mkdir(parents=True)
+    # Provide an isolated mock repo_root with compiled EA stub so Linux CI does not depend on gitignored .ex5
+    mock_repo = tmp_path / "repo"
+    (mock_repo / "mql5").mkdir(parents=True)
+    (mock_repo / "mql5" / "ConfluenceAI_ExecutionBridge.mq5").write_text("// stub", encoding="utf-8")
+    (mock_repo / "mql5" / "ConfluenceAI_ExecutionBridge.ex5").write_bytes(b"EX5_TEST_STUB")
 
     now = datetime.now(timezone.utc)
     fresh_hb = {
@@ -176,7 +181,7 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
     }
     (bridge_root / "state" / "heartbeat.json").write_text(json.dumps(fresh_hb), encoding="utf-8")
 
-    snap = build_v18_laboratory_snapshot(storage, bridge_root=bridge_root)
+    snap = build_v18_laboratory_snapshot(storage, repo_root=mock_repo, bridge_root=bridge_root)
     assert snap["version"] == "1.9.1"
     # Gate #1 MUST pass with fresh authoritative DEMO EA heartbeat!
     assert snap["phase18_readiness"]["checks"]["1_account_authoritatively_demo"] is True
@@ -195,14 +200,14 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
     # Stale heartbeat (>15s old) MUST fail closed on Gate #1!
     stale_hb = dict(fresh_hb, heartbeat_utc=(now - timedelta(seconds=45)).isoformat())
     (bridge_root / "state" / "heartbeat.json").write_text(json.dumps(stale_hb), encoding="utf-8")
-    stale_snap = build_v18_laboratory_snapshot(storage, bridge_root=bridge_root)
+    stale_snap = build_v18_laboratory_snapshot(storage, repo_root=mock_repo, bridge_root=bridge_root)
     assert stale_snap["phase18_readiness"]["checks"]["1_account_authoritatively_demo"] is False
     assert stale_snap["phase18_readiness"]["checks"]["9_valid_session_grant_issuable"] is False
 
     # REAL account heartbeat MUST fail closed on Gate #1 & show REAL ACCOUNT — READ ONLY!
     real_hb = dict(fresh_hb, account_trade_mode="REAL")
     (bridge_root / "state" / "heartbeat.json").write_text(json.dumps(real_hb), encoding="utf-8")
-    real_snap = build_v18_laboratory_snapshot(storage, bridge_root=bridge_root)
+    real_snap = build_v18_laboratory_snapshot(storage, repo_root=mock_repo, bridge_root=bridge_root)
     assert real_snap["phase18_readiness"]["checks"]["1_account_authoritatively_demo"] is False
     assert real_snap["status_badge"] == "REAL ACCOUNT — READ ONLY"
 
