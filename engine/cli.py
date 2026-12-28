@@ -273,6 +273,17 @@ def main(argv: list[str] | None = None) -> int:
     v161.add_argument("--end-utc", default="2026-09-28T00:00:00Z")
     v161.add_argument("--skip-baseline-regression-gate", action="store_true")
 
+    v18s = sub.add_parser("v18-status", help="Read-only V1.8 MT5 Trading Laboratory snapshot (never submits orders).")
+    v18s.add_argument("--bridge-root", default=None)
+    v18s.add_argument("--live-clock-query", action="store_true")
+    v18c = sub.add_parser("v18-clock-check", help="Run read-only V1.8 10-point clock-integrity gate check.")
+    v18c.add_argument("--live-windows-query", action="store_true")
+    sub.add_parser("v18-v162-status", help="Inspect V1.6.2 matched learning-effectiveness production readiness.")
+    sub.add_parser("v18-v173-status", help="Inspect V1.7.3 frozen proposal manifests (12+2+7=21 arms).")
+    v18sd = sub.add_parser("v18-dual-engine-control", help="Control V1.8 dual-engine lifecycle (startup_reconcile|shutdown|emergency_stop).")
+    v18sd.add_argument("--action", required=True, choices=["startup_reconcile", "shutdown", "emergency_stop"])
+    v18sd.add_argument("--reason", default="operator_command")
+
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
     storage = ResearchStorage(cfg.data_root)
@@ -867,6 +878,53 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(res)
         except Exception as exc:  # noqa: BLE001
             return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+    if args.command == "v18-status":
+        from engine.execution.status_snapshot import build_v18_laboratory_snapshot
+
+        snap = build_v18_laboratory_snapshot(
+            storage,
+            bridge_root=Path(args.bridge_root) if args.bridge_root else None,
+            run_live_clock_query=bool(args.live_clock_query),
+        )
+        return _emit({"ok": True, **snap})
+
+    if args.command == "v18-clock-check":
+        from engine.execution.market_intelligence import ClockIntegrityGate
+        from engine.execution.status_snapshot import _load_latest_observation_quarantine
+
+        obs = _load_latest_observation_quarantine(storage)
+        gate = ClockIntegrityGate().evaluate(
+            quarantined_samples_count=obs["quarantined_samples_total"],
+            observed_lead_seconds=obs["observed_median_lead_seconds"],
+            run_live_windows_query=bool(args.live_windows_query),
+        )
+        return _emit({"ok": True, "clock_gate": gate, "observation_preservation": obs})
+
+    if args.command == "v18-v162-status":
+        from agents.v162_orchestrator import inspect_v162_production_status
+
+        return _emit({"ok": True, **inspect_v162_production_status(storage)})
+
+    if args.command == "v18-v173-status":
+        from agents.v173_runner import summarize_v173_proposals_status
+
+        return _emit({"ok": True, **summarize_v173_proposals_status(storage)})
+
+    if args.command == "v18-dual-engine-control":
+        from engine.execution.dual_engine import DualEngineCoordinator
+
+        coord = DualEngineCoordinator(storage)
+        if args.action == "startup_reconcile":
+            return _emit({"ok": True, **coord.startup_reconcile()})
+        if args.action == "shutdown":
+            return _emit({"ok": True, **coord.graceful_shutdown(reason=args.reason)})
+        if args.action == "emergency_stop":
+            from engine.execution.grants import DemoSessionGrantStore
+
+            revoked = DemoSessionGrantStore(storage).revoke_all_active(f"cli_emergency_stop:{args.reason}")
+            res = coord.graceful_shutdown(reason=f"emergency_stop:{args.reason}")
+            return _emit({"ok": True, "emergency_stop_active": True, "grants_revoked": revoked, **res})
 
     return 1
 

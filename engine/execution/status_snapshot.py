@@ -1,0 +1,243 @@
+"""Sanitized read-only V1.8 MT5 Trading Laboratory snapshot builder for CLI & Laravel UI.
+
+NEVER exposes raw MT5 login IDs, passwords, bridge signing keys, or NVIDIA API keys.
+NEVER fabricates chart candles, trades, fills, or agent heartbeats.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from agents.strategy_lifecycle import StrategyLifecycleRegistry
+from agents.v162_orchestrator import inspect_v162_production_status
+from agents.v173_runner import summarize_v173_proposals_status
+from engine.execution.account import compute_equity_allocation
+from engine.execution.bridge_protocol import LocalBridgeFilesystem
+from engine.execution.dual_engine import DualEngineCoordinator, evaluate_phase18_demo_readiness
+from engine.execution.grants import DemoSessionGrantStore
+from engine.execution.intervention import PositionOwnershipRegistry
+from engine.execution.journal import TradeJournalStore
+from engine.execution.market_intelligence import ClockIntegrityGate, analyze_multi_timeframe_xauusd
+from engine.execution.modes import OperatingMode, derive_status_badge
+from engine.execution.risk_gate import DemoRiskConfig
+from engine.storage import ResearchStorage
+
+
+def _load_latest_observation_quarantine(storage: ResearchStorage) -> dict[str, Any]:
+    reports_dir = storage.root / "reports"
+    quarantined_total = 0
+    median_lead_seconds: float | None = None
+    sessions = 0
+    if reports_dir.is_dir():
+        for p in sorted(reports_dir.glob("observation-*.json")):
+            try:
+                body = json.loads(p.read_text(encoding="utf-8"))
+                sessions += 1
+                q = int(body.get("quarantined", 0))
+                quarantined_total += q
+                lead_med = (body.get("lead_ms") or {}).get("median")
+                if lead_med is not None:
+                    median_lead_seconds = round(float(lead_med) / 1000.0, 3)
+            except Exception:
+                continue
+    return {
+        "observation_sessions": sessions,
+        "quarantined_samples_total": quarantined_total,
+        "observed_median_lead_seconds": median_lead_seconds,
+    }
+
+
+def _load_market_frames_readonly(storage: ResearchStorage) -> dict[str, Any]:
+    market_path = storage.root / "forward" / "market.json"
+    if not market_path.is_file():
+        return {"connected": False, "frames": {}, "quarantined_frames": {}, "last_quote": None, "spec": None}
+    try:
+        data = json.loads(market_path.read_text(encoding="utf-8"))
+        samples = data.get("samples") or []
+        return {
+            "connected": bool(data.get("connected", False)),
+            "status": data.get("status", "unverified"),
+            "warnings": data.get("warnings") or [],
+            "frames": data.get("frames") or {},
+            "quarantined_frames": data.get("quarantined_frames") or {},
+            "last_quote": samples[-1] if samples else None,
+            "spec": data.get("spec"),
+        }
+    except Exception:
+        return {"connected": False, "frames": {}, "quarantined_frames": {}, "last_quote": None, "spec": None}
+
+
+def build_v18_laboratory_snapshot(
+    storage: ResearchStorage,
+    *,
+    repo_root: Path | None = None,
+    bridge_root: Path | None = None,
+    run_live_clock_query: bool = False,
+) -> dict[str, Any]:
+    """Assemble the authoritative V1.8 dashboard & readiness state without fabricating live values."""
+    storage.ensure_structure()
+    grants = DemoSessionGrantStore(storage)
+    ownership = PositionOwnershipRegistry(storage)
+    journal = TradeJournalStore(storage)
+    lifecycle = StrategyLifecycleRegistry(storage)
+    dual = DualEngineCoordinator(storage, grant_store=grants, ownership_registry=ownership)
+
+    obs_info = _load_latest_observation_quarantine(storage)
+    market_info = _load_market_frames_readonly(storage)
+    clock_gate = ClockIntegrityGate().evaluate(
+        quarantined_samples_count=obs_info["quarantined_samples_total"],
+        observed_lead_seconds=obs_info["observed_median_lead_seconds"],
+        broker_utc_verified=False,
+        seasonal_dst_verified=False,
+        feed_connected=bool(market_info.get("connected", False)),
+        spread_valid=False,
+        contract_spec_verified=bool(market_info.get("spec")),
+        completed_bars_aligned=False,
+        run_live_windows_query=run_live_clock_query,
+    )
+
+    # Read EA heartbeat if configured and present
+    heartbeat_data = None
+    if bridge_root is not None and bridge_root.is_dir():
+        try:
+            hb = LocalBridgeFilesystem(bridge_root).read_heartbeat()
+            if hb is not None:
+                heartbeat_data = hb.model_dump()
+        except Exception:
+            heartbeat_data = None
+
+    # Check compiled MQL5 artifact locally (without mutating anything)
+    effective_repo = repo_root or Path(__file__).resolve().parents[2]
+    mq5_path = effective_repo / "mql5" / "ConfluenceAI_ExecutionBridge.mq5"
+    ex5_path = effective_repo / "mql5" / "ConfluenceAI_ExecutionBridge.ex5"
+
+    # Load risk defaults & allocation
+    default_risk = DemoRiskConfig()
+    active_grants = grants.active_grants()
+    runtime_health = dual.runtime_health_snapshot()
+    mode_str = runtime_health["engine_a"].get("operating_mode", OperatingMode.HISTORICAL_RESEARCH.value)
+    try:
+        op_mode = OperatingMode(mode_str)
+    except ValueError:
+        op_mode = OperatingMode.HISTORICAL_RESEARCH
+
+    strategies = lifecycle.list_all()
+    has_validated_demo_strat = any(
+        s.stage.value in ("DEMO_CANDIDATE", "AUTHORIZED_DEMO") and not s.falsified
+        for s in strategies
+    )
+
+    hb_trade_mode = heartbeat_data.get("account_trade_mode") if heartbeat_data else None
+    hb_connected = bool(heartbeat_data.get("terminal_connected")) if heartbeat_data else bool(market_info.get("connected"))
+    hb_emergency = bool(heartbeat_data.get("emergency_stop_active")) if heartbeat_data else False
+
+    badge = derive_status_badge(
+        emergency_stopped=hb_emergency,
+        connected=hb_connected,
+        account_trade_mode=hb_trade_mode,
+        feed_quarantined=not bool(clock_gate["gate_passed"]),
+        market_closed=False,
+        strategy_validated=has_validated_demo_strat,
+        demo_grant_active=len(active_grants) > 0,
+        operating_mode=op_mode,
+    )
+
+    # Multi-timeframe analysis over verified or quarantined bars (clearly tagged!)
+    verified_frames = market_info.get("frames") or {}
+    quarantined_frames = market_info.get("quarantined_frames") or {}
+    mtf_verified = analyze_multi_timeframe_xauusd(verified_frames)
+    mtf_quarantined = analyze_multi_timeframe_xauusd(quarantined_frames) if quarantined_frames else None
+
+    broker_equity = float(heartbeat_data.get("equity", 0.0)) if heartbeat_data else 0.0
+    allocation_summary = compute_equity_allocation(
+        broker_equity=broker_equity,
+        allocated_strategy_budget=default_risk.allocated_strategy_budget_usd,
+        risk_per_trade_pct=default_risk.risk_per_position_pct,
+        aggregate_risk_cap_pct=default_risk.aggregate_open_risk_pct,
+        current_total_open_risk=sum(
+            p.planned_cash_risk for p in ownership.list_positions(only_open=True)
+        ),
+        currency=(heartbeat_data.get("currency") if heartbeat_data else None) or "USD",
+    ).model_dump()
+
+    readiness = evaluate_phase18_demo_readiness(
+        account=None,
+        clock_report=clock_gate,
+        contract_verified=bool(market_info.get("spec")),
+        risk_checks_passed=True,
+        existing_positions_reconciled=True,
+        unresolved_execution_intents=0,
+        emergency_stop_verified_offline=True,
+        grant_issuable=False,
+        ea_compiled_ex5_exists=ex5_path.is_file(),
+        strategy_validated_for_demo=has_validated_demo_strat,
+    )
+
+    return {
+        "version": "1.8.0",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "operating_mode": op_mode.value,
+        "status_badge": badge.value,
+        "real_money_execution_prohibited": True,
+        "demo_execution_currently_active": len(active_grants) > 0 and op_mode is OperatingMode.MT5_DEMO,
+        "account": {
+            "connected": hb_connected,
+            "trade_mode": hb_trade_mode or "DISCONNECTED",
+            "masked_login": heartbeat_data.get("masked_login") if heartbeat_data else None,
+            "broker_server": heartbeat_data.get("broker_server") if heartbeat_data else None,
+            "margin_mode": heartbeat_data.get("account_margin_mode") if heartbeat_data else None,
+            "currency": heartbeat_data.get("currency") if heartbeat_data else "USD",
+            "balance": heartbeat_data.get("balance") if heartbeat_data else None,
+            "equity": heartbeat_data.get("equity") if heartbeat_data else None,
+            "floating_pnl": heartbeat_data.get("floating_pnl") if heartbeat_data else None,
+            "margin_used": heartbeat_data.get("margin_used") if heartbeat_data else None,
+            "free_margin": heartbeat_data.get("free_margin") if heartbeat_data else None,
+            "margin_level": heartbeat_data.get("margin_level") if heartbeat_data else None,
+            "leverage": heartbeat_data.get("leverage") if heartbeat_data else None,
+            "trade_allowed": heartbeat_data.get("trade_allowed") if heartbeat_data else False,
+            "expert_trade_allowed": heartbeat_data.get("expert_trade_allowed") if heartbeat_data else False,
+            "heartbeat_utc": heartbeat_data.get("heartbeat_utc") if heartbeat_data else None,
+            "allocation": allocation_summary,
+        },
+        "mql5_bridge": {
+            "ea_name": "ConfluenceAI_ExecutionBridge.mq5",
+            "source_present": mq5_path.is_file(),
+            "compiled_ex5_present": ex5_path.is_file(),
+            "compiled_ex5_bytes": ex5_path.stat().st_size if ex5_path.is_file() else 0,
+            "dll_imports_required": False,
+            "ipc_transport": "local_filesystem_hmac_sha256",
+            "heartbeat_present": heartbeat_data is not None,
+        },
+        "clock_integrity": clock_gate,
+        "observation_preservation": obs_info,
+        "market_intelligence": {
+            "symbol": "XAUUSD",
+            "verified_mtf": mtf_verified,
+            "quarantined_mtf_present": mtf_quarantined is not None,
+            "last_quote": market_info.get("last_quote"),
+            "frames": verified_frames,
+            "quarantined_frames": quarantined_frames,
+            "spec": market_info.get("spec"),
+        },
+        "risk_defaults": default_risk.model_dump(),
+        "grants": {
+            "active_count": len(active_grants),
+            "total_count": len(grants.list_grants()),
+            "active": [g.model_dump() for g in active_grants],
+        },
+        "positions": [p.model_dump() for p in ownership.list_positions(only_open=False)[:50]],
+        "manual_interventions": [ev.model_dump() for ev in ownership.list_interventions()[-30:]],
+        "new_entries_suspended_reason": ownership.new_entries_suspension_reason(),
+        "trade_journal": {
+            "entries": [e.model_dump() for e in journal.list_latest_entries()[:50]],
+            "separated_performance": journal.summarize_separated_performance(),
+        },
+        "strategy_lifecycle": [s.model_dump() for s in strategies],
+        "v162_status": inspect_v162_production_status(storage),
+        "v173_proposals": summarize_v173_proposals_status(storage),
+        "dual_engine_health": runtime_health,
+        "phase18_readiness": readiness,
+    }

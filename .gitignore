@@ -70,8 +70,15 @@ worker_queue.json
 .DS_Store
 Thumbs.db
 
-# Local-only paper sessions and sidecars
+# Local-only paper sessions, V1.8 execution artifacts, bridge secrets, and compiled binaries
 /forward/
+/trading_sessions/
+/trade_journal/
+/execution_events/
+/risk_reports/
+bridge.key
+mt5_bridge.key
+*.ex5
 *.sqlite-wal
 *.sqlite-shm
 *.sqlite-journal

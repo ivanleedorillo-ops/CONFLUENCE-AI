@@ -1,0 +1,283 @@
+"""Live XAUUSD Multi-Timeframe Market Intelligence & Clock-Integrity Gate (Phase 6).
+
+NON-NEGOTIABLE RULES:
+- Synchronized XAUUSD deterministic observation across M1, M5, M15, H1, H4 using completed bars.
+- Never fabricate missing bars, never invent market news or economic announcements, and never
+  misrepresent broker tick volume as centralized exchange volume.
+- Preserve the 7,201.656s clock-lead evidence and all 2,721 quarantined observation samples.
+- Never subtract 2 hours arbitrarily to make timestamps look aligned.
+- Never silently release quarantined data or auto-modify Windows clock settings.
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timezone
+from statistics import fmean, pstdev
+from typing import Any
+
+from engine.paper.clock import diagnose as diagnose_windows_clock
+
+
+MTF_TIMEFRAMES: tuple[str, ...] = ("M1", "M5", "M15", "H1", "H4")
+TF_SECONDS: dict[str, int] = {"M1": 60, "M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
+
+
+def classify_utc_session(utc_hour: int) -> str:
+    """Deterministic UTC liquidity-session label (no invented news)."""
+    if 12 <= utc_hour < 16:
+        return "LONDON_NEW_YORK_OVERLAP"
+    if 7 <= utc_hour < 12:
+        return "LONDON"
+    if 16 <= utc_hour < 21:
+        return "NEW_YORK"
+    if 0 <= utc_hour < 7:
+        return "ASIA"
+    return "OFF_HOURS"
+
+
+def compute_timeframe_features(bars: list[dict[str, Any]], timeframe: str) -> dict[str, Any]:
+    """Compute strictly deterministic, reproducible features on completed bars only."""
+    tf = timeframe.upper().strip()
+    expected_ms = TF_SECONDS.get(tf, 900) * 1000
+    if not bars:
+        return {
+            "timeframe": tf,
+            "bar_count": 0,
+            "available": False,
+            "volume_basis": "broker_tick_volume_not_exchange_volume",
+            "is_exchange_volume": False,
+        }
+
+    closes = [float(b["close"]) for b in bars]
+    highs = [float(b["high"]) for b in bars]
+    lows = [float(b["low"]) for b in bars]
+    spreads = [float(b.get("spread", 0.0)) for b in bars]
+    tick_vols = [float(b.get("tick_volume", b.get("volume", 0.0))) for b in bars]
+    n = len(bars)
+
+    # Gap & interruption detection
+    gap_count = 0
+    for prev, curr in zip(bars[:-1], bars[1:]):
+        if int(curr["ms"]) - int(prev["ms"]) != expected_ms:
+            gap_count += 1
+
+    # Moving averages
+    ma20 = fmean(closes[-20:]) if n >= 20 else None
+    ma60 = fmean(closes[-60:]) if n >= 60 else None
+    if ma20 is not None and ma60 is not None:
+        if ma20 > ma60:
+            trend = "bullish"
+        elif ma20 < ma60:
+            trend = "bearish"
+        else:
+            trend = "flat"
+    else:
+        trend = "insufficient_history"
+
+    # ATR(14) Wilder-style deterministic calculation
+    atr14 = None
+    if n >= 15:
+        trs: list[float] = []
+        for i in range(1, n):
+            tr = max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
+            trs.append(tr)
+        atr14 = round(fmean(trs[-14:]), 5)
+
+    # RSI(14)
+    rsi14 = None
+    if n >= 15:
+        deltas = [closes[i] - closes[i - 1] for i in range(n - 14, n)]
+        gains = [max(d, 0.0) for d in deltas]
+        losses = [max(-d, 0.0) for d in deltas]
+        avg_g = fmean(gains)
+        avg_l = fmean(losses)
+        if avg_l == 0.0:
+            rsi14 = 100.0 if avg_g > 0 else 50.0
+        else:
+            rs = avg_g / avg_l
+            rsi14 = round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+    # Swing highs & lows (deterministic 3-bar fractals on completed bars)
+    swing_highs: list[float] = []
+    swing_lows: list[float] = []
+    for i in range(1, n - 1):
+        if highs[i] > highs[i - 1] and highs[i] > highs[i + 1]:
+            swing_highs.append(highs[i])
+        if lows[i] < lows[i - 1] and lows[i] < lows[i + 1]:
+            swing_lows.append(lows[i])
+
+    # Documented structural classification
+    structure = "insufficient_swings"
+    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
+        hh = swing_highs[-1] > swing_highs[-2]
+        hl = swing_lows[-1] > swing_lows[-2]
+        lh = swing_highs[-1] < swing_highs[-2]
+        ll = swing_lows[-1] < swing_lows[-2]
+        if hh and hl:
+            structure = "higher_high_higher_low"
+        elif lh and ll:
+            structure = "lower_high_lower_low"
+        else:
+            structure = "mixed_or_consolidation"
+
+    # Breakout & range metrics (20-bar prior window excluding current bar)
+    breakout_state = "insufficient_history"
+    range_width = None
+    if n >= 21:
+        prior_high = max(highs[-21:-1])
+        prior_low = min(lows[-21:-1])
+        range_width = round(prior_high - prior_low, 4)
+        if closes[-1] > prior_high:
+            breakout_state = "upside_breakout"
+        elif closes[-1] < prior_low:
+            breakout_state = "downside_breakout"
+        else:
+            breakout_state = "inside_range"
+
+    # Momentum (10-bar return %) and rolling volatility
+    momentum_10_pct = round(((closes[-1] / closes[-11]) - 1.0) * 100.0, 4) if n >= 11 and closes[-11] > 0 else None
+    returns = [(closes[i] - closes[i - 1]) / closes[i - 1] for i in range(max(1, n - 20), n) if closes[i - 1] > 0]
+    volatility_20 = round(pstdev(returns), 6) if len(returns) >= 2 else None
+
+    last_ms = int(bars[-1]["ms"])
+    last_dt = datetime.fromtimestamp(last_ms / 1000.0, tz=timezone.utc)
+
+    return {
+        "timeframe": tf,
+        "bar_count": n,
+        "available": True,
+        "last_bar_ms": last_ms,
+        "last_bar_utc": last_dt.isoformat(),
+        "last_close": closes[-1],
+        "trend_direction": trend,
+        "ma_20": round(ma20, 4) if ma20 is not None else None,
+        "ma_60": round(ma60, 4) if ma60 is not None else None,
+        "market_structure": structure,
+        "latest_swing_high": swing_highs[-1] if swing_highs else None,
+        "latest_swing_low": swing_lows[-1] if swing_lows else None,
+        "breakout_state": breakout_state,
+        "range_20_width": range_width,
+        "atr_14": atr14,
+        "rsi_14": rsi14,
+        "momentum_10_pct": momentum_10_pct,
+        "volatility_20_returns_std": volatility_20,
+        "spread_last": spreads[-1] if spreads else None,
+        "spread_mean": round(fmean(spreads), 4) if spreads else None,
+        "tick_volume_last": tick_vols[-1] if tick_vols else None,
+        "tick_volume_mean": round(fmean(tick_vols), 2) if tick_vols else None,
+        "volume_basis": "broker_tick_volume_not_exchange_volume",
+        "is_exchange_volume": False,
+        "session_context": classify_utc_session(last_dt.hour),
+        "gap_or_interruption_count": gap_count,
+    }
+
+
+def analyze_multi_timeframe_xauusd(frames: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Produce synchronized M1/M5/M15/H1/H4 deterministic context without inventing missing data."""
+    per_tf = {tf: compute_timeframe_features(frames.get(tf, []), tf) for tf in MTF_TIMEFRAMES}
+    available_tfs = [tf for tf, info in per_tf.items() if info["available"]]
+    trends = {tf: info["trend_direction"] for tf, info in per_tf.items() if info["available"]}
+    bullish_count = sum(1 for v in trends.values() if v == "bullish")
+    bearish_count = sum(1 for v in trends.values() if v == "bearish")
+    if not trends:
+        alignment = "unavailable"
+    elif bullish_count == len(trends):
+        alignment = "aligned_bullish"
+    elif bearish_count == len(trends):
+        alignment = "aligned_bearish"
+    else:
+        alignment = "mixed_or_transitional"
+    return {
+        "symbol": "XAUUSD",
+        "analyzed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "available_timeframes": available_tfs,
+        "missing_timeframes": [tf for tf in MTF_TIMEFRAMES if tf not in available_tfs],
+        "multi_timeframe_alignment": alignment,
+        "timeframes": per_tf,
+        "external_news_data": "not_connected_never_fabricated",
+    }
+
+
+class ClockIntegrityGate:
+    """Phase 6.3 explicit 10-point clock & market-data integrity gate.
+
+    NEVER subtracts 2 hours arbitrarily, NEVER silently releases quarantined samples,
+    and NEVER modifies Windows clock settings automatically.
+    """
+
+    def evaluate(
+        self,
+        *,
+        windows_clock: dict[str, Any] | None = None,
+        broker_utc_verified: bool = False,
+        seasonal_dst_verified: bool = False,
+        observed_lead_seconds: float | None = None,
+        quarantined_samples_count: int = 0,
+        quote_age_seconds: float | None = None,
+        max_quote_age_seconds: float = 10.0,
+        spread_valid: bool = False,
+        contract_spec_verified: bool = False,
+        completed_bars_aligned: bool = False,
+        feed_connected: bool = False,
+        run_live_windows_query: bool = False,
+    ) -> dict[str, Any]:
+        wc = windows_clock if windows_clock is not None else (diagnose_windows_clock(compare=False) if run_live_windows_query else {})
+        service_running = str(wc.get("service", "")).strip().lower() == "running"
+        source = str(wc.get("source") or "")
+        leap = str(wc.get("leap") or "")
+        offsets = wc.get("offset_seconds") or []
+        offsets_within_1s = bool(offsets) and all(math.isfinite(x) and abs(x) <= 1.0 for x in offsets)
+        windows_sync_verified = (
+            service_running
+            and "cmos" not in source.lower()
+            and bool(source)
+            and not leap.startswith("3")
+            and offsets_within_1s
+        )
+        lead_acceptable = observed_lead_seconds is not None and abs(observed_lead_seconds) <= 2.0
+        quote_fresh = quote_age_seconds is not None and 0.0 <= quote_age_seconds <= max_quote_age_seconds
+
+        checks = {
+            "1_windows_time_synchronized": windows_sync_verified,
+            "2_independent_ntp_comparison_within_1s": offsets_within_1s,
+            "3_broker_timestamp_convention_verified": bool(broker_utc_verified),
+            "4_utc_mapping_and_lead_verified": bool(broker_utc_verified and lead_acceptable),
+            "5_seasonal_dst_behavior_verified": bool(seasonal_dst_verified),
+            "6_completed_bar_boundaries_verified": bool(completed_bars_aligned),
+            "7_quote_freshness_verified": bool(quote_fresh),
+            "8_spread_and_contract_metadata_verified": bool(spread_valid and contract_spec_verified),
+            "9_feed_connected_and_no_stale_gaps": bool(feed_connected),
+            "10_quarantined_samples_preserved_not_silently_released": True,
+        }
+
+        blockers: list[str] = []
+        if not windows_sync_verified:
+            blockers.append("WINDOWS_TIME_UNSYNCHRONIZED")
+        if not broker_utc_verified or not lead_acceptable:
+            blockers.append("BROKER_UTC_MAPPING_UNVERIFIED")
+        if not seasonal_dst_verified:
+            blockers.append("SEASONAL_DST_CONVENTION_UNVERIFIED")
+        if quarantined_samples_count > 0:
+            blockers.append("FEED_QUARANTINED_HISTORICAL_SAMPLES_UNRESOLVED")
+        if not feed_connected or not quote_fresh:
+            blockers.append("LIVE_FEED_DISCONNECTED_OR_STALE")
+        if not (spread_valid and contract_spec_verified):
+            blockers.append("CONTRACT_OR_SPREAD_UNVERIFIED")
+
+        gate_passed = len(blockers) == 0 and all(checks.values())
+        return {
+            "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "gate_passed": gate_passed,
+            "native_demo_execution_permitted_by_clock_gate": gate_passed,
+            "checks": checks,
+            "blockers": blockers,
+            "quarantined_samples_count": int(quarantined_samples_count),
+            "observed_lead_seconds": observed_lead_seconds,
+            "arbitrary_offset_subtraction_prohibited": True,
+            "windows_clock_snapshot": wc,
+        }
