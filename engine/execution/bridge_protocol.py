@@ -1,15 +1,20 @@
-"""Versioned, local-only HMAC-SHA256 IPC contract between Python gateway and MQL5 EA (Phase 2.2).
+"""Versioned, local-only HMAC-SHA256 IPC contract between Python gateway and MQL5 EA (V1.8.1 Hardened).
 
-SECURITY & DESIGN NOTES:
-- Uses local-only file exchange inside the dedicated MT5 terminal's `MQL5/Files/ConfluenceAI/`
-  directory (or an isolated temp directory during offline tests).
-- Zero network sockets exposed; zero DLL imports required in MetaTrader 5.
-- Every command envelope is authenticated with HMAC-SHA256 over a canonical field string using
-  a locally generated per-terminal shared key stored outside Git (`MQL5/Files/ConfluenceAI/bridge.key`
-  and `E:\\CONFLUENCE-DATA\\checkpoints\\mt5_bridge.key`, never logged or returned to UI/LLMs).
-- Commands carry unique `command_id`, `intent_id`, `expires_at_utc`, and `expected_account_fingerprint`
-  plus `expected_trade_mode="DEMO"`.
-- Duplicate `command_id` values are rejected on both Python and MQL5 sides.
+V1.8.1 HARDENING IMPROVEMENTS:
+- Protocol version `confluence-mt5-bridge-v1.8.1` strictly validated on both Python and MQL5 sides.
+- Authenticates EVERY execution-relevant field: protocol_version, command_id, intent_id, session_id,
+  grant_id, action, symbol, expected_trade_mode, expected_account_fingerprint, magic_number,
+  strategy_version, signal_id, volume, stop_loss, take_profit, position_ticket,
+  max_deviation_points, comment, issued_at_utc, expires_at_utc.
+- Rejects pipe (`|`), newline, or control characters in fields to prevent canonical string ambiguity.
+- Adds signed EA-side `SignedGrantEnvelope` (`state/active_grant.txt`) so the EA enforces active
+  account-bound grants, session identity, expiration, revocation, permitted actions, max positions,
+  and max entries directly at the final execution boundary.
+- Distinguishes submitted, accepted, partial_fill, filled, rejected, and uncertain_outcome explicitly.
+- Keeps unknown commission, swap, and position_ticket strictly `None` (never fabricated 0.0 or
+  conflating order_ticket with position_ticket).
+- Adds heartbeat_seq, session_id, original raw quote_time_msc/quote_time_utc, pending_orders,
+  recent_deals, and heartbeat freshness/monotonicity validation.
 """
 
 from __future__ import annotations
@@ -17,14 +22,17 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-BRIDGE_PROTOCOL_VERSION = "confluence-mt5-bridge-v1"
+BRIDGE_PROTOCOL_VERSION = "confluence-mt5-bridge-v1.8.1"
+
+_UNSAFE_FIELD_CHARS = re.compile(r"[\r\n\x00|]")
 
 BridgeAction = Literal[
     "market_buy",
@@ -38,28 +46,44 @@ BridgeAction = Literal[
 ]
 
 AckStatus = Literal[
+    "submitted",
+    "accepted",
     "filled",
     "partial_fill",
     "modified",
     "closed",
     "cancelled",
     "rejected",
+    "malformed_rejected",
+    "protocol_rejected",
     "duplicate_rejected",
     "expired_rejected",
     "auth_rejected",
+    "grant_rejected",
     "account_mode_rejected",
+    "netting_collision_rejected",
+    "manual_takeover_rejected",
     "emergency_acknowledged",
+    "uncertain_outcome",
     "unknown_outcome",
 ]
 
 
 def generate_bridge_secret() -> str:
-    """Generate a high-entropy local-only hex shared secret for local IPC signing."""
+    """Generate a cryptographically random 64-hex-character local shared secret."""
     return secrets.token_hex(32)
 
 
+def _assert_safe_canonical_value(field_name: str, val: Any) -> None:
+    if val is None:
+        return
+    text = str(val)
+    if _UNSAFE_FIELD_CHARS.search(text):
+        raise ValueError(f"Field [{field_name}] contains forbidden delimiter or control characters.")
+
+
 def canonical_signing_string(payload: dict[str, Any]) -> str:
-    """Build deterministic canonical string (excluding hmac_sha256) matching MQL5 verifier."""
+    """Deterministic canonical signing string covering ALL execution-relevant command fields."""
     keys = (
         "protocol_version",
         "command_id",
@@ -71,16 +95,21 @@ def canonical_signing_string(payload: dict[str, Any]) -> str:
         "expected_trade_mode",
         "expected_account_fingerprint",
         "magic_number",
+        "strategy_version",
+        "signal_id",
         "volume",
         "stop_loss",
         "take_profit",
         "position_ticket",
+        "max_deviation_points",
+        "comment",
         "issued_at_utc",
         "expires_at_utc",
     )
     parts: list[str] = []
     for k in keys:
         val = payload.get(k)
+        _assert_safe_canonical_value(k, val)
         if val is None:
             parts.append(f"{k}=")
         elif isinstance(val, float):
@@ -90,17 +119,58 @@ def canonical_signing_string(payload: dict[str, Any]) -> str:
     return "|".join(parts)
 
 
+def canonical_grant_signing_string(payload: dict[str, Any]) -> str:
+    """Deterministic canonical signing string for EA-enforced `state/active_grant.txt`."""
+    keys = (
+        "protocol_version",
+        "grant_id",
+        "session_id",
+        "account_fingerprint",
+        "terminal_identity",
+        "authorized_symbol",
+        "strategy_version",
+        "strategy_fingerprint",
+        "risk_config_fingerprint",
+        "max_positions",
+        "max_entries",
+        "permitted_actions_csv",
+        "status",
+        "issued_at_utc",
+        "expires_at_utc",
+    )
+    parts: list[str] = []
+    for k in keys:
+        val = payload.get(k)
+        _assert_safe_canonical_value(k, val)
+        parts.append(f"{k}={'' if val is None else val}")
+    return "|".join(parts)
+
+
+def _hmac_hex(message: str, secret: str) -> str:
+    if not secret or len(secret.strip()) < 32:
+        raise ValueError("Bridge signing secret must be at least 32 characters.")
+    return hmac.new(secret.strip().encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def sign_command_payload(payload: dict[str, Any], secret: str) -> str:
-    if not secret or len(secret.strip()) < 16:
-        raise ValueError("Bridge signing secret must be at least 16 characters.")
-    msg = canonical_signing_string(payload).encode("utf-8")
-    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return _hmac_hex(canonical_signing_string(payload), secret)
 
 
 def verify_command_signature(payload: dict[str, Any], signature: str, secret: str) -> bool:
-    if not signature or not secret:
+    if not signature or not secret or len(secret.strip()) < 32:
         return False
     expected = sign_command_payload(payload, secret)
+    return hmac.compare_digest(expected.lower(), signature.strip().lower())
+
+
+def sign_grant_payload(payload: dict[str, Any], secret: str) -> str:
+    return _hmac_hex(canonical_grant_signing_string(payload), secret)
+
+
+def verify_grant_signature(payload: dict[str, Any], signature: str, secret: str) -> bool:
+    if not signature or not secret or len(secret.strip()) < 32:
+        return False
+    expected = sign_grant_payload(payload, secret)
     return hmac.compare_digest(expected.lower(), signature.strip().lower())
 
 
@@ -109,7 +179,7 @@ class BridgeCommandEnvelope(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    protocol_version: str = BRIDGE_PROTOCOL_VERSION
+    protocol_version: Literal["confluence-mt5-bridge-v1.8.1"] = BRIDGE_PROTOCOL_VERSION
     command_id: str = Field(min_length=8, max_length=64)
     intent_id: str = Field(min_length=8, max_length=64)
     session_id: str = Field(min_length=4, max_length=64)
@@ -120,7 +190,7 @@ class BridgeCommandEnvelope(BaseModel):
     expected_account_fingerprint: str = Field(min_length=64, max_length=64)
     magic_number: int = Field(ge=100000, le=2147483647)
     strategy_version: str = Field(min_length=1, max_length=128)
-    signal_id: str | None = Field(default=None, max_length=128)
+    signal_id: str = Field(default="", max_length=128)
     volume: float = Field(default=0.0, ge=0.0, le=100.0)
     stop_loss: float = Field(default=0.0, ge=0.0)
     take_profit: float = Field(default=0.0, ge=0.0)
@@ -131,6 +201,29 @@ class BridgeCommandEnvelope(BaseModel):
     expires_at_utc: str
     hmac_sha256: str = Field(min_length=64, max_length=64)
 
+    @model_validator(mode="after")
+    def validate_envelope_integrity(self) -> "BridgeCommandEnvelope":
+        for fname in (
+            "command_id",
+            "intent_id",
+            "session_id",
+            "grant_id",
+            "symbol",
+            "strategy_version",
+            "signal_id",
+            "comment",
+            "issued_at_utc",
+            "expires_at_utc",
+        ):
+            _assert_safe_canonical_value(fname, getattr(self, fname))
+        issued = datetime.fromisoformat(self.issued_at_utc)
+        expires = datetime.fromisoformat(self.expires_at_utc)
+        if issued.tzinfo is None or expires.tzinfo is None:
+            raise ValueError("Command timestamps must be timezone-aware UTC ISO-8601.")
+        if expires <= issued:
+            raise ValueError("expires_at_utc must be strictly after issued_at_utc.")
+        return self
+
     def is_expired(self, now_utc: datetime | None = None) -> bool:
         ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         exp = datetime.fromisoformat(self.expires_at_utc).astimezone(timezone.utc)
@@ -140,10 +233,105 @@ class BridgeCommandEnvelope(BaseModel):
         return verify_command_signature(self.model_dump(), self.hmac_sha256, secret)
 
     def to_pipe_record(self) -> str:
-        """Serialize to simple key=value lines so MQL5 parses reliably without fragile JSON nesting."""
+        """Serialize to deterministic key=value lines (no duplicate keys, exact float format)."""
         data = self.model_dump()
-        lines = [f"{k}={data[k] if data[k] is not None else ''}" for k in data]
+        lines: list[str] = []
+        for k, v in data.items():
+            if v is None:
+                lines.append(f"{k}=")
+            elif isinstance(v, float):
+                lines.append(f"{k}={v:.6f}")
+            else:
+                lines.append(f"{k}={v}")
         return "\n".join(lines) + "\n"
+
+
+def parse_pipe_record_strict(text: str) -> dict[str, str]:
+    """Parse key=value command/grant text strictly, rejecting malformed lines or duplicate keys."""
+    parsed: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip("\r")
+        if not line:
+            continue
+        if "=" not in line:
+            raise ValueError(f"Malformed IPC line without '=': {line!r}")
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError("Empty key in IPC message.")
+        if key in parsed:
+            raise ValueError(f"Duplicate/ambiguous key [{key}] rejected.")
+        parsed[key] = val
+    return parsed
+
+
+class SignedGrantEnvelope(BaseModel):
+    """HMAC-SHA256 signed grant synced to MQL5 EA `state/active_grant.txt`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    protocol_version: Literal["confluence-mt5-bridge-v1.8.1"] = BRIDGE_PROTOCOL_VERSION
+    grant_id: str = Field(min_length=4, max_length=64)
+    session_id: str = Field(min_length=4, max_length=64)
+    account_fingerprint: str = Field(min_length=64, max_length=64)
+    terminal_identity: str = Field(min_length=1, max_length=256)
+    authorized_symbol: str = Field(min_length=3, max_length=32)
+    strategy_version: str = Field(min_length=1, max_length=128)
+    strategy_fingerprint: str = Field(min_length=64, max_length=64)
+    risk_config_fingerprint: str = Field(min_length=64, max_length=64)
+    max_positions: int = Field(ge=1, le=5)
+    max_entries: int = Field(ge=1, le=100)
+    permitted_actions_csv: str = Field(min_length=3, max_length=256)
+    status: Literal["active", "revoked", "expired", "completed"]
+    issued_at_utc: str
+    expires_at_utc: str
+    hmac_sha256: str = Field(min_length=64, max_length=64)
+
+    def verify_hmac(self, secret: str) -> bool:
+        return verify_grant_signature(self.model_dump(), self.hmac_sha256, secret)
+
+    def to_pipe_record(self) -> str:
+        data = self.model_dump()
+        return "\n".join(f"{k}={v}" for k, v in data.items()) + "\n"
+
+
+def build_signed_grant_envelope(
+    *,
+    grant_id: str,
+    session_id: str,
+    account_fingerprint: str,
+    terminal_identity: str,
+    authorized_symbol: str,
+    strategy_version: str,
+    strategy_fingerprint: str,
+    risk_config_fingerprint: str,
+    max_positions: int,
+    max_entries: int,
+    permitted_actions: list[str],
+    status: Literal["active", "revoked", "expired", "completed"],
+    issued_at_utc: str,
+    expires_at_utc: str,
+    secret: str,
+) -> SignedGrantEnvelope:
+    base = {
+        "protocol_version": BRIDGE_PROTOCOL_VERSION,
+        "grant_id": grant_id,
+        "session_id": session_id,
+        "account_fingerprint": account_fingerprint,
+        "terminal_identity": terminal_identity,
+        "authorized_symbol": authorized_symbol.upper().strip(),
+        "strategy_version": strategy_version,
+        "strategy_fingerprint": strategy_fingerprint,
+        "risk_config_fingerprint": risk_config_fingerprint,
+        "max_positions": int(max_positions),
+        "max_entries": int(max_entries),
+        "permitted_actions_csv": ",".join(sorted(set(permitted_actions))),
+        "status": status,
+        "issued_at_utc": issued_at_utc,
+        "expires_at_utc": expires_at_utc,
+    }
+    sig = sign_grant_payload(base, secret)
+    return SignedGrantEnvelope(**base, hmac_sha256=sig)
 
 
 def build_signed_command(
@@ -164,6 +352,7 @@ def build_signed_command(
     take_profit: float = 0.0,
     position_ticket: int = 0,
     max_deviation_points: int = 20,
+    comment: str | None = None,
     ttl_seconds: int = 30,
     now_utc: datetime | None = None,
 ) -> BridgeCommandEnvelope:
@@ -177,8 +366,7 @@ def build_signed_command(
 
     now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     exp = now + timedelta(seconds=ttl_seconds)
-    # Compact broker comment carrying truncated intent ID (<= 31 chars MT5 limit)
-    comment = f"CAI:{intent_id[:16]}"[:31]
+    safe_comment = (comment if comment is not None else f"CAI:{intent_id[:16]}")[:31]
     base: dict[str, Any] = {
         "protocol_version": BRIDGE_PROTOCOL_VERSION,
         "command_id": command_id,
@@ -191,13 +379,13 @@ def build_signed_command(
         "expected_account_fingerprint": expected_account_fingerprint,
         "magic_number": int(magic_number),
         "strategy_version": strategy_version,
-        "signal_id": signal_id,
+        "signal_id": signal_id or "",
         "volume": round(float(volume), 6),
         "stop_loss": round(float(stop_loss), 6),
         "take_profit": round(float(take_profit), 6),
         "position_ticket": int(position_ticket),
         "max_deviation_points": int(max_deviation_points),
-        "comment": comment,
+        "comment": safe_comment,
         "issued_at_utc": now.isoformat(),
         "expires_at_utc": exp.isoformat(),
     }
@@ -206,7 +394,11 @@ def build_signed_command(
 
 
 class BridgeAck(BaseModel):
-    """Transaction acknowledgement returned by the MQL5 EA (or mock transport)."""
+    """Transaction acknowledgement returned by the MQL5 EA (or mock transport).
+
+    IMPORTANT: Unknown commission, swap, or position_ticket remain strictly `None` —
+    NEVER fabricated as 0.0 and NEVER assuming `order_ticket == position_ticket`.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -224,8 +416,9 @@ class BridgeAck(BaseModel):
     requested_volume: float | None = None
     stop_loss: float | None = None
     take_profit: float | None = None
-    commission: float = 0.0
-    swap: float = 0.0
+    commission: float | None = None
+    swap: float | None = None
+    fee: float | None = None
     account_trade_mode: str = "UNKNOWN"
     account_fingerprint: str = ""
     received_at_utc: str
@@ -233,13 +426,16 @@ class BridgeAck(BaseModel):
 
 
 class BridgeHeartbeat(BaseModel):
-    """Periodic EA heartbeat carrying authoritative terminal, account, quote, and position state."""
+    """Periodic EA heartbeat carrying authoritative terminal, account, quote, pending orders & deals."""
 
     model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
     protocol_version: str = BRIDGE_PROTOCOL_VERSION
     ea_name: str = "ConfluenceAI_ExecutionBridge"
-    ea_version: str = "1.8.0"
+    ea_version: str = "1.8.1"
+    heartbeat_seq: int = Field(default=0, ge=0)
+    session_id: str = ""
+    active_grant_id: str = ""
     heartbeat_utc: str
     terminal_connected: bool = False
     trade_allowed: bool = False
@@ -263,9 +459,18 @@ class BridgeHeartbeat(BaseModel):
     bid: float | None = None
     ask: float | None = None
     spread_points: float | None = None
+    quote_time_msc: int | None = None
+    quote_time_utc: str | None = None
     open_positions: list[dict[str, Any]] = Field(default_factory=list)
     pending_orders: list[dict[str, Any]] = Field(default_factory=list)
+    recent_deals: list[dict[str, Any]] = Field(default_factory=list)
     emergency_stop_active: bool = False
+    uncertain_quarantine_active: bool = False
+
+    def age_seconds(self, now_utc: datetime | None = None) -> float:
+        ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        hb = datetime.fromisoformat(self.heartbeat_utc).astimezone(timezone.utc)
+        return (ref - hb).total_seconds()
 
 
 class LocalBridgeFilesystem:
@@ -279,11 +484,19 @@ class LocalBridgeFilesystem:
         self.transactions = self.root / "transactions"
         for d in (self.inbox, self.outbox, self.state, self.transactions):
             d.mkdir(parents=True, exist_ok=True)
+        self._last_seen_seq: int = -1
 
     def write_command(self, env: BridgeCommandEnvelope) -> Path:
         target = self.inbox / f"{env.command_id}.cmd"
         tmp = self.inbox / f".{env.command_id}.tmp"
         tmp.write_text(env.to_pipe_record(), encoding="utf-8")
+        tmp.replace(target)
+        return target
+
+    def write_signed_grant(self, grant_env: SignedGrantEnvelope) -> Path:
+        target = self.state / "active_grant.txt"
+        tmp = self.state / ".active_grant.tmp"
+        tmp.write_text(grant_env.to_pipe_record(), encoding="utf-8")
         tmp.replace(target)
         return target
 
@@ -294,12 +507,27 @@ class LocalBridgeFilesystem:
         raw = json.loads(ack_path.read_text(encoding="utf-8"))
         return BridgeAck(**raw)
 
-    def read_heartbeat(self) -> BridgeHeartbeat | None:
+    def read_heartbeat(self, *, max_age_seconds: float | None = None, require_monotonic_seq: bool = False) -> BridgeHeartbeat | None:
         hb_path = self.state / "heartbeat.json"
         if not hb_path.exists():
             return None
         raw = json.loads(hb_path.read_text(encoding="utf-8"))
-        return BridgeHeartbeat(**raw)
+        hb = BridgeHeartbeat(**raw)
+        if hb.protocol_version != BRIDGE_PROTOCOL_VERSION:
+            raise ValueError(
+                f"Heartbeat protocol version mismatch: expected {BRIDGE_PROTOCOL_VERSION}, got {hb.protocol_version}."
+            )
+        if max_age_seconds is not None:
+            age = hb.age_seconds()
+            if age < -5.0 or age > max_age_seconds:
+                raise ValueError(f"Stale or future-skewed EA heartbeat ({age:.2f}s > {max_age_seconds}s).")
+        if require_monotonic_seq and hb.heartbeat_seq <= self._last_seen_seq:
+            raise ValueError(
+                f"Non-monotonic heartbeat sequence detected (seq={hb.heartbeat_seq} <= last={self._last_seen_seq})."
+            )
+        if hb.heartbeat_seq > self._last_seen_seq:
+            self._last_seen_seq = hb.heartbeat_seq
+        return hb
 
     def write_emergency_stop_flag(self, *, active: bool, reason: str) -> Path:
         flag_path = self.state / "emergency_stop.json"

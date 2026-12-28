@@ -101,13 +101,17 @@ def build_v18_laboratory_snapshot(
 
     # Read EA heartbeat if configured and present
     heartbeat_data = None
+    heartbeat_fresh = False
+    heartbeat_error: str | None = None
     if bridge_root is not None and bridge_root.is_dir():
         try:
             hb = LocalBridgeFilesystem(bridge_root).read_heartbeat()
             if hb is not None:
                 heartbeat_data = hb.model_dump()
-        except Exception:
+                heartbeat_fresh = -5.0 <= hb.age_seconds() <= 15.0
+        except Exception as exc:
             heartbeat_data = None
+            heartbeat_error = str(exc)
 
     # Check compiled MQL5 artifact locally (without mutating anything)
     effective_repo = repo_root or Path(__file__).resolve().parents[2]
@@ -204,12 +208,21 @@ def build_v18_laboratory_snapshot(
         },
         "mql5_bridge": {
             "ea_name": "ConfluenceAI_ExecutionBridge.mq5",
+            "protocol_version": "confluence-mt5-bridge-v1.8.1",
             "source_present": mq5_path.is_file(),
             "compiled_ex5_present": ex5_path.is_file(),
             "compiled_ex5_bytes": ex5_path.stat().st_size if ex5_path.is_file() else 0,
             "dll_imports_required": False,
             "ipc_transport": "local_filesystem_hmac_sha256",
             "heartbeat_present": heartbeat_data is not None,
+            "heartbeat_fresh": heartbeat_fresh,
+            "heartbeat_seq": heartbeat_data.get("heartbeat_seq") if heartbeat_data else None,
+            "quote_time_msc": heartbeat_data.get("quote_time_msc") if heartbeat_data else None,
+            "quote_time_utc": heartbeat_data.get("quote_time_utc") if heartbeat_data else None,
+            "pending_orders_count": len(heartbeat_data.get("pending_orders") or []) if heartbeat_data else 0,
+            "recent_deals_count": len(heartbeat_data.get("recent_deals") or []) if heartbeat_data else 0,
+            "uncertain_quarantine_active": bool(heartbeat_data.get("uncertain_quarantine_active")) if heartbeat_data else False,
+            "heartbeat_error": heartbeat_error,
         },
         "clock_integrity": clock_gate,
         "observation_preservation": obs_info,

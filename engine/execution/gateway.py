@@ -1,15 +1,19 @@
-"""Isolated Demo-Only MT5 Execution Gateway (Phases 2, 3, 4, 5, 13).
+"""Isolated Demo-Only MT5 Execution Gateway (V1.8.1 Hardened).
 
-NON-NEGOTIABLE SAFETY INVARIANTS:
-- Completely isolated from `MT5ReadOnlyAdapter` (which remains strictly read-only).
-- Never exposed to LLM agents directly.
-- Rejects EVERY broker mutation on REAL, CONTEST, or UNKNOWN accounts.
-- Requires active, matching, unexpired `DemoSessionGrant` + `OperatingMode.MT5_DEMO` +
-  verified clock/feed integrity + deterministic `RiskGate` approval + live account re-check.
-- Enforces durable idempotency, duplicate signal protection, single-writer execution locking,
-  command expiration, preflight-vs-fill separation, and unknown-outcome quarantine (NEVER
-  blindly retries after a timeout!).
-- Distinguishes stopping new entries (emergency_stop) from explicit scoped AI-position closure.
+V1.8.1 HARDENING IMPROVEMENTS:
+- Restart-safe fail-closed durable emergency-stop persistence (`checkpoints/gateway_emergency_stop.json`
+  plus mandatory propagation to bridge `state/emergency_stop.json`).
+- Syncs HMAC-SHA256 signed `state/active_grant.txt` directly to the MQL5 bridge on issue/revocation so
+  the EA independently enforces active account-bound grants, session identity, expiration, entry caps,
+  and permitted actions at the final execution boundary.
+- Authenticates ALL 20 execution-relevant command fields including `max_deviation_points` and `comment`.
+- Distinguishes `submitted`, `accepted`, `partial_fill`, `filled`, `rejected`, and `uncertain_outcome`
+  broker outcomes explicitly.
+- Reconciles `order_ticket`, `deal_ticket`, and `position_ticket` independently — NEVER assumes
+  `order_ticket == position_ticket`. Missing `position_ticket` on a fill triggers fail-closed quarantine.
+- Preserves unknown `commission` / `swap` / `fee` strictly as `None` (never fabricated `0.0`).
+- Verifies heartbeat sequence monotonicity, freshness, and raw broker quote timestamps.
+- Strictly isolated from `MT5ReadOnlyAdapter` and completely inaccessible to LLM agents.
 """
 
 from __future__ import annotations
@@ -25,19 +29,25 @@ from typing import Any, Literal
 from agents.process_lock import WorkerLockManager
 from engine.execution.account import (
     AccountIdentityMonitor,
+    AccountMarginMode,
     AccountTradeMode,
     MT5AccountSnapshot,
 )
 from engine.execution.bridge_protocol import (
+    BRIDGE_PROTOCOL_VERSION,
     BridgeAck,
     BridgeCommandEnvelope,
+    BridgeHeartbeat,
     LocalBridgeFilesystem,
+    SignedGrantEnvelope,
     build_signed_command,
+    build_signed_grant_envelope,
     generate_bridge_secret,
 )
 from engine.execution.grants import (
     SUPPORTED_DEMO_ACTIONS,
     DemoGrantError,
+    DemoSessionGrant,
     DemoSessionGrantStore,
 )
 from engine.execution.intervention import (
@@ -74,7 +84,11 @@ class BridgeTransport(ABC):
 
     @abstractmethod
     def send_emergency_stop(self, *, reason: str) -> None:
-        """Signal emergency stop to the bridge/EA."""
+        """Mandatory fail-closed emergency stop propagation to the bridge/EA."""
+
+    @abstractmethod
+    def sync_signed_grant(self, grant_env: SignedGrantEnvelope) -> None:
+        """Propagate HMAC-signed active/revoked grant state to the final EA execution boundary."""
 
     @abstractmethod
     def current_account_snapshot(self) -> MT5AccountSnapshot | None:
@@ -84,22 +98,48 @@ class BridgeTransport(ABC):
     def current_broker_positions(self) -> list[BrokerPositionState]:
         """Retrieve authoritative live open positions from terminal/bridge."""
 
+    def current_pending_orders(self) -> list[dict[str, Any]]:
+        return []
+
+    def current_recent_deals(self) -> list[dict[str, Any]]:
+        return []
+
+    def current_heartbeat(self) -> BridgeHeartbeat | None:
+        return None
+
 
 class LocalFileBridgeTransport(BridgeTransport):
     """Production local-only file IPC transport talking to `ConfluenceAI_ExecutionBridge.mq5`."""
 
-    def __init__(self, bridge_root: str | Path, *, poll_interval: float = 0.25) -> None:
+    def __init__(
+        self,
+        bridge_root: str | Path,
+        *,
+        poll_interval: float = 0.25,
+        max_heartbeat_age_seconds: float = 15.0,
+    ) -> None:
         self.fs = LocalBridgeFilesystem(bridge_root)
         self.poll_interval = max(0.05, poll_interval)
+        self.max_heartbeat_age_seconds = max(2.0, float(max_heartbeat_age_seconds))
+
+    def current_heartbeat(self) -> BridgeHeartbeat | None:
+        return self.fs.read_heartbeat(max_age_seconds=self.max_heartbeat_age_seconds)
 
     def preflight_check(self, env: BridgeCommandEnvelope) -> dict[str, Any]:
-        hb = self.fs.read_heartbeat()
+        try:
+            hb = self.fs.read_heartbeat(max_age_seconds=self.max_heartbeat_age_seconds)
+        except ValueError as exc:
+            return {"ok": False, "preflight_only": True, "reason": f"Heartbeat check failed: {exc}"}
         if hb is None or not hb.terminal_connected:
             return {"ok": False, "preflight_only": True, "reason": "EA heartbeat missing or terminal disconnected"}
         if hb.account_trade_mode != "DEMO":
             return {"ok": False, "preflight_only": True, "reason": f"EA reports non-DEMO mode: {hb.account_trade_mode}"}
         if hb.emergency_stop_active:
             return {"ok": False, "preflight_only": True, "reason": "EA emergency stop is active"}
+        if hb.uncertain_quarantine_active:
+            return {"ok": False, "preflight_only": True, "reason": "EA uncertain-outcome quarantine is active"}
+        if hb.session_id and hb.session_id != env.session_id:
+            return {"ok": False, "preflight_only": True, "reason": "EA session_id mismatch"}
         return {"ok": True, "preflight_only": True, "reason": "EA heartbeat & DEMO preflight passed (not a fill)"}
 
     def dispatch_and_wait(self, env: BridgeCommandEnvelope, *, timeout_seconds: float = 10.0) -> BridgeAck | None:
@@ -110,24 +150,32 @@ class LocalFileBridgeTransport(BridgeTransport):
             if ack is not None:
                 return ack
             time.sleep(self.poll_interval)
-        return None  # Timeout -> unknown outcome quarantine!
+        return None  # Timeout -> uncertain outcome quarantine!
 
     def send_emergency_stop(self, *, reason: str) -> None:
         self.fs.write_emergency_stop_flag(active=True, reason=reason)
 
+    def sync_signed_grant(self, grant_env: SignedGrantEnvelope) -> None:
+        self.fs.write_signed_grant(grant_env)
+
     def current_account_snapshot(self) -> MT5AccountSnapshot | None:
-        hb = self.fs.read_heartbeat()
+        try:
+            hb = self.fs.read_heartbeat(max_age_seconds=self.max_heartbeat_age_seconds)
+        except ValueError:
+            return None
         if hb is None:
             return None
-        from engine.execution.account import AccountMarginMode
-
         return MT5AccountSnapshot(
             masked_login=hb.masked_login,
             account_fingerprint=hb.account_fingerprint or ("0" * 64),
             server=hb.broker_server or "unknown",
             terminal_identity=hb.terminal_identity or "unknown",
-            trade_mode=AccountTradeMode(hb.account_trade_mode) if hb.account_trade_mode in AccountTradeMode._value2member_map_ else AccountTradeMode.UNKNOWN,
-            margin_mode=AccountMarginMode(hb.account_margin_mode) if hb.account_margin_mode in AccountMarginMode._value2member_map_ else AccountMarginMode.UNKNOWN,
+            trade_mode=AccountTradeMode(hb.account_trade_mode)
+            if hb.account_trade_mode in AccountTradeMode._value2member_map_
+            else AccountTradeMode.UNKNOWN,
+            margin_mode=AccountMarginMode(hb.account_margin_mode)
+            if hb.account_margin_mode in AccountMarginMode._value2member_map_
+            else AccountMarginMode.UNKNOWN,
             currency=hb.currency if len(hb.currency) == 3 else "USD",
             balance=hb.balance,
             equity=hb.equity,
@@ -146,14 +194,35 @@ class LocalFileBridgeTransport(BridgeTransport):
         )
 
     def current_broker_positions(self) -> list[BrokerPositionState]:
-        hb = self.fs.read_heartbeat()
+        try:
+            hb = self.fs.read_heartbeat(max_age_seconds=self.max_heartbeat_age_seconds)
+        except ValueError:
+            return []
         if hb is None:
             return []
         return [BrokerPositionState(**p) for p in hb.open_positions]
 
+    def current_pending_orders(self) -> list[dict[str, Any]]:
+        try:
+            hb = self.fs.read_heartbeat(max_age_seconds=self.max_heartbeat_age_seconds)
+        except ValueError:
+            return []
+        return list(hb.pending_orders) if hb else []
+
+    def current_recent_deals(self) -> list[dict[str, Any]]:
+        try:
+            hb = self.fs.read_heartbeat(max_age_seconds=self.max_heartbeat_age_seconds)
+        except ValueError:
+            return []
+        return list(hb.recent_deals) if hb else []
+
 
 class MockBrokerTransport(BridgeTransport):
-    """Deterministic in-memory mock broker for offline/integration testing (Phase 17)."""
+    """Deterministic in-memory mock broker mirroring V1.8.1 EA verification rules.
+
+    Generates DISTINCT order_ticket (800001+), deal_ticket (700001+), and position_ticket (900001+)
+    so tests prove independent ticket reconciliation without ever assuming order == position.
+    """
 
     def __init__(
         self,
@@ -168,37 +237,112 @@ class MockBrokerTransport(BridgeTransport):
         self.bid = bid
         self.ask = ask
         self.positions: dict[int, BrokerPositionState] = {}
+        self.pending_orders: list[dict[str, Any]] = []
         self.closed_deals: list[dict[str, Any]] = []
         self.dispatched_commands: list[BridgeCommandEnvelope] = []
         self.seen_command_ids: set[str] = set()
+        self.seen_intent_ids: set[str] = set()
+        self.synced_grant: SignedGrantEnvelope | None = None
+        self.ea_grant_entries_used: dict[str, int] = {}
         self.emergency_stopped: bool = False
-        self._next_ticket: int = 900001
-        # Injectable failure modes for comprehensive Phase 17 tests
-        self.next_outcome_override: Literal["normal", "partial_fill", "rejected", "timeout", "disconnect", "switch_to_real_mid_flight"] = "normal"
+        self._next_order_ticket: int = 800001
+        self._next_deal_ticket: int = 700001
+        self._next_position_ticket: int = 900001
+        self._hb_seq: int = 0
+        self.next_outcome_override: Literal[
+            "normal",
+            "submitted",
+            "accepted",
+            "partial_fill",
+            "rejected",
+            "timeout",
+            "disconnect",
+            "switch_to_real_mid_flight",
+            "missing_position_ticket",
+            "unknown_commission_swap",
+        ] = "normal"
         self.partial_fill_ratio: float = 0.5
         self.simulated_slippage_price: float = 0.0
+
+    def sync_signed_grant(self, grant_env: SignedGrantEnvelope) -> None:
+        if not grant_env.verify_hmac(self.secret):
+            raise ValueError("Invalid grant HMAC rejected by mock EA.")
+        self.synced_grant = grant_env
+
+    def current_heartbeat(self) -> BridgeHeartbeat:
+        self._hb_seq += 1
+        now = datetime.now(timezone.utc)
+        return BridgeHeartbeat(
+            protocol_version=BRIDGE_PROTOCOL_VERSION,
+            heartbeat_seq=self._hb_seq,
+            session_id=self.synced_grant.session_id if self.synced_grant else "",
+            active_grant_id=self.synced_grant.grant_id if self.synced_grant else "",
+            heartbeat_utc=now.isoformat(),
+            terminal_connected=self.account.connected,
+            trade_allowed=self.account.trade_allowed,
+            expert_trade_allowed=self.account.trade_expert_allowed,
+            account_trade_mode=self.account.trade_mode.value,
+            account_margin_mode=self.account.margin_mode.value,
+            masked_login=self.account.masked_login,
+            account_fingerprint=self.account.account_fingerprint,
+            broker_server=self.account.server,
+            terminal_identity=self.account.terminal_identity,
+            currency=self.account.currency,
+            balance=self.account.balance,
+            equity=self.account.equity,
+            floating_pnl=self.account.floating_pnl,
+            margin_used=self.account.margin_used,
+            free_margin=self.account.free_margin,
+            margin_level=self.account.margin_level,
+            leverage=self.account.leverage,
+            symbol="XAUUSD",
+            bid=self.bid,
+            ask=self.ask,
+            spread_points=round((self.ask - self.bid) * 100.0, 2),
+            quote_time_msc=int(now.timestamp() * 1000),
+            quote_time_utc=now.isoformat(),
+            open_positions=[p.model_dump() for p in self.positions.values()],
+            pending_orders=list(self.pending_orders),
+            recent_deals=list(self.closed_deals[-20:]),
+            emergency_stop_active=self.emergency_stopped,
+        )
 
     def preflight_check(self, env: BridgeCommandEnvelope) -> dict[str, Any]:
         if not self.account.connected:
             return {"ok": False, "preflight_only": True, "reason": "Mock terminal disconnected"}
         if self.account.trade_mode is not AccountTradeMode.DEMO:
             return {"ok": False, "preflight_only": True, "reason": f"Mock account is {self.account.trade_mode.value}"}
+        if self.emergency_stopped:
+            return {"ok": False, "preflight_only": True, "reason": "Mock EA emergency stop active"}
         return {"ok": True, "preflight_only": True, "reason": "Mock preflight OK (not a fill)"}
 
     def dispatch_and_wait(self, env: BridgeCommandEnvelope, *, timeout_seconds: float = 10.0) -> BridgeAck | None:
         now_iso = datetime.now(timezone.utc).isoformat()
-        if env.command_id in self.seen_command_ids:
+        if env.protocol_version != BRIDGE_PROTOCOL_VERSION:
+            return BridgeAck(
+                command_id=env.command_id,
+                intent_id=env.intent_id,
+                status="protocol_rejected",
+                broker_retcode=-103,
+                broker_message="Protocol version mismatch",
+                account_trade_mode=self.account.trade_mode.value,
+                account_fingerprint=self.account.account_fingerprint,
+                received_at_utc=now_iso,
+            )
+
+        if env.command_id in self.seen_command_ids or env.intent_id in self.seen_intent_ids:
             return BridgeAck(
                 command_id=env.command_id,
                 intent_id=env.intent_id,
                 status="duplicate_rejected",
                 broker_retcode=-1,
-                broker_message="Duplicate command_id rejected by mock bridge",
+                broker_message="Duplicate command_id or intent_id rejected by mock bridge",
                 account_trade_mode=self.account.trade_mode.value,
                 account_fingerprint=self.account.account_fingerprint,
                 received_at_utc=now_iso,
             )
         self.seen_command_ids.add(env.command_id)
+        self.seen_intent_ids.add(env.intent_id)
 
         if not env.verify_hmac(self.secret):
             return BridgeAck(
@@ -206,7 +350,7 @@ class MockBrokerTransport(BridgeTransport):
                 intent_id=env.intent_id,
                 status="auth_rejected",
                 broker_retcode=-2,
-                broker_message="Invalid HMAC signature",
+                broker_message="Full-field HMAC-SHA256 verification failed",
                 account_trade_mode=self.account.trade_mode.value,
                 account_fingerprint=self.account.account_fingerprint,
                 received_at_utc=now_iso,
@@ -224,11 +368,44 @@ class MockBrokerTransport(BridgeTransport):
                 received_at_utc=now_iso,
             )
 
+        # EA-side signed grant validation if synced
+        if self.synced_grant is not None:
+            g = self.synced_grant
+            if (
+                g.status != "active"
+                or g.grant_id != env.grant_id
+                or g.session_id != env.session_id
+                or g.account_fingerprint != self.account.account_fingerprint
+                or env.action not in g.permitted_actions_csv.split(",")
+            ):
+                return BridgeAck(
+                    command_id=env.command_id,
+                    intent_id=env.intent_id,
+                    status="grant_rejected",
+                    broker_retcode=-15,
+                    broker_message="EA signed grant mismatch or revoked",
+                    account_trade_mode=self.account.trade_mode.value,
+                    account_fingerprint=self.account.account_fingerprint,
+                    received_at_utc=now_iso,
+                )
+            if env.action in ("market_buy", "market_sell"):
+                used = self.ea_grant_entries_used.get(g.grant_id, 0)
+                if used >= g.max_entries:
+                    return BridgeAck(
+                        command_id=env.command_id,
+                        intent_id=env.intent_id,
+                        status="grant_rejected",
+                        broker_retcode=-15,
+                        broker_message="EA grant max_entries reached",
+                        account_trade_mode=self.account.trade_mode.value,
+                        account_fingerprint=self.account.account_fingerprint,
+                        received_at_utc=now_iso,
+                    )
+
         mode = self.next_outcome_override
         self.next_outcome_override = "normal"
 
         if mode == "switch_to_real_mid_flight":
-            # Simulate account-switch race where EA catches REAL account immediately before OrderSend!
             return BridgeAck(
                 command_id=env.command_id,
                 intent_id=env.intent_id,
@@ -271,18 +448,66 @@ class MockBrokerTransport(BridgeTransport):
                 received_at_utc=now_iso,
             )
 
+        if mode in ("submitted", "accepted"):
+            ord_t = self._next_order_ticket
+            self._next_order_ticket += 1
+            return BridgeAck(
+                command_id=env.command_id,
+                intent_id=env.intent_id,
+                status=mode,
+                broker_retcode=10008,
+                broker_message=f"Order {mode} pending broker fill confirmation",
+                order_ticket=ord_t,
+                deal_ticket=None,
+                position_ticket=None,
+                requested_volume=env.volume,
+                stop_loss=env.stop_loss,
+                take_profit=env.take_profit,
+                commission=None,
+                swap=None,
+                account_trade_mode=self.account.trade_mode.value,
+                account_fingerprint=self.account.account_fingerprint,
+                received_at_utc=now_iso,
+            )
+
         self.dispatched_commands.append(env)
 
         if env.action in ("market_buy", "market_sell"):
-            ticket = self._next_ticket
-            self._next_ticket += 1
+            ord_t = self._next_order_ticket
+            self._next_order_ticket += 1
+            deal_t = self._next_deal_ticket
+            self._next_deal_ticket += 1
+            pos_t = self._next_position_ticket
+            self._next_position_ticket += 1
+
+            if mode == "missing_position_ticket":
+                # Simulate EA unable to resolve DEAL_POSITION_ID -> MUST NOT substitute ord_t!
+                return BridgeAck(
+                    command_id=env.command_id,
+                    intent_id=env.intent_id,
+                    status="uncertain_outcome",
+                    broker_retcode=10009,
+                    broker_message="DEAL_POSITION_ID unresolved; refusing to equate order_ticket with position_ticket",
+                    order_ticket=ord_t,
+                    deal_ticket=deal_t,
+                    position_ticket=None,
+                    requested_volume=env.volume,
+                    commission=None,
+                    swap=None,
+                    account_trade_mode=self.account.trade_mode.value,
+                    account_fingerprint=self.account.account_fingerprint,
+                    received_at_utc=now_iso,
+                )
+
             side: Literal["BUY", "SELL"] = "BUY" if env.action == "market_buy" else "SELL"
             base_price = self.ask if side == "BUY" else self.bid
             fill_price = round(base_price + (self.simulated_slippage_price if side == "BUY" else -self.simulated_slippage_price), 2)
             filled_vol = round(env.volume * self.partial_fill_ratio, 4) if mode == "partial_fill" else env.volume
             status = "partial_fill" if mode == "partial_fill" else "filled"
-            self.positions[ticket] = BrokerPositionState(
-                position_ticket=ticket,
+            if self.synced_grant is not None:
+                self.ea_grant_entries_used[self.synced_grant.grant_id] = self.ea_grant_entries_used.get(self.synced_grant.grant_id, 0) + 1
+            self.positions[pos_t] = BrokerPositionState(
+                position_ticket=pos_t,
                 symbol=env.symbol,
                 side=side,
                 magic_number=env.magic_number,
@@ -294,21 +519,24 @@ class MockBrokerTransport(BridgeTransport):
                 floating_pnl=0.0,
                 comment=env.comment,
             )
+            comm = None if mode == "unknown_commission_swap" else round(-7.0 * filled_vol, 2)
+            swp = None if mode == "unknown_commission_swap" else 0.0
             return BridgeAck(
                 command_id=env.command_id,
                 intent_id=env.intent_id,
                 status=status,
                 broker_retcode=10010 if status == "partial_fill" else 10009,
                 broker_message="TRADE_RETCODE_DONE_PARTIAL" if status == "partial_fill" else "TRADE_RETCODE_DONE",
-                order_ticket=ticket,
-                deal_ticket=ticket + 100000,
-                position_ticket=ticket,
+                order_ticket=ord_t,
+                deal_ticket=deal_t,
+                position_ticket=pos_t,
                 executed_price=fill_price,
                 executed_volume=filled_vol,
                 requested_volume=env.volume,
                 stop_loss=env.stop_loss,
                 take_profit=env.take_profit,
-                commission=round(-7.0 * filled_vol, 2),
+                commission=comm,
+                swap=swp,
                 account_trade_mode=self.account.trade_mode.value,
                 account_fingerprint=self.account.account_fingerprint,
                 received_at_utc=now_iso,
@@ -362,6 +590,8 @@ class MockBrokerTransport(BridgeTransport):
                     received_at_utc=now_iso,
                 )
             close_price = self.bid if bp.side == "BUY" else self.ask
+            deal_t = self._next_deal_ticket
+            self._next_deal_ticket += 1
             if env.action == "partial_close" and env.volume < bp.volume:
                 rem = round(bp.volume - env.volume, 6)
                 self.positions[env.position_ticket] = bp.model_copy(update={"volume": rem})
@@ -371,6 +601,7 @@ class MockBrokerTransport(BridgeTransport):
                 closed_vol = bp.volume
                 self.closed_deals.append(
                     {
+                        "deal_ticket": deal_t,
                         "position_ticket": env.position_ticket,
                         "deal_reason": "EXPERT",
                         "price": close_price,
@@ -384,7 +615,7 @@ class MockBrokerTransport(BridgeTransport):
                 broker_retcode=10009,
                 broker_message="Position closed",
                 position_ticket=env.position_ticket,
-                deal_ticket=env.position_ticket + 200000,
+                deal_ticket=deal_t,
                 executed_price=close_price,
                 executed_volume=closed_vol,
                 account_trade_mode=self.account.trade_mode.value,
@@ -412,11 +643,17 @@ class MockBrokerTransport(BridgeTransport):
     def current_broker_positions(self) -> list[BrokerPositionState]:
         return list(self.positions.values())
 
-    # Helpers for simulating human manual MT5 interventions in integration tests
+    def current_pending_orders(self) -> list[dict[str, Any]]:
+        return list(self.pending_orders)
+
+    def current_recent_deals(self) -> list[dict[str, Any]]:
+        return list(self.closed_deals)
+
     def simulate_human_manual_close(self, ticket: int, *, close_price: float | None = None, profit: float = 15.0) -> None:
         bp = self.positions.pop(ticket)
         self.closed_deals.append(
             {
+                "deal_ticket": self._next_deal_ticket,
                 "position_ticket": ticket,
                 "deal_reason": "CLIENT",
                 "price": close_price or (self.bid if bp.side == "BUY" else self.ask),
@@ -424,6 +661,7 @@ class MockBrokerTransport(BridgeTransport):
                 "volume": bp.volume,
             }
         )
+        self._next_deal_ticket += 1
 
     def simulate_human_modify_sl(self, ticket: int, new_sl: float) -> None:
         bp = self.positions[ticket]
@@ -439,13 +677,14 @@ class MockBrokerTransport(BridgeTransport):
 
 
 class DemoExecutionGateway:
-    """Single isolated authority for authorized MT5 demo broker mutations.
+    """Single isolated authority for authorized MT5 demo broker mutations (V1.8.1 Hardened).
 
     LLM agents NEVER receive a reference to this class.
     """
 
     INTENTS_REL_PATH = Path("execution_events/execution_intents.json")
     EVENTS_REL_PATH = Path("execution_events/gateway_events.jsonl")
+    ESTOP_REL_PATH = Path("checkpoints/gateway_emergency_stop.json")
 
     def __init__(
         self,
@@ -468,17 +707,48 @@ class DemoExecutionGateway:
         self.account_monitor = account_monitor
         self.bridge_secret = bridge_secret or generate_bridge_secret()
         self.magic_number = int(magic_number)
-        self.emergency_stop_active: bool = False
-        self.emergency_stop_reason: str | None = None
         self.entries_paused: bool = False
-        self.unknown_outcome_quarantined: bool = False
-        self.unknown_outcome_intent_id: str | None = None
         self._intents_path = self.storage.resolve_safe_path(self.INTENTS_REL_PATH)
         self._events_path = self.storage.resolve_safe_path(self.EVENTS_REL_PATH)
+        self._estop_path = self.storage.resolve_safe_path(self.ESTOP_REL_PATH)
+
+        # Restart-safe fail-closed emergency stop & uncertain-outcome quarantine restoration!
+        self.emergency_stop_active, self.emergency_stop_reason = self._load_emergency_stop_fail_closed()
+        self.unknown_outcome_quarantined, self.unknown_outcome_intent_id = self._load_uncertain_quarantine_from_disk()
+
+    def _load_emergency_stop_fail_closed(self) -> tuple[bool, str | None]:
+        if not self._estop_path.exists():
+            return False, None
+        try:
+            raw = json.loads(self._estop_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or "emergency_stop_active" not in raw:
+                return True, "corrupted_emergency_stop_file_fail_closed"
+            return bool(raw["emergency_stop_active"]), raw.get("reason")
+        except Exception:
+            return True, "unreadable_emergency_stop_file_fail_closed"
+
+    def _persist_emergency_stop(self, *, active: bool, reason: str | None) -> None:
+        self.storage.atomic_write_json(
+            self.ESTOP_REL_PATH,
+            {
+                "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                "emergency_stop_active": bool(active),
+                "reason": reason,
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            },
+            overwrite=True,
+        )
+
+    def _load_uncertain_quarantine_from_disk(self) -> tuple[bool, str | None]:
+        data = self._load_intents()
+        for intent_id, rec in data["intents"].items():
+            if rec.get("status") in ("unknown_outcome_quarantined", "uncertain_outcome", "dispatched"):
+                return True, intent_id
+        return False, None
 
     def _load_intents(self) -> dict[str, Any]:
         if not self._intents_path.exists():
-            return {"schema_version": 1, "intents": {}, "idempotency_keys": {}}
+            return {"schema_version": 2, "intents": {}, "idempotency_keys": {}}
         return json.loads(self._intents_path.read_text(encoding="utf-8"))
 
     def _save_intents(self, data: dict[str, Any]) -> None:
@@ -496,6 +766,28 @@ class DemoExecutionGateway:
         with self._events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
 
+    def sync_grant_to_bridge(self, grant: DemoSessionGrant) -> SignedGrantEnvelope:
+        """Sign and propagate grant state to the final EA execution boundary."""
+        env = build_signed_grant_envelope(
+            grant_id=grant.grant_id,
+            session_id=grant.session_id,
+            account_fingerprint=grant.account_fingerprint,
+            terminal_identity=grant.terminal_identity,
+            authorized_symbol=grant.authorized_symbol,
+            strategy_version=grant.strategy_version,
+            strategy_fingerprint=grant.strategy_fingerprint,
+            risk_config_fingerprint=grant.risk_config_fingerprint,
+            max_positions=grant.max_positions,
+            max_entries=grant.max_entries,
+            permitted_actions=grant.permitted_actions,
+            status=grant.status,
+            issued_at_utc=grant.issued_at_utc,
+            expires_at_utc=grant.expires_at_utc,
+            secret=self.bridge_secret,
+        )
+        self.transport.sync_signed_grant(env)
+        return env
+
     def _cancel_queued_undispatched_intents(self, reason: str) -> int:
         data = self._load_intents()
         cancelled = 0
@@ -510,45 +802,57 @@ class DemoExecutionGateway:
             self._save_intents(data)
         return cancelled
 
-    def emergency_stop(self, *, reason: str, actor: str = "operator") -> dict[str, Any]:
-        """Immediately halt new entries, revoke active demo grants, cancel queued intents.
+    def _revoke_and_sync_grants(self, reason: str) -> int:
+        active = self.grant_store.active_grants()
+        revoked = self.grant_store.revoke_all_active(reason)
+        for g in active:
+            revoked_obj = self.grant_store.get(g.grant_id)
+            if revoked_obj is not None:
+                try:
+                    self.sync_grant_to_bridge(revoked_obj)
+                except Exception:
+                    pass
+        return revoked
 
-        IMPORTANT (Phase 13.2): Stopping new entries NEVER automatically liquidates existing
-        positions or touches manually controlled positions.
-        """
+    def emergency_stop(self, *, reason: str, actor: str = "operator") -> dict[str, Any]:
+        """Mandatory, restart-safe, fail-closed emergency stop (never auto-liquidates positions)."""
         self.emergency_stop_active = True
         self.emergency_stop_reason = reason
         self.entries_paused = True
-        revoked = self.grant_store.revoke_all_active(f"emergency_stop:{reason}")
+        self._persist_emergency_stop(active=True, reason=reason)
+        revoked = self._revoke_and_sync_grants(f"emergency_stop:{reason}")
         cancelled = self._cancel_queued_undispatched_intents(f"emergency_stop:{reason}")
         self.mode_machine.fail_closed(reason=f"emergency_stop:{reason}", actor=actor)
+        # Mandatory propagation to EA bridge!
         self.transport.send_emergency_stop(reason=reason)
         result = {
             "emergency_stop_active": True,
+            "persisted_fail_closed": True,
+            "propagated_to_bridge": True,
             "reason": reason,
             "grants_revoked": revoked,
             "queued_intents_cancelled": cancelled,
             "positions_auto_liquidated": 0,
-            "note": "New entries halted and demo grants revoked. Existing open positions were NOT automatically liquidated.",
+            "note": "New entries halted and demo grants revoked durably. Existing open positions were NOT automatically liquidated.",
         }
         self._append_event("gateway.emergency_stop", result)
         return result
 
     def check_account_and_reconcile(self) -> dict[str, Any]:
-        """Refresh authoritative account snapshot & positions, enforcing switch/manual precedence."""
+        """Refresh authoritative account snapshot, positions & deals, enforcing switch/manual precedence."""
         snap = self.transport.current_account_snapshot()
         account_check: dict[str, Any] = {"connected": False}
         if snap is not None:
             account_check = self.account_monitor.observe(
                 snap,
-                on_revoke_grants=lambda r: self.grant_store.revoke_all_active(r),
+                on_revoke_grants=lambda r: self._revoke_and_sync_grants(r),
                 on_cancel_queued_intents=lambda r: self._cancel_queued_undispatched_intents(r),
                 on_force_read_only=lambda r, is_real: self.mode_machine.fail_closed(
                     reason=r, real_account_detected=is_real
                 ),
             )
         positions = self.transport.current_broker_positions()
-        deals = getattr(self.transport, "closed_deals", [])
+        deals = self.transport.current_recent_deals()
         reconcile = self.ownership_registry.reconcile_broker_snapshot(
             broker_positions=positions,
             recent_closed_deals=deals,
@@ -563,7 +867,7 @@ class DemoExecutionGateway:
         position_ticket: int | None = None,
         operator_note: str,
     ) -> dict[str, Any]:
-        """Reconcile a previously timed-out intent using authoritative broker evidence."""
+        """Reconcile a previously timed-out or uncertain intent using authoritative broker evidence."""
         data = self._load_intents()
         intent = data["intents"].get(intent_id)
         if not intent:
@@ -573,9 +877,7 @@ class DemoExecutionGateway:
         intent["reconciled_position_ticket"] = position_ticket
         intent["reconciled_at_utc"] = datetime.now(timezone.utc).isoformat()
         self._save_intents(data)
-        if self.unknown_outcome_intent_id == intent_id:
-            self.unknown_outcome_quarantined = False
-            self.unknown_outcome_intent_id = None
+        self.unknown_outcome_quarantined, self.unknown_outcome_intent_id = self._load_uncertain_quarantine_from_disk()
         self._append_event("gateway.unknown_outcome_reconciled", {"intent_id": intent_id, "filled": broker_confirmed_filled})
         return intent
 
@@ -599,16 +901,24 @@ class DemoExecutionGateway:
         stop_loss: float,
         take_profit: float | None = None,
         clock_verified: bool = False,
+        max_deviation_points: int = 20,
         timeout_seconds: float = 10.0,
     ) -> dict[str, Any]:
-        """Submit ONE narrowly scoped market buy/sell demo intent through every safety gate."""
+        """Submit ONE narrowly scoped market buy/sell demo intent through every V1.8.1 safety gate."""
         lock = GatewayExecutionLock(self.storage)
         lock.try_reclaim_dead_lock()
         token = lock.acquire(worker_id="demo_gateway")
         try:
-            # 1. Fail closed on emergency stop, pause, or unknown-outcome quarantine
+            # Re-check durable fail-closed emergency stop & quarantine before proceeding
+            estop_disk, estop_reason = self._load_emergency_stop_fail_closed()
+            if estop_disk:
+                self.emergency_stop_active = True
+                self.emergency_stop_reason = estop_reason
             if self.emergency_stop_active:
-                return self._reject_intent(signal_id, idempotency_key, "BLOCKED_EMERGENCY_STOP", "Emergency stop active.")
+                return self._reject_intent(
+                    signal_id, idempotency_key, "BLOCKED_EMERGENCY_STOP",
+                    f"Emergency stop active ({self.emergency_stop_reason}).",
+                )
             if self.entries_paused:
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_ENTRIES_PAUSED", "New entries are paused by operator.")
             if self.unknown_outcome_quarantined:
@@ -616,15 +926,13 @@ class DemoExecutionGateway:
                     signal_id,
                     idempotency_key,
                     "BLOCKED_UNKNOWN_OUTCOME_QUARANTINE",
-                    f"Prior intent [{self.unknown_outcome_intent_id}] timed out with uncertain broker outcome; reconcile first. Never blind retry.",
+                    f"Prior intent [{self.unknown_outcome_intent_id}] has uncertain broker outcome; reconcile first. Never blind retry.",
                 )
 
-            # 2. Check manual intervention entry suspension
             susp = self.ownership_registry.new_entries_suspension_reason()
             if susp:
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_MANUAL_INTERVENTION_SUSPENSION", susp)
 
-            # 3. Operating mode check
             if self.mode_machine.current_mode is not OperatingMode.MT5_DEMO:
                 return self._reject_intent(
                     signal_id,
@@ -633,7 +941,6 @@ class DemoExecutionGateway:
                     f"Operating mode is {self.mode_machine.current_mode.value}; MT5_DEMO required.",
                 )
 
-            # 4. Clock & feed integrity gate
             if not clock_verified:
                 return self._reject_intent(
                     signal_id,
@@ -642,13 +949,11 @@ class DemoExecutionGateway:
                     "Clock/market-data integrity is unverified or quarantined.",
                 )
 
-            # 5. Live account snapshot + continuous switch detection + manual reconciliation
             self.check_account_and_reconcile()
             account = self.transport.current_account_snapshot()
             if account is None:
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_DISCONNECTED", "No live MT5 account snapshot.")
 
-            # 6. Validate account-bound, strategy-bound, risk-bound DemoSessionGrant
             action = "market_buy" if side == "BUY" else "market_sell"
             try:
                 grant = self.grant_store.validate_for_mutation(
@@ -665,7 +970,9 @@ class DemoExecutionGateway:
             except DemoGrantError as exc:
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_GRANT_VALIDATION", str(exc))
 
-            # 7. Duplicate signal & idempotency guard
+            # Sync signed grant to EA final execution boundary before dispatching!
+            self.sync_grant_to_bridge(grant)
+
             if self.ownership_registry.is_signal_consumed(signal_id):
                 return self._reject_intent(
                     signal_id,
@@ -683,7 +990,6 @@ class DemoExecutionGateway:
                     f"Duplicate idempotency_key [{idempotency_key}] already mapped to intent [{existing_id}].",
                 )
 
-            # 8. Netting account manual-exposure collision check
             broker_positions = self.transport.current_broker_positions()
             netting_blocked, netting_msg = self.ownership_registry.check_netting_collision(
                 symbol=symbol,
@@ -694,7 +1000,6 @@ class DemoExecutionGateway:
             if netting_blocked:
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_NETTING_MANUAL_EXPOSURE", netting_msg)
 
-            # 9. Deterministic Risk Gate sizing & protective-stop check
             risk_decision: RiskDecision = evaluate_demo_entry_risk(
                 config=risk_config,
                 spec=spec,
@@ -716,7 +1021,6 @@ class DemoExecutionGateway:
                     risk_decision=risk_decision.model_dump(),
                 )
 
-            # 10. Revalidate live account identity immediately before signing/dispatching
             try:
                 self.account_monitor.assert_matches_authorized_demo(
                     current_snapshot=self.transport.current_account_snapshot(),
@@ -725,10 +1029,9 @@ class DemoExecutionGateway:
                     max_snapshot_age_seconds=risk_config.max_equity_snapshot_age_seconds,
                 )
             except PermissionError as exc:
-                self.grant_store.revoke(grant_id, f"pre_dispatch_account_check_failed:{exc}")
+                self._revoke_and_sync_grants(f"pre_dispatch_account_check_failed:{exc}")
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_PRE_DISPATCH_IDENTITY", str(exc))
 
-            # 11. Build HMAC-signed command envelope & persist queued intent
             intent_id = f"int-{uuid.uuid4().hex[:12]}"
             command_id = f"cmd-{uuid.uuid4().hex[:12]}"
             env = build_signed_command(
@@ -746,6 +1049,7 @@ class DemoExecutionGateway:
                 volume=risk_decision.approved_volume,
                 stop_loss=risk_decision.stop_loss,
                 take_profit=risk_decision.take_profit or 0.0,
+                max_deviation_points=max_deviation_points,
             )
 
             intents_data["idempotency_keys"][idempotency_key] = intent_id
@@ -768,7 +1072,6 @@ class DemoExecutionGateway:
             }
             self._save_intents(intents_data)
 
-            # 12. Preflight check (NEVER treated as fill!)
             preflight = self.transport.preflight_check(env)
             if not preflight.get("ok"):
                 intents_data["intents"][intent_id]["status"] = "preflight_rejected"
@@ -783,22 +1086,22 @@ class DemoExecutionGateway:
                     risk_decision=risk_decision.model_dump(),
                 )
 
-            # 13. Dispatch signed command & wait for authoritative broker ACK
             intents_data["intents"][intent_id]["status"] = "dispatched"
             intents_data["intents"][intent_id]["dispatched_at_utc"] = datetime.now(timezone.utc).isoformat()
             self._save_intents(intents_data)
 
             ack = self.transport.dispatch_and_wait(env, timeout_seconds=timeout_seconds)
 
-            if ack is None:
-                # CRITICAL (Phase 13.3): Timeout -> uncertain outcome! Quarantine & block new entries!
+            if ack is None or ack.status in ("uncertain_outcome", "unknown_outcome"):
                 self.unknown_outcome_quarantined = True
                 self.unknown_outcome_intent_id = intent_id
                 intents_data["intents"][intent_id]["status"] = "unknown_outcome_quarantined"
                 intents_data["intents"][intent_id]["quarantined_at_utc"] = datetime.now(timezone.utc).isoformat()
+                if ack is not None:
+                    intents_data["intents"][intent_id]["ack"] = ack.model_dump()
                 self._save_intents(intents_data)
                 self._append_event(
-                    "gateway.intent_timeout_quarantined",
+                    "gateway.intent_uncertain_quarantined",
                     {"intent_id": intent_id, "command_id": command_id, "signal_id": signal_id},
                 )
                 return {
@@ -806,7 +1109,8 @@ class DemoExecutionGateway:
                     "status": "unknown_outcome_quarantined",
                     "intent_id": intent_id,
                     "command_id": command_id,
-                    "reason": "Broker ACK timed out; outcome uncertain. Further entries suspended until reconciled. Never blind retry.",
+                    "ack": ack.model_dump() if ack else None,
+                    "reason": "Broker outcome uncertain or timed out. Further entries suspended until reconciled. Never blind retry.",
                     "risk_decision": risk_decision.model_dump(),
                 }
 
@@ -822,8 +1126,7 @@ class DemoExecutionGateway:
                 )
 
             if ack.status == "account_mode_rejected":
-                # Account switch race caught inside EA! Immediately revoke grants & force read-only!
-                self.grant_store.revoke_all_active("ea_caught_non_demo_account")
+                self._revoke_and_sync_grants("ea_caught_non_demo_account")
                 self.mode_machine.fail_closed(
                     reason="ea_caught_non_demo_account",
                     real_account_detected=(ack.account_trade_mode == "REAL"),
@@ -841,7 +1144,40 @@ class DemoExecutionGateway:
                     "reason": ack.broker_message,
                 }
 
-            if ack.status in ("filled", "partial_fill") and ack.position_ticket:
+            # Explicitly distinguish submitted / accepted (NOT filled yet!)
+            if ack.status in ("submitted", "accepted"):
+                intents_data["intents"][intent_id]["status"] = ack.status
+                intents_data["intents"][intent_id]["ack"] = ack.model_dump()
+                self._save_intents(intents_data)
+                self._append_event("gateway.order_accepted_pending_fill", {"intent_id": intent_id, "ack": ack.model_dump()})
+                return {
+                    "ok": True,
+                    "status": ack.status,
+                    "filled": False,
+                    "intent_id": intent_id,
+                    "command_id": command_id,
+                    "order_ticket": ack.order_ticket,
+                    "deal_ticket": ack.deal_ticket,
+                    "position_ticket": ack.position_ticket,
+                    "ack": ack.model_dump(),
+                    "risk_decision": risk_decision.model_dump(),
+                }
+
+            # Fill confirmation MUST carry an independently resolved position_ticket (never assume order == position!)
+            if ack.status in ("filled", "partial_fill"):
+                if not ack.position_ticket:
+                    self.unknown_outcome_quarantined = True
+                    self.unknown_outcome_intent_id = intent_id
+                    intents_data["intents"][intent_id]["status"] = "unknown_outcome_quarantined"
+                    intents_data["intents"][intent_id]["ack"] = ack.model_dump()
+                    self._save_intents(intents_data)
+                    return {
+                        "ok": False,
+                        "status": "unknown_outcome_quarantined",
+                        "intent_id": intent_id,
+                        "reason": "Fill ACK omitted independent position_ticket; refusing to equate order_ticket with position_ticket.",
+                    }
+
                 self.grant_store.record_entry_used(grant_id)
                 self.ownership_registry.register_ai_position(
                     OwnedPositionRecord(
@@ -876,24 +1212,30 @@ class DemoExecutionGateway:
                     "gateway.demo_position_opened",
                     {
                         "intent_id": intent_id,
+                        "order_ticket": ack.order_ticket,
+                        "deal_ticket": ack.deal_ticket,
                         "position_ticket": ack.position_ticket,
                         "status": ack.status,
                         "executed_volume": ack.executed_volume,
                         "executed_price": ack.executed_price,
+                        "commission": ack.commission,
+                        "swap": ack.swap,
                     },
                 )
                 return {
                     "ok": True,
                     "status": ack.status,
+                    "filled": True,
                     "intent_id": intent_id,
                     "command_id": command_id,
+                    "order_ticket": ack.order_ticket,
+                    "deal_ticket": ack.deal_ticket,
                     "position_ticket": ack.position_ticket,
                     "ack": ack.model_dump(),
                     "risk_decision": risk_decision.model_dump(),
                     "record_class": ExecutionRecordClass.NATIVE_DEMO_FILL.value,
                 }
 
-            # Rejected / expired / auth_rejected / duplicate_rejected
             intents_data["intents"][intent_id]["status"] = ack.status
             intents_data["intents"][intent_id]["ack"] = ack.model_dump()
             self._save_intents(intents_data)
@@ -932,7 +1274,6 @@ class DemoExecutionGateway:
         if action == "modify_sl" and new_stop_loss <= 0:
             return {"ok": False, "status": "prohibited_stop_removal", "reason": "Removing protective stop-loss is prohibited."}
 
-        # Enforce ownership & manual intervention precedence BEFORE contacting broker!
         allowed, own_msg = self.ownership_registry.can_ai_modify_position(
             position_ticket, expected_magic=self.magic_number
         )
@@ -943,7 +1284,6 @@ class DemoExecutionGateway:
         if account is None:
             return {"ok": False, "status": "disconnected", "reason": "No live account snapshot."}
 
-        # Allow explicit confirmed close of an AI-owned position even after emergency_stop if confirmation matches
         allow_during_estop = (
             action == "close_position"
             and explicit_flatten_confirmation == f"CONFIRM-CLOSE-AI-POSITION-{position_ticket}"
@@ -962,6 +1302,8 @@ class DemoExecutionGateway:
             )
         except DemoGrantError as exc:
             return {"ok": False, "status": "blocked_grant_validation", "reason": str(exc)}
+
+        self.sync_grant_to_bridge(grant)
 
         command_id = f"cmd-{uuid.uuid4().hex[:12]}"
         intent_id = f"mut-{uuid.uuid4().hex[:12]}"
@@ -982,7 +1324,7 @@ class DemoExecutionGateway:
             position_ticket=position_ticket,
         )
         ack = self.transport.dispatch_and_wait(env)
-        if ack is None:
+        if ack is None or ack.status in ("uncertain_outcome", "unknown_outcome"):
             self.unknown_outcome_quarantined = True
             self.unknown_outcome_intent_id = intent_id
             return {"ok": False, "status": "unknown_outcome_quarantined", "intent_id": intent_id}
