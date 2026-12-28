@@ -61,9 +61,9 @@ class BrokerSymbolSpec(BaseModel):
     account_currency: str = Field(pattern="^[A-Z]{3}$")
     profit_to_account_fx: float = Field(default=1.0, gt=0.0)
     margin_rate_per_lot: float | None = Field(default=None, gt=0.0)
-    commission_per_lot_round_turn: float = Field(default=7.0, ge=0.0)
-    slippage_points_each_way: float = Field(default=5.0, ge=0.0)
-    other_cost_per_lot: float = Field(default=0.0, ge=0.0)
+    commission_per_lot_round_turn: float | None = Field(default=7.0, ge=0.0)
+    slippage_points_each_way: float | None = Field(default=5.0, ge=0.0)
+    other_cost_per_lot: float | None = Field(default=0.0, ge=0.0)
 
     @model_validator(mode="after")
     def validate_broker_spec(self) -> "BrokerSymbolSpec":
@@ -93,7 +93,9 @@ class BrokerSymbolSpec(BaseModel):
         return self.freeze_level_points * self.point
 
     @property
-    def slippage_price_each_way(self) -> float:
+    def slippage_price_each_way(self) -> float | None:
+        if self.slippage_points_each_way is None:
+            return None
         return self.slippage_points_each_way * self.point
 
 
@@ -121,9 +123,24 @@ class DemoRiskConfig(BaseModel):
     enable_trailing_stop: bool = False
     enable_time_exit: bool = False
     enable_structure_exit: bool = False
+    # V1.9.2 safety invariant: unknown broker commission/fees/slippage NEVER silently become zero.
+    # Default fails closed (`NO_TRADE_UNKNOWN_EXECUTION_COSTS`) unless strictly positive conservative
+    # risk buffers AND a separate scoped authorization ID are explicitly authorized.
+    allow_unknown_broker_costs_with_buffer: bool = False
+    unknown_cost_buffer_authorization_id: str | None = Field(default=None, min_length=6, max_length=128)
+    unknown_commission_buffer_per_lot: float | None = Field(default=None, gt=0.0)
+    unknown_other_cost_buffer_per_lot: float | None = Field(default=None, gt=0.0)
+    unknown_slippage_buffer_points_each_way: float | None = Field(default=None, gt=0.0)
 
     @model_validator(mode="after")
     def enforce_ordinary_caps(self) -> "DemoRiskConfig":
+        if self.allow_unknown_broker_costs_with_buffer and not (
+            self.unknown_cost_buffer_authorization_id and self.unknown_cost_buffer_authorization_id.strip()
+        ):
+            raise ValueError(
+                "Enabling allow_unknown_broker_costs_with_buffer requires separate scoped authorization "
+                "(unknown_cost_buffer_authorization_id)."
+            )
         if not self.isolated_historical_stress_mode:
             if self.risk_per_position_pct > self.ordinary_hard_cap_pct:
                 raise ValueError(
@@ -173,11 +190,19 @@ class RiskDecision(BaseModel):
     authorized_risk_budget: float = 0.0
     effective_risk_capital: float = 0.0
     required_margin_estimate: float = 0.0
+    margin_calculation_source: Literal[
+        "broker_order_calc_margin",
+        "spec_margin_rate_per_lot",
+        "leverage_notional_fallback",
+    ] = "leverage_notional_fallback"
     free_margin_available: float = 0.0
     entry_breakeven_price: float | None = None
     cost_adjusted_breakeven_price: float | None = None
     gross_rr: float | None = None
     cost_adjusted_rr: float | None = None
+    cost_assumptions_verified: bool = True
+    unknown_cost_fields: list[str] = Field(default_factory=list)
+    conservative_cost_buffers_applied: dict[str, float] = Field(default_factory=dict)
     caveat: str = (
         "Stop-loss is a protective instruction, not a guaranteed maximum realized loss; "
         "market gaps, slippage, and broker execution delays may cause realized losses to exceed planned risk."
@@ -200,20 +225,107 @@ def floor_volume_to_step(budget: float, loss_per_lot: float, spec: BrokerSymbolS
         return float(lots)
 
 
+def resolve_execution_costs(
+    spec: BrokerSymbolSpec,
+    config: DemoRiskConfig,
+) -> dict[str, Any]:
+    """Resolve broker execution costs without EVER silently coercing unknown costs to zero.
+
+    Returns `ok=False` whenever commission, fees, or slippage is unknown (`None`) unless
+    `config.allow_unknown_broker_costs_with_buffer=True` AND strictly positive conservative
+    risk buffers are configured for every missing cost field.
+    """
+    unknown_fields: list[str] = []
+    buffers_applied: dict[str, float] = {}
+    missing_buffers: list[str] = []
+
+    if spec.commission_per_lot_round_turn is None:
+        unknown_fields.append("commission_per_lot_round_turn")
+        if config.allow_unknown_broker_costs_with_buffer and config.unknown_commission_buffer_per_lot is not None:
+            eff_commission = float(config.unknown_commission_buffer_per_lot)
+            buffers_applied["commission_per_lot_round_turn"] = eff_commission
+        else:
+            eff_commission = None
+            missing_buffers.append("commission_per_lot_round_turn")
+    else:
+        eff_commission = float(spec.commission_per_lot_round_turn)
+
+    if spec.other_cost_per_lot is None:
+        unknown_fields.append("other_cost_per_lot")
+        if config.allow_unknown_broker_costs_with_buffer and config.unknown_other_cost_buffer_per_lot is not None:
+            eff_other = float(config.unknown_other_cost_buffer_per_lot)
+            buffers_applied["other_cost_per_lot"] = eff_other
+        else:
+            eff_other = None
+            missing_buffers.append("other_cost_per_lot")
+    else:
+        eff_other = float(spec.other_cost_per_lot)
+
+    if spec.slippage_points_each_way is None:
+        unknown_fields.append("slippage_points_each_way")
+        if (
+            config.allow_unknown_broker_costs_with_buffer
+            and config.unknown_slippage_buffer_points_each_way is not None
+        ):
+            eff_slip_pts = float(config.unknown_slippage_buffer_points_each_way)
+            buffers_applied["slippage_points_each_way"] = eff_slip_pts
+        else:
+            eff_slip_pts = None
+            missing_buffers.append("slippage_points_each_way")
+    else:
+        eff_slip_pts = float(spec.slippage_points_each_way)
+
+    if missing_buffers:
+        return {
+            "ok": False,
+            "unknown_fields": unknown_fields,
+            "missing_buffers": missing_buffers,
+            "buffers_applied": buffers_applied,
+            "cost_assumptions_verified": False,
+            "commission_per_lot_round_turn": None,
+            "other_cost_per_lot": None,
+            "slippage_points_each_way": None,
+            "slippage_price_each_way": None,
+        }
+
+    assert eff_commission is not None and eff_other is not None and eff_slip_pts is not None
+    return {
+        "ok": True,
+        "unknown_fields": unknown_fields,
+        "missing_buffers": [],
+        "buffers_applied": buffers_applied,
+        "cost_assumptions_verified": len(unknown_fields) == 0,
+        "commission_per_lot_round_turn": eff_commission,
+        "other_cost_per_lot": eff_other,
+        "slippage_points_each_way": eff_slip_pts,
+        "slippage_price_each_way": eff_slip_pts * spec.point,
+    }
+
+
 def compute_breakeven_levels(
     *,
     side: Literal["BUY", "SELL"],
     entry_price: float,
     spread_price: float,
     spec: BrokerSymbolSpec,
+    commission_per_lot_round_turn: float | None = None,
+    other_cost_per_lot: float | None = None,
+    slippage_price_each_way: float | None = None,
 ) -> tuple[float, float]:
     """Distinguish entry-price breakeven vs. estimated cost-adjusted breakeven (Phase 5.3)."""
+    eff_comm = spec.commission_per_lot_round_turn if commission_per_lot_round_turn is None else commission_per_lot_round_turn
+    eff_other = spec.other_cost_per_lot if other_cost_per_lot is None else other_cost_per_lot
+    eff_slip = spec.slippage_price_each_way if slippage_price_each_way is None else slippage_price_each_way
+    if eff_comm is None or eff_other is None or eff_slip is None:
+        raise ValueError(
+            "Unknown execution costs (commission/fees/slippage) cannot silently default to zero in breakeven calculation."
+        )
     direction = 1.0 if side == "BUY" else -1.0
     cash_per_unit = spec.cash_per_price_unit_per_lot
-    commission_price_equiv = (spec.commission_per_lot_round_turn + spec.other_cost_per_lot) / cash_per_unit
+    commission_price_equiv = (eff_comm + eff_other) / cash_per_unit
     # Exit side pays spread (for short exiting on ask, or long closing on bid already captured on entry ask)
     # plus exit slippage + round-turn commission equivalent
-    total_cost_price_offset = commission_price_equiv + spec.slippage_price_each_way
+    total_cost_price_offset = commission_price_equiv + eff_slip
     entry_be = round(entry_price, spec.digits)
     cost_adj_be = round(entry_price + direction * total_cost_price_offset, spec.digits)
     return entry_be, cost_adj_be
@@ -242,6 +354,7 @@ def evaluate_demo_entry_risk(
     clock_verified: bool = True,
     now_utc: Any = None,
     prohibited_flags: dict[str, Any] | None = None,
+    broker_margin_required_for_one_lot: float | None = None,
 ) -> RiskDecision:
     """Execute the full Phase 5.2 deterministic sizing & risk verification pipeline."""
     assert_no_prohibited_behavior(prohibited_flags)
@@ -335,27 +448,63 @@ def evaluate_demo_entry_risk(
             f"Session peak drawdown ({peak_dd_pct:.2f}%) reached limit ({config.peak_session_drawdown_limit_pct:.2f}%).",
         )
 
+    # Resolve execution costs without EVER silently defaulting unknown commission/fees/slippage to zero
+    cost_ctx = resolve_execution_costs(spec, config)
+    if not cost_ctx["ok"]:
+        return reject(
+            "NO_TRADE_UNKNOWN_EXECUTION_COSTS",
+            f"Unknown broker execution cost field(s) {cost_ctx['missing_buffers']} cannot silently default to zero. "
+            "Confirm actual broker costs or explicitly authorize strictly positive conservative risk buffers.",
+            cost_assumptions_verified=False,
+            unknown_cost_fields=list(cost_ctx["unknown_fields"]),
+            conservative_cost_buffers_applied=dict(cost_ctx["buffers_applied"]),
+        )
+
+    eff_commission = float(cost_ctx["commission_per_lot_round_turn"])
+    eff_other_cost = float(cost_ctx["other_cost_per_lot"])
+    eff_slippage_price = float(cost_ctx["slippage_price_each_way"])
+
     # Mandatory protective stop verification
     if stop_loss is None or not isfinite(stop_loss) or stop_loss <= 0:
-        return reject("NO_TRADE_INVALID_PROTECTIVE_STOP", "Every demo entry requires a valid positive protective stop-loss.")
+        return reject(
+            "NO_TRADE_INVALID_PROTECTIVE_STOP",
+            "Every demo entry requires a valid positive protective stop-loss.",
+            cost_assumptions_verified=bool(cost_ctx["cost_assumptions_verified"]),
+            unknown_cost_fields=list(cost_ctx["unknown_fields"]),
+            conservative_cost_buffers_applied=dict(cost_ctx["buffers_applied"]),
+        )
 
     direction = 1.0 if side == "BUY" else -1.0
-    planned_entry = (ask if side == "BUY" else bid) + direction * spec.slippage_price_each_way
-    stop_distance = direction * (planned_entry - stop_loss)
+    quote_entry = ask if side == "BUY" else bid
+    counter_side_quote = bid if side == "BUY" else ask
+    planned_entry = quote_entry + direction * eff_slippage_price
+    # Exact MT5 side-aware stop distance without double-counting spread or triple-counting slippage:
+    # - BUY enters on Ask (`ask + slip`) and stops out on Bid (`SL - slip`):
+    #   total price loss = (ask - SL) + 2*slip == (bid - SL) + spread + 2*slip.
+    # - SELL enters on Bid (`bid - slip`) and stops out on Ask (`SL + slip`):
+    #   total price loss = (SL - bid) + 2*slip == (SL - ask) + spread + 2*slip.
+    quote_stop_distance = direction * (quote_entry - stop_loss)
+    counter_side_stop_distance = direction * (counter_side_quote - stop_loss)
     min_clearance = max(spec.min_stop_distance_price, spec.freeze_distance_price)
-    if stop_distance <= 0 or (stop_distance - spread - spec.slippage_price_each_way) <= 0:
+    if quote_stop_distance <= 0 or (counter_side_stop_distance - eff_slippage_price) <= 0:
         return reject(
             "NO_TRADE_INVALID_PROTECTIVE_STOP",
             f"Protective stop ({stop_loss}) is on wrong side or inside spread+slippage clearance.",
             planned_entry_price=round(planned_entry, spec.digits),
             stop_loss=stop_loss,
+            cost_assumptions_verified=bool(cost_ctx["cost_assumptions_verified"]),
+            unknown_cost_fields=list(cost_ctx["unknown_fields"]),
+            conservative_cost_buffers_applied=dict(cost_ctx["buffers_applied"]),
         )
-    if stop_distance < min_clearance:
+    if quote_stop_distance < min_clearance:
         return reject(
             "NO_TRADE_STOP_BELOW_BROKER_STOPS_LEVEL",
-            f"Stop distance ({stop_distance:.5f}) is below broker stops/freeze level ({min_clearance:.5f}).",
+            f"Stop distance ({quote_stop_distance:.5f}) is below broker stops/freeze level ({min_clearance:.5f}).",
             planned_entry_price=round(planned_entry, spec.digits),
             stop_loss=stop_loss,
+            cost_assumptions_verified=bool(cost_ctx["cost_assumptions_verified"]),
+            unknown_cost_fields=list(cost_ctx["unknown_fields"]),
+            conservative_cost_buffers_applied=dict(cost_ctx["buffers_applied"]),
         )
 
     # Compute allocation-bounded risk capital (Phase 3.3)
@@ -378,12 +527,16 @@ def evaluate_demo_entry_risk(
             "NO_TRADE_AGGREGATE_OR_HEADROOM_EXHAUSTED",
             "Remaining aggregate risk or drawdown headroom is zero.",
             effective_risk_capital=alloc.effective_risk_capital,
+            cost_assumptions_verified=bool(cost_ctx["cost_assumptions_verified"]),
+            unknown_cost_fields=list(cost_ctx["unknown_fields"]),
+            conservative_cost_buffers_applied=dict(cost_ctx["buffers_applied"]),
         )
 
-    # Broker-specific loss per lot including spread, 2-way slippage, commission, other fees
+    # Exact broker-specific loss per lot: spread counted ONCE (via quote_entry - SL == counter_side - SL + spread),
+    # slippage counted EXACTLY TWICE (entry + exit), plus round-turn commission and other fees.
     cash_per_unit = spec.cash_per_price_unit_per_lot
-    friction_per_lot = (spread + 2.0 * spec.slippage_price_each_way) * cash_per_unit + spec.commission_per_lot_round_turn + spec.other_cost_per_lot
-    loss_per_lot = stop_distance * cash_per_unit + friction_per_lot
+    friction_per_lot = (spread + 2.0 * eff_slippage_price) * cash_per_unit + eff_commission + eff_other_cost
+    loss_per_lot = (quote_stop_distance + 2.0 * eff_slippage_price) * cash_per_unit + eff_commission + eff_other_cost
     if not isfinite(loss_per_lot) or loss_per_lot <= 0:
         return reject("NO_TRADE_INVALID_LOSS_CALCULATION", "Non-positive or non-finite modeled loss per lot.")
 
@@ -395,19 +548,32 @@ def evaluate_demo_entry_risk(
             f"exceeds authorized risk budget ({authorized_budget:.2f} {account.currency}). Never rounding up.",
             planned_entry_price=round(planned_entry, spec.digits),
             stop_loss=stop_loss,
-            stop_distance_price=round(stop_distance, spec.digits),
+            stop_distance_price=round(quote_stop_distance, spec.digits),
             estimated_loss_per_lot=round(loss_per_lot, 4),
             estimated_friction_per_lot=round(friction_per_lot, 4),
             authorized_risk_budget=round(authorized_budget, 4),
             effective_risk_capital=alloc.effective_risk_capital,
+            cost_assumptions_verified=bool(cost_ctx["cost_assumptions_verified"]),
+            unknown_cost_fields=list(cost_ctx["unknown_fields"]),
+            conservative_cost_buffers_applied=dict(cost_ctx["buffers_applied"]),
         )
 
-    # Margin verification
-    if spec.margin_rate_per_lot is not None:
+    # Margin verification: prefer exact broker order_calc_margin -> spec margin_rate_per_lot -> leverage fallback
+    margin_source: Literal[
+        "broker_order_calc_margin",
+        "spec_margin_rate_per_lot",
+        "leverage_notional_fallback",
+    ]
+    if broker_margin_required_for_one_lot is not None and isfinite(broker_margin_required_for_one_lot) and broker_margin_required_for_one_lot > 0:
+        required_margin = lots * float(broker_margin_required_for_one_lot)
+        margin_source = "broker_order_calc_margin"
+    elif spec.margin_rate_per_lot is not None:
         required_margin = lots * spec.margin_rate_per_lot
+        margin_source = "spec_margin_rate_per_lot"
     else:
         notional_per_lot = planned_entry * spec.contract_size * spec.profit_to_account_fx
         required_margin = (lots * notional_per_lot) / max(1, account.leverage)
+        margin_source = "leverage_notional_fallback"
 
     usable_free_margin = account.free_margin * (1.0 - config.min_free_margin_buffer_ratio)
     if required_margin > usable_free_margin or account.free_margin <= 0:
@@ -417,54 +583,73 @@ def evaluate_demo_entry_risk(
             planned_entry_price=round(planned_entry, spec.digits),
             stop_loss=stop_loss,
             required_margin_estimate=round(required_margin, 2),
+            margin_calculation_source=margin_source,
             effective_risk_capital=alloc.effective_risk_capital,
+            cost_assumptions_verified=bool(cost_ctx["cost_assumptions_verified"]),
+            unknown_cost_fields=list(cost_ctx["unknown_fields"]),
+            conservative_cost_buffers_applied=dict(cost_ctx["buffers_applied"]),
         )
 
-    # Validate take-profit if specified
+    # Validate take-profit if specified (side-aware, zero double-counting of spread or slippage)
     resolved_tp = take_profit
     gross_rr = None
     cost_adj_rr = None
     if resolved_tp is None and config.target_rr is not None:
-        resolved_tp = round(planned_entry + direction * stop_distance * config.target_rr, spec.digits)
+        resolved_tp = round(quote_entry + direction * quote_stop_distance * config.target_rr, spec.digits)
     if resolved_tp is not None:
         if not isfinite(resolved_tp) or resolved_tp <= 0:
             return reject("NO_TRADE_INVALID_TAKE_PROFIT", "Take-profit must be finite and positive.")
-        reward = direction * (resolved_tp - planned_entry)
-        if reward <= 0 or reward < min_clearance:
+        quote_reward = direction * (resolved_tp - quote_entry)
+        if quote_reward <= 0 or quote_reward < min_clearance:
             return reject("NO_TRADE_INVALID_TAKE_PROFIT", "Take-profit violates side direction or broker stops level.")
-        if reward * cash_per_unit <= friction_per_lot:
+        net_reward_per_lot = (quote_reward - 2.0 * eff_slippage_price) * cash_per_unit - eff_commission - eff_other_cost
+        if net_reward_per_lot <= 0:
             return reject("NO_TRADE_COSTS_EXCEED_TARGET", "Transaction friction exceeds target reward.")
-        gross_rr = round(reward / stop_distance, 4)
-        cost_adj_rr = round((reward * cash_per_unit - friction_per_lot) / loss_per_lot, 4)
+        gross_rr = round(quote_reward / quote_stop_distance, 4)
+        cost_adj_rr = round(net_reward_per_lot / loss_per_lot, 4)
 
     entry_be, cost_adj_be = compute_breakeven_levels(
         side=side,
         entry_price=planned_entry,
         spread_price=spread,
         spec=spec,
+        commission_per_lot_round_turn=eff_commission,
+        other_cost_per_lot=eff_other_cost,
+        slippage_price_each_way=eff_slippage_price,
     )
     planned_cash_risk = round(lots * loss_per_lot, 4)
 
     return RiskDecision(
         approved=True,
         decision_code="APPROVED_DEMO_RISK_SIZED",
-        reason="Deterministic risk, broker spec, stop-distance, allocation, and margin checks passed.",
+        reason=(
+            "Deterministic risk, broker spec, stop-distance, allocation, and margin checks passed."
+            if cost_ctx["cost_assumptions_verified"]
+            else (
+                "Deterministic risk checks passed using explicitly disclosed conservative buffers "
+                f"for unknown broker cost field(s): {cost_ctx['unknown_fields']}."
+            )
+        ),
         symbol=spec.symbol,
         side=side,
         approved_volume=lots,
         planned_entry_price=round(planned_entry, spec.digits),
         stop_loss=round(stop_loss, spec.digits),
         take_profit=round(resolved_tp, spec.digits) if resolved_tp is not None else None,
-        stop_distance_price=round(stop_distance, spec.digits),
+        stop_distance_price=round(quote_stop_distance, spec.digits),
         estimated_loss_per_lot=round(loss_per_lot, 4),
         estimated_friction_per_lot=round(friction_per_lot, 4),
         planned_cash_risk=planned_cash_risk,
         authorized_risk_budget=round(authorized_budget, 4),
         effective_risk_capital=alloc.effective_risk_capital,
         required_margin_estimate=round(required_margin, 2),
+        margin_calculation_source=margin_source,
         free_margin_available=round(account.free_margin, 2),
         entry_breakeven_price=entry_be,
         cost_adjusted_breakeven_price=cost_adj_be,
         gross_rr=gross_rr,
         cost_adjusted_rr=cost_adj_rr,
+        cost_assumptions_verified=bool(cost_ctx["cost_assumptions_verified"]),
+        unknown_cost_fields=list(cost_ctx["unknown_fields"]),
+        conservative_cost_buffers_applied=dict(cost_ctx["buffers_applied"]),
     )

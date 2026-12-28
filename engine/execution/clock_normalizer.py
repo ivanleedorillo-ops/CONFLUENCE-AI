@@ -16,9 +16,11 @@ NON-NEGOTIABLE SCIENTIFIC & SAFETY INVARIANTS:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
+import json
 
 BROKER_CLOCK_NORMALIZER_VERSION = "v1.9.1-offline"
 
@@ -340,3 +342,401 @@ def evaluate_probe_samples_offline(
         "quarantined_samples_untouched": True,
         "rows": normalized_rows,
     }
+
+
+@dataclass(frozen=True)
+class WinterBoundedMappingPolicy:
+    """Separately reviewed time-bounded winter-only mapping policy proposal (V1.9.2).
+
+    NON-NEGOTIABLE GUARANTEES (13-CONSTRAINT SAFETY SPECIFICATION):
+    - Exact MetaQuotes-Demo broker, 64-hex account fingerprint, and terminal identity binding.
+    - Winter EET (UTC+2, +7,200s) mapping ONLY; does NOT claim summer EEST (UTC+3) is verified.
+    - Forward observations ONLY strictly at/after `activated_at_utc`; NEVER retroactively modifies
+      or releases the 2,721 preserved historical quarantined observations.
+    - Requires fresh Windows Time synchronization AND fresh independent NTP evidence (<= 1.0s).
+    - Enforces max normalized quote age <= 10.0s and max future timestamp lead <= 2.0s.
+    - Auto-expires strictly BEFORE the EU March spring-forward DST transition
+      (`2027-03-28T00:00:00+00:00`, 1 hour prior to `01:00:00 UTC` transition) and fails CLOSED.
+    - Immediate fail-closed behavior on disconnect, account/terminal drift, clock drift, or
+      timestamp-convention drift (e.g., sudden jump to UTC+3 / +10,800s).
+    - No automatic transition to UTC+3; no automatic renewal.
+    - Remains a PROPOSAL (`activated_in_production = False`) until separately reviewed and
+      explicitly approved. Activating this clock policy NEVER creates a DemoSessionGrant or
+      enables broker order execution.
+    """
+
+    policy_id: str = "metaquotes_demo_winter_only_bounded_v192_proposal"
+    broker_server_exact: str = "MetaQuotes-Demo"
+    account_fingerprint_exact: str | None = None
+    terminal_identity_exact: str | None = None
+    winter_offset_seconds: int = 7200
+    valid_from_utc: str = "2026-10-25T01:00:00+00:00"
+    hard_expires_at_utc: str = "2027-03-28T00:00:00+00:00"
+    max_quote_age_seconds: float = 10.0
+    max_future_skew_seconds: float = 2.0
+    max_clock_evidence_age_seconds: float = 900.0
+    no_auto_transition_to_utc_plus_3: bool = True
+    no_auto_renewal: bool = True
+    retroactive_quarantine_release_prohibited: bool = True
+    creates_execution_grant_or_enables_trading: bool = False
+    activated_at_utc: str | None = None
+    scientific_basis: str = (
+        "winter_utc_plus_2_empirically_verified_on_metaquotes_demo_dec_2026;"
+        "summer_eest_unverified_and_excluded_by_automatic_hard_expiration_fail_closed"
+    )
+    activated_in_production: bool = False
+
+    def __post_init__(self) -> None:
+        if self.winter_offset_seconds != 7200:
+            raise ValueError("WinterBoundedMappingPolicy strictly permits winter UTC+2 (+7200s) only.")
+        if not self.no_auto_transition_to_utc_plus_3:
+            raise ValueError("Automatic transition to UTC+3 is prohibited.")
+        if not self.no_auto_renewal:
+            raise ValueError("Automatic policy renewal is prohibited.")
+        if not self.retroactive_quarantine_release_prohibited:
+            raise ValueError("Retroactive quarantine modification or release is prohibited.")
+        if self.creates_execution_grant_or_enables_trading:
+            raise ValueError("Clock policy authorization can NEVER create an execution grant or enable broker trading.")
+        if self.max_quote_age_seconds <= 0.0 or self.max_quote_age_seconds > 10.0:
+            raise ValueError("max_quote_age_seconds must be within (0, 10.0].")
+        if self.max_future_skew_seconds < 0.0 or self.max_future_skew_seconds > 2.0:
+            raise ValueError("max_future_skew_seconds must be within [0, 2.0].")
+
+
+PROPOSED_WINTER_ONLY_POLICY = WinterBoundedMappingPolicy()
+
+
+def evaluate_winter_only_bounded_policy(
+    *,
+    raw_broker_epoch_seconds: float,
+    broker_server: str,
+    local_receipt_utc: datetime,
+    windows_time_synchronized: bool,
+    ntp_offsets_within_1s: bool,
+    account_fingerprint: str | None = None,
+    expected_account_fingerprint: str | None = None,
+    terminal_identity: str | None = None,
+    expected_terminal_identity: str | None = None,
+    already_normalized: bool = False,
+    is_quarantined_historical: bool = False,
+    feed_connected: bool = True,
+    receipt_monotonic_ns: int | None = None,
+    windows_sync_evidence_age_seconds: float | None = 0.0,
+    ntp_evidence_age_seconds: float | None = 0.0,
+    max_quote_age_seconds: float = 10.0,
+    max_future_skew_seconds: float = 2.0,
+    policy: WinterBoundedMappingPolicy = PROPOSED_WINTER_ONLY_POLICY,
+) -> dict[str, Any]:
+    """Evaluate the proposed winter-only bounded mapping policy with strict 13-constraint fail-closed checks.
+
+    Distinguishes normal duplicate raw market quotes (permitted while normalized quote age <= 10s)
+    from double-normalization errors (`already_normalized=True` -> rejected).
+    Preserves raw and normalized timestamps separately; never mutates inputs or weakens Gate #3.
+    """
+    receipt = local_receipt_utc.astimezone(timezone.utc)
+    valid_from = datetime.fromisoformat(policy.valid_from_utc)
+    hard_expiry = datetime.fromisoformat(policy.hard_expires_at_utc)
+    eff_max_age = min(float(max_quote_age_seconds), float(policy.max_quote_age_seconds))
+    eff_max_future = min(float(max_future_skew_seconds), float(policy.max_future_skew_seconds))
+    blockers: list[str] = []
+
+    if not policy.activated_in_production:
+        blockers.append("policy_proposal_only_not_activated_in_production")
+    if is_quarantined_historical:
+        blockers.append("retroactive_quarantine_release_prohibited")
+    if not feed_connected:
+        blockers.append("feed_disconnected_fail_closed")
+    if already_normalized:
+        blockers.append("double_normalization_rejected")
+    if broker_server.strip().lower() != policy.broker_server_exact.strip().lower():
+        blockers.append("broker_server_mismatch")
+
+    bound_fp = expected_account_fingerprint or policy.account_fingerprint_exact
+    if policy.activated_in_production and (not bound_fp or len(bound_fp.strip()) != 64):
+        blockers.append("account_fingerprint_binding_missing")
+    elif bound_fp and account_fingerprint != bound_fp:
+        blockers.append("account_fingerprint_mismatch")
+
+    bound_term = expected_terminal_identity or policy.terminal_identity_exact
+    if policy.activated_in_production and (not bound_term or not bound_term.strip()):
+        blockers.append("terminal_identity_binding_missing")
+    elif bound_term and (
+        not terminal_identity or terminal_identity.strip().lower() != bound_term.strip().lower()
+    ):
+        blockers.append("terminal_identity_mismatch")
+
+    if not windows_time_synchronized:
+        blockers.append("windows_time_not_synchronized")
+    if (
+        windows_sync_evidence_age_seconds is None
+        or windows_sync_evidence_age_seconds < 0.0
+        or windows_sync_evidence_age_seconds > policy.max_clock_evidence_age_seconds
+    ):
+        blockers.append("windows_sync_evidence_stale_or_missing")
+
+    if not ntp_offsets_within_1s:
+        blockers.append("independent_ntp_offsets_exceed_1s_or_missing")
+    if (
+        ntp_evidence_age_seconds is None
+        or ntp_evidence_age_seconds < 0.0
+        or ntp_evidence_age_seconds > policy.max_clock_evidence_age_seconds
+    ):
+        blockers.append("independent_ntp_evidence_stale_or_missing")
+
+    if receipt < valid_from:
+        blockers.append("before_winter_validity_window")
+    if receipt >= hard_expiry:
+        blockers.append("winter_policy_expired_fail_closed_before_dst_transition")
+
+    raw_dt = datetime.fromtimestamp(float(raw_broker_epoch_seconds), tz=timezone.utc)
+    normalized_dt = raw_dt - timedelta(seconds=policy.winter_offset_seconds)
+    raw_lead_seconds = round(float(raw_broker_epoch_seconds) - receipt.timestamp(), 3)
+    quote_age = round((receipt - normalized_dt).total_seconds(), 3)
+
+    if policy.activated_at_utc is not None:
+        activated_dt = datetime.fromisoformat(policy.activated_at_utc).astimezone(timezone.utc)
+        if receipt < activated_dt or normalized_dt < activated_dt:
+            blockers.append("observation_predates_policy_activation_forward_only")
+
+    # Detect timestamp-convention drift (e.g., broker shifting early to UTC+3 / +10,800s or UTC+0)
+    if raw_lead_seconds > (policy.winter_offset_seconds + eff_max_future + 300.0):
+        blockers.append("timestamp_convention_drift_possible_dst_jump_fail_closed")
+    elif quote_age < -abs(eff_max_future):
+        blockers.append("future_dated_observation_rejected")
+    elif quote_age > eff_max_age:
+        blockers.append("stale_observation_rejected")
+
+    return {
+        "policy_id": policy.policy_id,
+        "proposal_only_not_activated_in_production": not policy.activated_in_production,
+        "activated_in_production": policy.activated_in_production,
+        "creates_execution_grant_or_enables_trading": False,
+        "no_auto_transition_to_utc_plus_3": policy.no_auto_transition_to_utc_plus_3,
+        "no_auto_renewal": policy.no_auto_renewal,
+        "retroactive_quarantine_release_prohibited": policy.retroactive_quarantine_release_prohibited,
+        "scientific_basis": policy.scientific_basis,
+        "valid_from_utc": policy.valid_from_utc,
+        "hard_expires_at_utc": policy.hard_expires_at_utc,
+        "activated_at_utc": policy.activated_at_utc,
+        "expired_fail_closed": receipt >= hard_expiry,
+        "raw_broker_epoch_seconds": float(raw_broker_epoch_seconds),
+        "raw_broker_wall_iso": raw_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3],
+        "local_receipt_utc": receipt.isoformat(),
+        "receipt_monotonic_ns": receipt_monotonic_ns,
+        "raw_lead_seconds": raw_lead_seconds,
+        "applied_offset_seconds": policy.winter_offset_seconds if not blockers else None,
+        "candidate_normalized_utc": normalized_dt.isoformat() if not blockers else None,
+        "shadow_normalized_utc_diagnostic": normalized_dt.isoformat(),
+        "quote_age_seconds": quote_age,
+        "permitted_for_forward_use": len(blockers) == 0,
+        "blockers": blockers,
+    }
+
+
+class WinterClockPolicyAuthorizationStore:
+    """Restart-safe persistent store for winter-only clock policy state (NEVER grants execution!).
+
+    Defaults strictly to inactive (`activated_in_production = False`). On restart or corrupted
+    storage, or once `hard_expires_at_utc` (`2027-03-28T00:00:00+00:00`) is reached, fails CLOSED
+    automatically with zero automatic renewal and zero UTC+3 transition.
+    """
+
+    REL_PATH = Path("checkpoints/winter_clock_policy_state.json")
+
+    def __init__(self, data_root: Path) -> None:
+        self.path = Path(data_root) / self.REL_PATH
+
+    def load_effective_policy(self, *, now_utc: datetime | None = None) -> WinterBoundedMappingPolicy:
+        if not self.path.is_file():
+            return PROPOSED_WINTER_ONLY_POLICY
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return PROPOSED_WINTER_ONLY_POLICY
+            now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            hard_exp = datetime.fromisoformat(
+                str(raw.get("hard_expires_at_utc") or PROPOSED_WINTER_ONLY_POLICY.hard_expires_at_utc)
+            ).astimezone(timezone.utc)
+            activated = bool(raw.get("activated_in_production", False))
+            if not activated or now >= hard_exp or raw.get("revoked_at_utc"):
+                return PROPOSED_WINTER_ONLY_POLICY
+            acct_fp = str(raw.get("account_fingerprint_exact") or "").strip()
+            term_id = str(raw.get("terminal_identity_exact") or "").strip()
+            act_iso = str(raw.get("activated_at_utc") or "").strip()
+            if len(acct_fp) != 64 or not term_id or not act_iso:
+                return PROPOSED_WINTER_ONLY_POLICY
+            return WinterBoundedMappingPolicy(
+                policy_id=str(raw.get("policy_id") or PROPOSED_WINTER_ONLY_POLICY.policy_id),
+                broker_server_exact=str(raw.get("broker_server_exact") or "MetaQuotes-Demo"),
+                account_fingerprint_exact=acct_fp,
+                terminal_identity_exact=term_id,
+                winter_offset_seconds=7200,
+                valid_from_utc=str(raw.get("valid_from_utc") or PROPOSED_WINTER_ONLY_POLICY.valid_from_utc),
+                hard_expires_at_utc=hard_exp.isoformat(),
+                activated_at_utc=act_iso,
+                activated_in_production=True,
+            )
+        except Exception:
+            return PROPOSED_WINTER_ONLY_POLICY
+
+    def save_authorized_state(
+        self,
+        *,
+        policy: WinterBoundedMappingPolicy,
+        operator_approval_note: str,
+    ) -> dict[str, Any]:
+        if not policy.activated_in_production:
+            raise ValueError("Refusing to persist inactive policy as authorized.")
+        if not policy.account_fingerprint_exact or len(policy.account_fingerprint_exact) != 64:
+            raise ValueError("Exact 64-hex account_fingerprint_exact binding is required.")
+        if not policy.terminal_identity_exact or not policy.terminal_identity_exact.strip():
+            raise ValueError("Exact terminal_identity_exact binding is required.")
+        if not policy.activated_at_utc:
+            raise ValueError("Explicit activated_at_utc timestamp is required for forward-only enforcement.")
+        if not operator_approval_note or len(operator_approval_note.strip()) < 5:
+            raise ValueError("Explicit operator_approval_note is required.")
+        record = {
+            **asdict(policy),
+            "operator_approval_note": operator_approval_note.strip(),
+            "revoked_at_utc": None,
+            "creates_execution_grant_or_enables_trading": False,
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+        return record
+
+    def deactivate(self, *, reason: str) -> dict[str, Any]:
+        """Safely revoke/deactivate persisted clock policy (fail-closed across restarts)."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing: dict[str, Any] = {}
+        if self.path.is_file():
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        existing.update(
+            {
+                "activated_in_production": False,
+                "revoked_at_utc": now_iso,
+                "revocation_reason": reason.strip() or "operator_or_validation_deactivation",
+                "creates_execution_grant_or_enables_trading": False,
+            }
+        )
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+        return existing
+
+
+WINDOWS_CLOCK_EVIDENCE_REL_PATH = Path("checkpoints/windows_clock_evidence.json")
+
+
+def capture_fresh_windows_clock_evidence(
+    *,
+    data_root: Path | None = None,
+    ntp_hosts: tuple[str, ...] = ("time.windows.com", "time.cloudflare.com"),
+) -> dict[str, Any]:
+    """Capture read-only Windows Time status plus independent multi-source NTP offsets without mutating OS time."""
+    import re
+    import subprocess
+    from engine.paper.clock import diagnose as diagnose_windows_clock
+
+    w32 = diagnose_windows_clock(compare=False)
+    sources: dict[str, Any] = {}
+    all_valid_offsets: list[float] = []
+    attempted = 0
+    valid = 0
+    timeouts = 0
+    rejected = 0
+
+    for host in ntp_hosts:
+        attempted += 3
+        try:
+            r = subprocess.run(
+                ["w32tm", "/stripchart", f"/computer:{host}", "/dataonly", "/samples:3", "/period:1"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+            )
+            raw = (r.stdout or r.stderr).strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raw = f"error: {type(exc).__name__}"
+        offs = [float(x) for x in re.findall(r"([+-]\d+\.\d+)s", raw)]
+        t_cnt = len(re.findall(r"0x800705B4|TimeoutExpired", raw, re.IGNORECASE))
+        err_lines = len(re.findall(r"error:", raw, re.IGNORECASE))
+        rej_cnt = max(0, err_lines - t_cnt)
+        valid += len(offs)
+        timeouts += t_cnt
+        rejected += rej_cnt
+        all_valid_offsets.extend(offs)
+        sources[host] = {
+            "host": host,
+            "offsets_seconds": offs,
+            "timeouts": t_cnt,
+            "rejected": rej_cnt,
+            "raw": raw,
+        }
+
+    captured_iso = datetime.now(timezone.utc).isoformat()
+    payload: dict[str, Any] = {
+        "schema_version": "v1.9.2-windows-clock-evidence",
+        "captured_at_utc": captured_iso,
+        "utc": captured_iso,
+        "timezone": w32.get("timezone"),
+        "service": w32.get("service"),
+        "source": w32.get("source"),
+        "last_successful_sync": w32.get("last_successful_sync"),
+        "leap": w32.get("leap"),
+        "stratum": w32.get("stratum"),
+        "raw_status": w32.get("raw_status"),
+        "offset_seconds": all_valid_offsets,
+        "sources": sources,
+        "ntp_accounting": {
+            "attempted_requests": attempted,
+            "valid_responses": valid,
+            "timeouts": timeouts,
+            "rejected_responses": rejected,
+            "max_abs_offset_seconds": round(max(abs(x) for x in all_valid_offsets), 6) if all_valid_offsets else None,
+        },
+        "correction_applied": False,
+    }
+    if data_root is not None:
+        target = Path(data_root) / WINDOWS_CLOCK_EVIDENCE_REL_PATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(target)
+    return payload
+
+
+def load_fresh_windows_clock_evidence(
+    data_root: Path,
+    *,
+    max_age_seconds: float = 900.0,
+    now_utc: datetime | None = None,
+) -> tuple[dict[str, Any] | None, float | None]:
+    """Load persisted Windows Time + NTP evidence ONLY if strictly fresh (<= max_age_seconds)."""
+    target = Path(data_root) / WINDOWS_CLOCK_EVIDENCE_REL_PATH
+    if not target.is_file():
+        return None, None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None, None
+        cap_iso = str(raw.get("captured_at_utc") or raw.get("utc") or "").strip()
+        if not cap_iso:
+            return None, None
+        cap_dt = datetime.fromisoformat(cap_iso).astimezone(timezone.utc)
+        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        age = round((now - cap_dt).total_seconds(), 3)
+        if age < -5.0 or age > float(max_age_seconds):
+            return None, age
+        return raw, max(0.0, age)
+    except Exception:
+        return None, None

@@ -30,6 +30,7 @@ APPROVED_READ_ONLY_MT5_CALLS: frozenset[str] = frozenset(
         "copy_rates_range",
         "copy_rates_from_pos",
         "copy_ticks_from",
+        "order_calc_margin",
         "last_error",
     }
 )
@@ -38,7 +39,6 @@ FORBIDDEN_TRADING_MT5_CALLS: frozenset[str] = frozenset(
     {
         "order_send",
         "order_check",
-        "order_calc_margin",
         "order_calc_profit",
         "orders_get",
         "positions_get",
@@ -571,5 +571,47 @@ class MT5ReadOnlyAdapter:
                 if i + 1 < bounded_samples and (_time.monotonic() + bounded_interval) <= deadline:
                     _time.sleep(bounded_interval)
             return broker_server, captured
+        finally:
+            self._call("shutdown")
+
+    def calc_margin_readonly(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        volume: float,
+        price: float,
+    ) -> dict[str, Any]:
+        """Strictly read-only MT5 broker margin calculation via `order_calc_margin` (ZERO orders/mutations)."""
+        sym = symbol.upper().strip()
+        side_u = side.upper().strip()
+        if side_u not in ("BUY", "SELL"):
+            raise ValueError("side must be 'BUY' or 'SELL'.")
+        if float(volume) <= 0 or float(price) <= 0:
+            raise ValueError("volume and price must be strictly positive.")
+        if not bool(self._call("initialize")):
+            return {"ok": False, "error": str(self._call("last_error")), "required_margin": None}
+        try:
+            order_type = int(
+                getattr(
+                    self._mt5,
+                    "ORDER_TYPE_BUY" if side_u == "BUY" else "ORDER_TYPE_SELL",
+                    0 if side_u == "BUY" else 1,
+                )
+            )
+            margin = self._call("order_calc_margin", order_type, sym, float(volume), float(price))
+            if margin is None:
+                return {"ok": False, "error": str(self._call("last_error")), "required_margin": None}
+            return {
+                "ok": True,
+                "symbol": sym,
+                "side": side_u,
+                "volume": float(volume),
+                "price": float(price),
+                "required_margin": round(float(margin), 4),
+                "margin_rate_per_lot": round(float(margin) / float(volume), 4),
+                "source": "broker_order_calc_margin",
+                "read_only_enforced": True,
+            }
         finally:
             self._call("shutdown")

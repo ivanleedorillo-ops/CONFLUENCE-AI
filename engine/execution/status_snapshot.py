@@ -17,9 +17,15 @@ from agents.v162_orchestrator import inspect_v162_production_status
 from agents.v173_runner import summarize_v173_proposals_status
 from engine.execution.account import AccountMarginMode, AccountTradeMode, MT5AccountSnapshot, compute_equity_allocation
 from engine.execution.bridge_protocol import BRIDGE_PROTOCOL_VERSION, LocalBridgeFilesystem
+from engine.execution.clock_normalizer import (
+    WinterClockPolicyAuthorizationStore,
+    capture_fresh_windows_clock_evidence,
+    evaluate_winter_only_bounded_policy,
+    load_fresh_windows_clock_evidence,
+)
 from engine.execution.dual_engine import DualEngineCoordinator, evaluate_phase18_demo_readiness
 from engine.execution.grants import DemoSessionGrantStore
-from engine.execution.intervention import PositionOwnershipRegistry
+from engine.execution.intervention import BrokerPositionState, PositionOwnershipRegistry
 from engine.execution.journal import TradeJournalStore
 from engine.execution.market_intelligence import ClockIntegrityGate, analyze_multi_timeframe_xauusd
 from engine.execution.modes import OperatingMode, derive_status_badge
@@ -221,47 +227,184 @@ def build_v18_laboratory_snapshot(
 
     readonly_probe = _probe_live_mt5_readonly("XAUUSD") if (heartbeat_data is None and probe_mt5_readonly) else None
 
+    # Load risk defaults & persisted restart-safe winter clock policy (inactive by default!)
+    default_risk = DemoRiskConfig()
+    clock_policy_store = WinterClockPolicyAuthorizationStore(storage.root)
+    now_dt = datetime.now(timezone.utc)
+    eff_winter_policy = clock_policy_store.load_effective_policy(now_utc=now_dt)
+
     # Construct authoritative account snapshot ONLY from fresh, connected, valid EA heartbeat!
     authoritative_ea_account = _authoritative_account_from_fresh_heartbeat(
         heartbeat_data,
         heartbeat_fresh=heartbeat_fresh,
     )
-    live_spread_valid = bool(
-        heartbeat_data is not None
-        and heartbeat_fresh
-        and heartbeat_data.get("bid") is not None
-        and heartbeat_data.get("ask") is not None
-        and float(heartbeat_data.get("ask", 0)) >= float(heartbeat_data.get("bid", 0)) > 0
+    fresh_ea_connected = bool(
+        heartbeat_data is not None and heartbeat_fresh and heartbeat_data.get("terminal_connected")
     )
-    live_feed_connected = bool(
-        (heartbeat_data is not None and heartbeat_fresh and heartbeat_data.get("terminal_connected"))
-        or market_info.get("connected", False)
-    )
-    contract_verified = bool(market_info.get("spec") or live_spread_valid)
+    fresh_readonly_connected = bool(readonly_probe is not None and readonly_probe.get("connected"))
+    ro_quote = (readonly_probe.get("quote") or {}) if fresh_readonly_connected and readonly_probe else {}
+    live_bid: float | None = None
+    live_ask: float | None = None
+    if fresh_ea_connected and heartbeat_data is not None:
+        if heartbeat_data.get("bid") is not None and heartbeat_data.get("ask") is not None:
+            live_bid = float(heartbeat_data["bid"])
+            live_ask = float(heartbeat_data["ask"])
+    elif fresh_readonly_connected:
+        if ro_quote.get("bid") is not None and ro_quote.get("ask") is not None:
+            live_bid = float(ro_quote["bid"])
+            live_ask = float(ro_quote["ask"])
 
-    # Evaluate 10-point Clock Integrity Gate honestly: live EA connectivity is separated from legacy
-    # quarantine, while broker_utc_verified & seasonal_dst_verified STAY False until operator approves!
+    live_spread_valid = bool(live_bid is not None and live_ask is not None and live_ask >= live_bid > 0.0)
+    live_spread_price = round(live_ask - live_bid, 5) if live_spread_valid and live_ask is not None and live_bid is not None else None
+    # Phase B4: Distinguish fresh contract metadata availability from per-order spread eligibility!
+    contract_metadata_fresh = bool((fresh_ea_connected or fresh_readonly_connected) and live_spread_valid)
+    spread_within_entry_limit = bool(
+        contract_metadata_fresh
+        and live_spread_price is not None
+        and live_spread_price <= default_risk.max_spread_price
+    )
+
+    # V1.9.2 Phase C1: Strictly distinguish terminal connectivity, heartbeat freshness,
+    # quote freshness, and market-feed continuity! A fresh heartbeat alone NEVER proves quotes are fresh.
+    now_epoch = now_dt.timestamp()
+    raw_q_msc = (
+        heartbeat_data.get("quote_time_msc")
+        if fresh_ea_connected and heartbeat_data is not None
+        else (ro_quote.get("quote_time_msc") if fresh_readonly_connected else None)
+    )
+    quote_shadow_winter_age_sec: float | None = None
+    if raw_q_msc is not None:
+        try:
+            # Read-only shadow winter EET (+7200s) freshness diagnostic only
+            quote_shadow_winter_age_sec = round(now_epoch - ((float(raw_q_msc) / 1000.0) - 7200.0), 3)
+        except Exception:
+            quote_shadow_winter_age_sec = None
+    quote_fresh_shadow_eet = bool(
+        (fresh_ea_connected or fresh_readonly_connected)
+        and quote_shadow_winter_age_sec is not None
+        and -2.0 <= quote_shadow_winter_age_sec <= 10.0
+    )
+    market_likely_closed_or_quote_frozen = bool(
+        (fresh_ea_connected or fresh_readonly_connected) and not quote_fresh_shadow_eet
+    )
+    market_feed_continuous = bool(
+        (fresh_ea_connected or fresh_readonly_connected) and quote_fresh_shadow_eet
+    )
+    # Gate #4 requires fresh live broker contract metadata (never stale market.json or stale heartbeat!)
+    contract_verified = contract_metadata_fresh
+
+    # Resolve fresh Windows Time + NTP evidence (<= 900s max age; fails closed when stale/missing!)
+    windows_clock_payload: dict[str, Any] | None = None
+    windows_evidence_age_sec: float | None = None
+    if run_live_clock_query:
+        windows_clock_payload = capture_fresh_windows_clock_evidence(data_root=storage.root)
+        windows_evidence_age_sec = 0.0
+    else:
+        cached_wc, cached_age = load_fresh_windows_clock_evidence(
+            storage.root,
+            max_age_seconds=eff_winter_policy.max_clock_evidence_age_seconds,
+            now_utc=now_dt,
+        )
+        windows_clock_payload = cached_wc
+        windows_evidence_age_sec = cached_age
+
+    # Evaluate authorized winter-only clock policy ONLY when explicitly activated locally
+    winter_eval: dict[str, Any] | None = None
+    prod_winter_active_ok = False
+    if eff_winter_policy.activated_in_production and raw_q_msc is not None:
+        wc_dict = windows_clock_payload or {}
+        wc_offsets = wc_dict.get("offset_seconds") or []
+        wc_ntp_ok = bool(wc_offsets) and all(abs(float(x)) <= 1.0 for x in wc_offsets)
+        wc_sync_ok = (
+            str(wc_dict.get("service", "")).strip().lower() == "running"
+            and "cmos" not in str(wc_dict.get("source") or "").lower()
+            and bool(wc_dict.get("source"))
+            and not str(wc_dict.get("leap") or "").startswith("3")
+            and wc_ntp_ok
+        )
+        winter_eval = evaluate_winter_only_bounded_policy(
+            raw_broker_epoch_seconds=float(raw_q_msc) / 1000.0,
+            broker_server=str((heartbeat_data or {}).get("broker_server") or ""),
+            local_receipt_utc=now_dt,
+            windows_time_synchronized=wc_sync_ok,
+            ntp_offsets_within_1s=wc_ntp_ok,
+            account_fingerprint=(heartbeat_data or {}).get("account_fingerprint"),
+            terminal_identity=(heartbeat_data or {}).get("terminal_identity"),
+            feed_connected=fresh_ea_connected,
+            receipt_monotonic_ns=time.monotonic_ns(),
+            windows_sync_evidence_age_seconds=windows_evidence_age_sec,
+            ntp_evidence_age_seconds=windows_evidence_age_sec,
+            policy=eff_winter_policy,
+        )
+        prod_winter_active_ok = bool(winter_eval.get("permitted_for_forward_use"))
+
+    # Evaluate 10-point Clock Integrity Gate honestly:
+    # - When winter policy is NOT activated OR fails any constraint -> stays strictly fail-closed!
+    # - When authorized winter policy IS active & valid -> clears forward winter scope while preserving
+    #   summer_utc_plus_3_empirically_verified=False and keeping all 2,721 historical samples untouched!
     clock_gate = ClockIntegrityGate().evaluate(
+        windows_clock=windows_clock_payload if windows_clock_payload is not None else {},
         quarantined_samples_count=obs_info["quarantined_samples_total"],
-        observed_lead_seconds=obs_info["observed_median_lead_seconds"],
-        broker_utc_verified=False,
+        observed_lead_seconds=(
+            round(max(0.0, -float(winter_eval["quote_age_seconds"])), 3)
+            if prod_winter_active_ok and winter_eval is not None and winter_eval.get("quote_age_seconds") is not None
+            else obs_info["observed_median_lead_seconds"]
+        ),
+        quote_age_seconds=(
+            max(0.0, float(winter_eval["quote_age_seconds"]))
+            if prod_winter_active_ok and winter_eval is not None and winter_eval.get("quote_age_seconds") is not None
+            else None
+        ),
+        broker_utc_verified=prod_winter_active_ok,
         seasonal_dst_verified=False,
-        feed_connected=live_feed_connected,
-        spread_valid=live_spread_valid,
-        contract_spec_verified=contract_verified,
-        completed_bars_aligned=False,
-        run_live_windows_query=run_live_clock_query,
+        forward_only_winter_policy_active=prod_winter_active_ok,
+        approved_seasonal_scope=(
+            f"winter_eet_utc_plus_2_bounded_until_{eff_winter_policy.hard_expires_at_utc}"
+            if prod_winter_active_ok
+            else "none_unverified"
+        ),
+        summer_utc_plus_3_empirically_verified=False,
+        active_policy_id=eff_winter_policy.policy_id if eff_winter_policy.activated_in_production else None,
+        active_policy_hard_expires_at_utc=(
+            eff_winter_policy.hard_expires_at_utc if eff_winter_policy.activated_in_production else None
+        ),
+        feed_connected=market_feed_continuous,
+        spread_valid=spread_within_entry_limit,
+        contract_spec_verified=contract_metadata_fresh,
+        completed_bars_aligned=prod_winter_active_ok,
+        run_live_windows_query=False,
+        run_live_ntp_compare=False,
     )
     clock_gate["live_ea_feed"] = {
-        "connected": bool(heartbeat_data is not None and heartbeat_fresh and heartbeat_data.get("terminal_connected")),
+        "connected": bool(fresh_ea_connected),
+        "terminal_connected": bool(fresh_ea_connected),
         "heartbeat_fresh": heartbeat_fresh,
         "heartbeat_age_seconds": heartbeat_age_sec,
+        "contract_metadata_fresh": contract_metadata_fresh,
         "live_spread_points": heartbeat_data.get("spread_points") if heartbeat_data else None,
+        "live_spread_price": live_spread_price,
+        "max_permitted_spread_price": default_risk.max_spread_price,
+        "spread_within_entry_limit": spread_within_entry_limit,
+        "quote_fresh": bool(prod_winter_active_ok),
+        "quote_fresh_under_shadow_winter_eet": quote_fresh_shadow_eet,
+        "quote_shadow_winter_age_seconds": quote_shadow_winter_age_sec,
+        "market_feed_continuous": market_feed_continuous,
+        "market_likely_closed_or_quote_frozen": market_likely_closed_or_quote_frozen,
         "raw_broker_quote_time_msc": heartbeat_data.get("quote_time_msc") if heartbeat_data else None,
         "raw_broker_quote_time_iso": heartbeat_data.get("quote_time_utc") if heartbeat_data else None,
+        "normalized_quote_utc": (
+            winter_eval.get("candidate_normalized_utc") if prod_winter_active_ok and winter_eval else None
+        ),
         "ea_quote_time_utc_is_server_wall_clock_not_utc": bool(heartbeat_data and heartbeat_data.get("quote_time_utc")),
-        "normalized_utc_active": False,
+        "normalized_utc_active": bool(prod_winter_active_ok),
+        "policy_id": eff_winter_policy.policy_id if eff_winter_policy.activated_in_production else None,
+        "policy_hard_expires_at_utc": (
+            eff_winter_policy.hard_expires_at_utc if eff_winter_policy.activated_in_production else None
+        ),
+        "summer_utc_plus_3_empirically_verified": False,
+        "windows_clock_evidence_age_seconds": windows_evidence_age_sec,
     }
+    clock_gate["winter_policy_evaluation"] = winter_eval
     clock_gate["legacy_observation_quarantine"] = {
         "legacy_market_json_connected": bool(market_info.get("connected", False)),
         "legacy_market_json_status": market_info.get("status", "unverified"),
@@ -276,8 +419,7 @@ def build_v18_laboratory_snapshot(
     mq5_path = effective_repo / "mql5" / "ConfluenceAI_ExecutionBridge.mq5"
     ex5_path = effective_repo / "mql5" / "ConfluenceAI_ExecutionBridge.ex5"
 
-    # Load risk defaults & allocation
-    default_risk = DemoRiskConfig()
+    # Load active grants & runtime health
     active_grants = grants.active_grants()
     runtime_health = dual.runtime_health_snapshot()
     mode_str = runtime_health["engine_a"].get("operating_mode", OperatingMode.HISTORICAL_RESEARCH.value)
@@ -300,11 +442,11 @@ def build_v18_laboratory_snapshot(
 
     hb_trade_mode = (
         heartbeat_data.get("account_trade_mode")
-        if heartbeat_data
-        else (readonly_probe.get("trade_mode") if readonly_probe else None)
+        if heartbeat_data and heartbeat_fresh
+        else (readonly_probe.get("trade_mode") if readonly_probe else (heartbeat_data.get("account_trade_mode") if heartbeat_data else None))
     )
     hb_connected = (
-        bool(heartbeat_data.get("terminal_connected"))
+        bool(heartbeat_data.get("terminal_connected")) and heartbeat_fresh
         if heartbeat_data
         else (bool(readonly_probe.get("connected")) if readonly_probe else bool(market_info.get("connected")))
     )
@@ -339,10 +481,46 @@ def build_v18_laboratory_snapshot(
         currency=(acct_src.get("currency") if acct_src else None) or "USD",
     ).model_dump()
 
+    # V1.9.2 safety fix: Gate #6 MUST require fresh connected EA position evidence (never hardcoded True!)
+    existing_positions_reconciled = False
+    if (
+        fresh_ea_connected
+        and heartbeat_data is not None
+        and isinstance(heartbeat_data.get("open_positions"), list)
+        and not ea_storage_fail_closed
+        and not ea_uncertain
+        and ownership.new_entries_suspension_reason() is None
+    ):
+        try:
+            raw_open = heartbeat_data.get("open_positions") or []
+            broker_pos_models = [BrokerPositionState(**p) for p in raw_open if isinstance(p, dict)]
+            margin_mode_str = str(heartbeat_data.get("account_margin_mode") or "UNKNOWN")
+            mm_enum = (
+                AccountMarginMode(margin_mode_str)
+                if margin_mode_str in AccountMarginMode._value2member_map_
+                else AccountMarginMode.UNKNOWN
+            )
+            netting_blocked, _ = ownership.check_netting_collision(
+                symbol=str(heartbeat_data.get("symbol") or "XAUUSD"),
+                margin_mode=mm_enum,
+                broker_positions=broker_pos_models,
+                ai_magic_number=180001,
+            )
+            broker_tickets = {p.position_ticket for p in broker_pos_models}
+            tracked_open_ai = [
+                p for p in ownership.list_positions(only_open=True) if p.ownership == "AI_OWNED"
+            ]
+            tracked_matches_broker = all(p.position_ticket in broker_tickets for p in tracked_open_ai)
+            existing_positions_reconciled = (not netting_blocked) and tracked_matches_broker
+        except Exception:
+            existing_positions_reconciled = False
+
     ea_exec_enabled = bool(heartbeat_data.get("expert_trade_allowed")) if heartbeat_data else False
     grant_issuable = bool(
         authoritative_ea_account is not None
         and authoritative_ea_account.is_authoritatively_demo
+        and contract_verified
+        and existing_positions_reconciled
         and bool(clock_gate["gate_passed"])
         and ex5_path.is_file()
         and heartbeat_fresh
@@ -358,7 +536,7 @@ def build_v18_laboratory_snapshot(
         clock_report=clock_gate,
         contract_verified=contract_verified,
         risk_checks_passed=True,
-        existing_positions_reconciled=True,
+        existing_positions_reconciled=existing_positions_reconciled,
         unresolved_execution_intents=unresolved_intents + (1 if ea_uncertain else 0),
         emergency_stop_verified_offline=True,
         grant_issuable=grant_issuable,
@@ -377,7 +555,7 @@ def build_v18_laboratory_snapshot(
     )
 
     return {
-        "version": "1.9.1",
+        "version": "1.9.2",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
@@ -385,7 +563,11 @@ def build_v18_laboratory_snapshot(
         "demo_execution_currently_active": len(active_grants) > 0 and op_mode is OperatingMode.MT5_DEMO,
         "account": {
             "connected": hb_connected,
-            "source": "mt5_ea_heartbeat" if heartbeat_data else (readonly_probe["source"] if readonly_probe else "disconnected"),
+            "source": (
+                "mt5_ea_heartbeat"
+                if (heartbeat_data and heartbeat_fresh)
+                else ("mt5_ea_heartbeat_stale" if heartbeat_data else (readonly_probe["source"] if readonly_probe else "disconnected"))
+            ),
             "trade_mode": hb_trade_mode or "DISCONNECTED",
             "masked_login": acct_src.get("masked_login") if acct_src else None,
             "broker_server": acct_src.get("broker_server") if acct_src else None,

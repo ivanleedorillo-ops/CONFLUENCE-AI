@@ -30,6 +30,11 @@ from agents.process_lock import WorkerLockManager
 from agents.worker import BackgroundResearchWorker
 from engine.execution.account import AccountIdentityMonitor, AccountMarginMode, AccountTradeMode, MT5AccountSnapshot
 from engine.execution.bridge_protocol import LocalBridgeFilesystem
+from engine.execution.clock_normalizer import (
+    WinterClockPolicyAuthorizationStore,
+    evaluate_winter_only_bounded_policy,
+    load_fresh_windows_clock_evidence,
+)
 from engine.execution.dual_engine import DualEngineCoordinator
 from engine.execution.grants import DemoSessionGrantStore
 from engine.execution.intervention import BrokerPositionState, PositionOwnershipRegistry
@@ -113,6 +118,9 @@ def run_engine_a_process(
     last_account_mode: str = "DISCONNECTED"
     last_mtf_alignment: str = "unavailable"
     stop_reason = "completed_max_ticks"
+    clock_policy_store = WinterClockPolicyAuthorizationStore(storage.root)
+    normalized_ticks_permitted = 0
+    normalized_ticks_rejected = 0
 
     try:
         while not stop_flag.triggered:
@@ -194,6 +202,62 @@ def run_engine_a_process(
                 mtf = analyze_multi_timeframe_xauusd(frames)
                 last_mtf_alignment = mtf["multi_timeframe_alignment"]
 
+            # Evaluate authorized forward-only winter clock policy on live EA tick (read-only; fails closed!)
+            clock_norm_status: dict[str, Any] = {
+                "policy_active": False,
+                "permitted_for_forward_use": False,
+                "normalized_quote_utc": None,
+                "raw_broker_quote_time_msc": None,
+                "summer_utc_plus_3_empirically_verified": False,
+                "blockers": [],
+            }
+            if bridge_root is not None and snap is not None:
+                now_dt = datetime.now(timezone.utc)
+                eff_pol = clock_policy_store.load_effective_policy(now_utc=now_dt)
+                if eff_pol.activated_in_production and hb is not None and hb.quote_time_msc is not None:
+                    wc_ev, wc_age = load_fresh_windows_clock_evidence(
+                        storage.root,
+                        max_age_seconds=eff_pol.max_clock_evidence_age_seconds,
+                        now_utc=now_dt,
+                    )
+                    wc_offs = (wc_ev or {}).get("offset_seconds") or []
+                    wc_ntp_ok = bool(wc_offs) and all(abs(float(x)) <= 1.0 for x in wc_offs)
+                    wc_sync_ok = (
+                        str((wc_ev or {}).get("service", "")).strip().lower() == "running"
+                        and "cmos" not in str((wc_ev or {}).get("source") or "").lower()
+                        and bool((wc_ev or {}).get("source"))
+                        and not str((wc_ev or {}).get("leap") or "").startswith("3")
+                        and wc_ntp_ok
+                    )
+                    ev = evaluate_winter_only_bounded_policy(
+                        raw_broker_epoch_seconds=float(hb.quote_time_msc) / 1000.0,
+                        broker_server=hb.broker_server,
+                        local_receipt_utc=now_dt,
+                        windows_time_synchronized=wc_sync_ok,
+                        ntp_offsets_within_1s=wc_ntp_ok,
+                        account_fingerprint=hb.account_fingerprint,
+                        terminal_identity=hb.terminal_identity,
+                        feed_connected=hb.terminal_connected,
+                        receipt_monotonic_ns=time.monotonic_ns(),
+                        windows_sync_evidence_age_seconds=wc_age,
+                        ntp_evidence_age_seconds=wc_age,
+                        policy=eff_pol,
+                    )
+                    clock_norm_status = {
+                        "policy_active": True,
+                        "policy_id": eff_pol.policy_id,
+                        "permitted_for_forward_use": bool(ev["permitted_for_forward_use"]),
+                        "normalized_quote_utc": ev["candidate_normalized_utc"] if ev["permitted_for_forward_use"] else None,
+                        "raw_broker_quote_time_msc": hb.quote_time_msc,
+                        "quote_age_seconds": ev["quote_age_seconds"],
+                        "summer_utc_plus_3_empirically_verified": False,
+                        "blockers": list(ev["blockers"]),
+                    }
+                    if ev["permitted_for_forward_use"]:
+                        normalized_ticks_permitted += 1
+                    else:
+                        normalized_ticks_rejected += 1
+
             checkpoint = {
                 "engine": "engine_a",
                 "pid": os.getpid(),
@@ -206,6 +270,9 @@ def run_engine_a_process(
                 "interventions_detected_total": interventions_detected_total,
                 "account_switches_detected": account_switches_detected,
                 "mtf_alignment": last_mtf_alignment,
+                "clock_normalization": clock_norm_status,
+                "normalized_ticks_permitted": normalized_ticks_permitted,
+                "normalized_ticks_rejected": normalized_ticks_rejected,
                 "broker_orders_submitted": 0,
             }
             storage.atomic_write_json(Path("checkpoints/engine_a_checkpoint.json"), checkpoint, overwrite=True)

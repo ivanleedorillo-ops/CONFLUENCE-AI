@@ -69,6 +69,7 @@ class PostTradeAgentBrief(BaseModel):
     realized_r: float | None
     exit_reason: str
     manual_intervention: bool
+    infrastructure_test_trade: bool = False
     failure_category: str | None
     failure_basis: str | None
     evidence_quality: str
@@ -83,7 +84,7 @@ def build_sanitized_post_trade_brief(entry: TradeJournalEntry) -> PostTradeAgent
         raise ValueError("Cannot build post-trade review brief for an unclosed trade.")
     ae = entry.after_exit
     dp = entry.during_position
-    costs = abs(ae.spread_cost_cash) + abs(ae.commission_cash) + abs(ae.swap_financing_cash)
+    costs = abs(ae.spread_cost_cash) + abs(ae.commission_cash) + abs(ae.swap_financing_cash) + abs(ae.broker_fee_cash or 0.0)
     return PostTradeAgentBrief(
         journal_id=entry.journal_id,
         symbol=entry.symbol,
@@ -100,6 +101,7 @@ def build_sanitized_post_trade_brief(entry: TradeJournalEntry) -> PostTradeAgent
         realized_r=ae.realized_r_multiple,
         exit_reason=ae.exit_reason.value,
         manual_intervention=ae.manual_intervention_status,
+        infrastructure_test_trade=ae.infrastructure_test_trade,
         failure_category=ae.failure_category.value if ae.failure_category else None,
         failure_basis=ae.failure_classification_basis,
         evidence_quality=ae.evidence_quality,
@@ -161,17 +163,23 @@ def run_deterministic_five_agent_post_trade_review(
             "summary": (
                 f"Strategy {brief.strategy_version} recorded exit_reason={brief.exit_reason}. "
                 + (
-                    "Manual human takeover detected — excluded from pure strategy rule evaluation."
-                    if brief.manual_intervention
+                    "Infrastructure smoke-test trade — excluded from autonomous strategy performance and promotion."
+                    if brief.infrastructure_test_trade
                     else (
-                        "Eligible to open bounded historical comparison proposal."
-                        if proposal_gate["allowed"]
-                        else proposal_gate["reason"]
+                        "Manual human takeover detected — excluded from pure strategy rule evaluation."
+                        if brief.manual_intervention
+                        else (
+                            "Eligible to open bounded historical comparison proposal."
+                            if proposal_gate["allowed"]
+                            else proposal_gate["reason"]
+                        )
                     )
                 )
             ),
             "can_auto_promote": False,
-            "proposal_eligible": bool(proposal_gate["allowed"] and not brief.manual_intervention),
+            "proposal_eligible": bool(
+                proposal_gate["allowed"] and not brief.manual_intervention and not brief.infrastructure_test_trade
+            ),
             "evidence_refs": [f"journal:{brief.journal_id}"],
         },
         "risk_analyst": {

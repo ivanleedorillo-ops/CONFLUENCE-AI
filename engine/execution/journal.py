@@ -72,8 +72,11 @@ class DuringPositionRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     position_ticket: int | None = None
+    position_identifier: int | None = None
+    deal_position_id: int | None = None
     order_ticket: int | None = None
     deal_ticket: int | None = None
+    entry_timestamp_utc: str | None = None
     actual_execution_price: float | None = None
     executed_volume: float | None = None
     slippage_price: float | None = None
@@ -81,6 +84,7 @@ class DuringPositionRecord(BaseModel):
     protective_stop_status: str = "active"
     connectivity_interruptions: list[str] = Field(default_factory=list)
     manual_modifications: list[dict[str, Any]] = Field(default_factory=list)
+    execution_anomalies: list[str] = Field(default_factory=list)
     operational_warnings: list[str] = Field(default_factory=list)
     mfe_cash: float | None = None
     mae_cash: float | None = None
@@ -95,17 +99,22 @@ class AfterExitRecord(BaseModel):
     net_realized_pnl: float
     spread_cost_cash: float = 0.0
     commission_cash: float = 0.0
+    broker_fee_cash: float | None = None
     swap_financing_cash: float = 0.0
+    commission_available: bool = True
+    swap_available: bool = True
     holding_duration_seconds: float = Field(ge=0.0)
     realized_r_multiple: float | None = None
     exit_reason: ExitOutcomeClass
     manual_intervention_status: bool = False
+    infrastructure_test_trade: bool = False
     actual_vs_planned_entry_delta: float | None = None
     actual_vs_planned_risk_ratio: float | None = None
     evidence_quality: Literal["verified_observed", "partial_coverage", "quarantined", "synthetic_mock"] = "verified_observed"
     failure_category: TradeFailureCategory | None = None
     failure_classification_basis: ClassificationBasis | None = None
     review_findings: list[str] = Field(default_factory=list)
+    strategy_observations: list[str] = Field(default_factory=list)
     closed_at_utc: str
 
 
@@ -223,6 +232,7 @@ class AntiOverreactionPolicy:
             if e.status == "closed"
             and e.after_exit is not None
             and not e.after_exit.manual_intervention_status
+            and not e.after_exit.infrastructure_test_trade
             and e.after_exit.evidence_quality == "verified_observed"
         ]
         if len(pure_ai_observed) < cls.MIN_TRADES_FOR_HYPOTHESIS:
@@ -285,9 +295,16 @@ class TradeJournalStore:
         journal_id: str,
         *,
         position_ticket: int | None = None,
+        position_identifier: int | None = None,
+        deal_position_id: int | None = None,
+        order_ticket: int | None = None,
+        deal_ticket: int | None = None,
+        entry_timestamp_utc: str | None = None,
         actual_execution_price: float | None = None,
         executed_volume: float | None = None,
+        protective_stop_status: str | None = None,
         manual_modification: dict[str, Any] | None = None,
+        execution_anomaly: str | None = None,
         warning: str | None = None,
         mfe_cash: float | None = None,
         mae_cash: float | None = None,
@@ -299,14 +316,28 @@ class TradeJournalStore:
         dp = current.during_position.model_copy(deep=True)
         if position_ticket is not None:
             dp.position_ticket = position_ticket
+        if position_identifier is not None:
+            dp.position_identifier = position_identifier
+        if deal_position_id is not None:
+            dp.deal_position_id = deal_position_id
+        if order_ticket is not None:
+            dp.order_ticket = order_ticket
+        if deal_ticket is not None:
+            dp.deal_ticket = deal_ticket
+        if entry_timestamp_utc is not None:
+            dp.entry_timestamp_utc = entry_timestamp_utc
         if actual_execution_price is not None:
             dp.actual_execution_price = actual_execution_price
             direction = 1.0 if current.before_entry.intended_direction == "BUY" else -1.0
             dp.slippage_price = round(direction * (actual_execution_price - current.before_entry.planned_entry), 5)
         if executed_volume is not None:
             dp.executed_volume = executed_volume
+        if protective_stop_status is not None:
+            dp.protective_stop_status = protective_stop_status
         if manual_modification is not None:
             dp.manual_modifications.append(manual_modification)
+        if execution_anomaly:
+            dp.execution_anomalies.append(execution_anomaly)
         if warning:
             dp.operational_warnings.append(warning)
         if mfe_cash is not None:
@@ -333,11 +364,14 @@ class TradeJournalStore:
         gross_realized_pnl: float,
         net_realized_pnl: float,
         spread_cost_cash: float = 0.0,
-        commission_cash: float = 0.0,
-        swap_financing_cash: float = 0.0,
+        commission_cash: float | None = 0.0,
+        broker_fee_cash: float | None = None,
+        swap_financing_cash: float | None = 0.0,
         holding_duration_seconds: float = 0.0,
         exit_reason: ExitOutcomeClass,
         manual_intervention_status: bool = False,
+        infrastructure_test_trade: bool = False,
+        strategy_observations: list[str] | None = None,
         evidence_quality: Literal["verified_observed", "partial_coverage", "quarantined", "synthetic_mock"] = "verified_observed",
         clock_integrity_ok: bool = True,
         data_quality_ok: bool = True,
@@ -371,7 +405,8 @@ class TradeJournalStore:
             infrastructure_fault=infrastructure_fault,
         )
 
-        # Memory eligibility rules: require observed verified evidence, clean clock, non-synthetic, non-manual override
+        # Memory eligibility rules: require observed verified evidence, clean clock, non-synthetic,
+        # non-manual override, and non-infrastructure smoke-test trades!
         ineligible_reasons: list[str] = []
         if evidence_quality != "verified_observed":
             ineligible_reasons.append(f"evidence_quality={evidence_quality}")
@@ -379,6 +414,8 @@ class TradeJournalStore:
             ineligible_reasons.append("clock_unverified")
         if manual_intervention_status:
             ineligible_reasons.append("manual_intervention_override_separated_from_strategy_evidence")
+        if infrastructure_test_trade:
+            ineligible_reasons.append("infrastructure_test_trade_excluded_from_strategy_performance")
         if current.record_class is not ExecutionRecordClass.NATIVE_DEMO_FILL:
             ineligible_reasons.append(f"non_native_record_class={current.record_class.value}")
 
@@ -387,18 +424,23 @@ class TradeJournalStore:
             gross_realized_pnl=round(gross_realized_pnl, 2),
             net_realized_pnl=round(net_realized_pnl, 2),
             spread_cost_cash=round(spread_cost_cash, 2),
-            commission_cash=round(commission_cash, 2),
-            swap_financing_cash=round(swap_financing_cash, 2),
+            commission_cash=round(float(commission_cash), 2) if commission_cash is not None else 0.0,
+            broker_fee_cash=round(float(broker_fee_cash), 2) if broker_fee_cash is not None else None,
+            swap_financing_cash=round(float(swap_financing_cash), 2) if swap_financing_cash is not None else 0.0,
+            commission_available=commission_cash is not None,
+            swap_available=swap_financing_cash is not None,
             holding_duration_seconds=max(0.0, float(holding_duration_seconds)),
             realized_r_multiple=realized_r,
             exit_reason=exit_reason,
             manual_intervention_status=manual_intervention_status,
+            infrastructure_test_trade=infrastructure_test_trade,
             actual_vs_planned_entry_delta=entry_delta,
             actual_vs_planned_risk_ratio=round(abs(net_realized_pnl) / planned_risk, 4) if (net_realized_pnl < 0 and planned_risk > 0) else None,
             evidence_quality=evidence_quality,
             failure_category=fail_cat,
             failure_classification_basis=fail_basis,
             review_findings=findings,
+            strategy_observations=list(strategy_observations or []),
             closed_at_utc=datetime.now(timezone.utc).isoformat(),
         )
         updated = current.model_copy(
@@ -436,6 +478,7 @@ class TradeJournalStore:
         buckets: dict[str, list[TradeJournalEntry]] = {
             "native_demo_pure_ai": [],
             "native_demo_manually_modified": [],
+            "native_demo_infrastructure_test": [],
             "paper_simulation": [],
             "shadow_signal": [],
             "historical_simulation": [],
@@ -444,7 +487,9 @@ class TradeJournalStore:
             if e.status != "closed" or e.after_exit is None:
                 continue
             if e.record_class is ExecutionRecordClass.NATIVE_DEMO_FILL:
-                if e.after_exit.manual_intervention_status:
+                if e.after_exit.infrastructure_test_trade:
+                    buckets["native_demo_infrastructure_test"].append(e)
+                elif e.after_exit.manual_intervention_status:
                     buckets["native_demo_manually_modified"].append(e)
                 else:
                     buckets["native_demo_pure_ai"].append(e)

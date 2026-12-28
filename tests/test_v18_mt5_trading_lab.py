@@ -410,7 +410,9 @@ def test_risk_sizing_across_balances_never_rounds_up_to_min_lot():
     assert dec_small.approved is False
     assert dec_small.decision_code == "NO_TRADE_INSUFFICIENT_RISK_BUDGET"
 
-    # $10,000 account -> $50 budget -> 0.21 lots (floored from 50 / 237 = 0.2109...)
+    # $10,000 account -> $50 budget -> 0.23 lots (exact non-double-counted loss/lot:
+    # BUY entry ask 2650.20 + $0.05 slip = 2650.25 -> SL exit bid 2648.25 - $0.05 slip = 2648.20
+    # => $2.05 * $100 = $205 price loss (spread already in ask-SL) + $7 comm = $212/lot; 50 / 212 = 0.2358 -> 0.23)
     acct_10k = _make_demo_account(equity=10000.0, free_margin=9500.0)
     ledger_10k = SessionRiskLedger(daily_anchor_equity=10000.0, weekly_anchor_equity=10000.0, session_peak_equity=10000.0)
     dec_10k = evaluate_demo_entry_risk(
@@ -424,7 +426,8 @@ def test_risk_sizing_across_balances_never_rounds_up_to_min_lot():
         stop_loss=2648.25,
     )
     assert dec_10k.approved is True
-    assert dec_10k.approved_volume == 0.21
+    assert dec_10k.approved_volume == 0.23
+    assert dec_10k.estimated_loss_per_lot == 212.0
     assert dec_10k.planned_cash_risk <= 50.0
     assert dec_10k.cost_adjusted_breakeven_price > dec_10k.entry_breakeven_price
 

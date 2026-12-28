@@ -198,6 +198,63 @@ class DualEngineCoordinator:
         }
 
 
+SMOKE_TEST_CLEANUP_PROTOCOL: tuple[dict[str, Any], ...] = (
+    {
+        "step": 1,
+        "id": "halt_new_entries_first",
+        "title": "Halt All New Entries First",
+        "detail": (
+            "Trigger Emergency Stop, revoke active demo grants (grants.active_count == 0), disable MT5 Algo Trading, "
+            "and set InpExecutionEnabled = false before touching open exposure. Emergency Stop does NOT auto-close open positions."
+        ),
+    },
+    {
+        "step": 2,
+        "id": "reconcile_positions_orders_and_deals",
+        "title": "Reconcile Open Positions, Pending Orders & Deals",
+        "detail": (
+            "Inspect MT5 Trade/History tabs and CONFLUENCE AI #positions to verify exact position_ticket, "
+            "position_identifier, order_ticket, deal_ticket, deal_position_id, and pending orders."
+        ),
+    },
+    {
+        "step": 3,
+        "id": "close_remaining_test_exposure",
+        "title": "Close Remaining Test Exposure",
+        "detail": (
+            "Close any remaining open 0.01-lot smoke-test position and cancel any stray pending order inside MT5, "
+            "confirming the exit deal in MT5 History."
+        ),
+    },
+    {
+        "step": 4,
+        "id": "verify_zero_exposure_and_zero_unresolved_intents",
+        "title": "Verify Zero Remaining Broker Exposure & Intents",
+        "detail": (
+            "Confirm 0 open positions, 0 pending orders, 0 active grants, and 0 unresolved execution intents "
+            "in both MT5 and /api/v18/status."
+        ),
+    },
+    {
+        "step": 5,
+        "id": "verify_post_trade_feedback_isolation",
+        "title": "Verify Post-Trade Feedback Isolation",
+        "detail": (
+            "Confirm the closed smoke-test trade carries infrastructure_test_trade=true, memory_eligible=false, "
+            "routes strictly to native_demo_infrastructure_test, and leaves native_demo_pure_ai.trade_count == 0."
+        ),
+    },
+    {
+        "step": 6,
+        "id": "clear_emergency_stop_after_verification",
+        "title": "Clear Emergency Stop Only After Full Reconciliation",
+        "detail": (
+            "Clear emergency stop back to non-executing MT5_OBSERVATION / HISTORICAL_RESEARCH only after steps 1-5 pass."
+        ),
+    },
+)
+
+
 def evaluate_phase18_demo_readiness(
     *,
     account: MT5AccountSnapshot | None,
@@ -220,12 +277,17 @@ def evaluate_phase18_demo_readiness(
     """Evaluate all 10 Phase 18 activation gates from authoritative runtime evidence (fail-closed)."""
     eval_iso = datetime.now(timezone.utc).isoformat()
     account_demo_ok = bool(account is not None and account.is_authoritatively_demo)
+    fresh_broker_evidence_ok = bool(heartbeat_fresh or (account is not None and account.connected))
+    contract_fresh_ok = bool(contract_verified and fresh_broker_evidence_ok)
+    positions_reconciled_fresh_ok = bool(existing_positions_reconciled and fresh_broker_evidence_ok)
     clock_ok = bool(clock_report.get("gate_passed", False))
     intents_clear = int(unresolved_execution_intents) == 0 and not storage_fail_closed
     grant_ready = bool(
         grant_issuable
         and ea_compiled_ex5_exists
         and account_demo_ok
+        and contract_fresh_ok
+        and positions_reconciled_fresh_ok
         and clock_ok
         and intents_clear
         and not emergency_stop_active
@@ -235,9 +297,9 @@ def evaluate_phase18_demo_readiness(
         "1_account_authoritatively_demo": account_demo_ok,
         "2_gateway_isolated_from_real_accounts": True,
         "3_clock_and_market_data_verified": clock_ok,
-        "4_broker_contract_info_verified": bool(contract_verified),
+        "4_broker_contract_info_verified": contract_fresh_ok,
         "5_deterministic_risk_checks_pass": bool(risk_checks_passed),
-        "6_existing_positions_reconciled": bool(existing_positions_reconciled),
+        "6_existing_positions_reconciled": positions_reconciled_fresh_ok,
         "7_no_unresolved_execution_intent": intents_clear,
         "8_emergency_stop_verified_offline": bool(emergency_stop_verified_offline and not emergency_stop_active),
         "9_valid_session_grant_issuable": grant_ready,
@@ -291,33 +353,49 @@ def evaluate_phase18_demo_readiness(
             "id": "4_broker_contract_info_verified",
             "human_name": "Broker Contract & Spread Metadata Verified",
             "status": "pass" if checks["4_broker_contract_info_verified"] else "blocked",
-            "evidence_source": "Live XAUUSD symbol_info & EA heartbeat",
+            "evidence_source": "Live XAUUSD symbol_info & fresh EA heartbeat" if fresh_broker_evidence_ok else "stale_or_disconnected",
             "last_verified_utc": last_heartbeat_utc or eval_iso,
-            "failure_reason": None if checks["4_broker_contract_info_verified"] else "Broker contract specs or live spread metadata unavailable.",
-            "required_next_action": None if checks["4_broker_contract_info_verified"] else "Refresh MT5 XAUUSD contract metadata.",
-            "technical_details": "Verifies digits, point, contract_size, tick_size, tick_value, volume_min/max/step, stops_level, and live spread.",
+            "failure_reason": (
+                None
+                if checks["4_broker_contract_info_verified"]
+                else (
+                    "Fresh live broker contract & spread evidence required; stale or cached metadata cannot pass Gate #4."
+                    if not fresh_broker_evidence_ok
+                    else "Broker contract specs or live spread metadata unavailable."
+                )
+            ),
+            "required_next_action": None if checks["4_broker_contract_info_verified"] else "Connect live MT5 demo terminal with fresh EA heartbeat to refresh XAUUSD contract metadata.",
+            "technical_details": f"fresh_broker_evidence={fresh_broker_evidence_ok}, contract_verified={contract_verified}. Verifies digits, point, contract_size, tick_size, tick_value, volume_min/max/step, stops_level, and live spread.",
         },
         {
             "gate_number": 5,
             "id": "5_deterministic_risk_checks_pass",
-            "human_name": "Deterministic Risk Engine Ready",
+            "human_name": "Deterministic Risk Engine Operational (Per-Order Approval Separate)",
             "status": "pass" if checks["5_deterministic_risk_checks_pass"] else "blocked",
             "evidence_source": "engine/execution/risk_gate.py",
             "last_verified_utc": eval_iso,
             "failure_reason": None if checks["5_deterministic_risk_checks_pass"] else "Deterministic risk configuration or limits check failed.",
-            "required_next_action": None if checks["5_deterministic_risk_checks_pass"] else "Verify allocation cap, <=1% risk ceiling, and stop-loss requirements.",
-            "technical_details": "Strict volume-step flooring (never rounds up to volume_min), allocation cap independent of broker balance, mandatory protective SL.",
+            "required_next_action": None if checks["5_deterministic_risk_checks_pass"] else "Verify allocation cap, <=1% risk ceiling, unknown-cost buffers, and stop-loss requirements.",
+            "technical_details": "Risk engine is available and enforces strict volume-step flooring, allocation cap, fail-closed unknown execution costs, and mandatory SL. Passing Gate #5 indicates engine availability only—NOT approval of any specific executable order.",
         },
         {
             "gate_number": 6,
             "id": "6_existing_positions_reconciled",
             "human_name": "Existing Broker Positions Reconciled",
             "status": "pass" if checks["6_existing_positions_reconciled"] else "blocked",
-            "evidence_source": "PositionOwnershipRegistry + live EA heartbeat",
+            "evidence_source": "PositionOwnershipRegistry + fresh EA heartbeat" if fresh_broker_evidence_ok else "stale_or_disconnected",
             "last_verified_utc": last_heartbeat_utc or eval_iso,
-            "failure_reason": None if checks["6_existing_positions_reconciled"] else "Unreconciled open positions or netting collision detected.",
-            "required_next_action": None if checks["6_existing_positions_reconciled"] else "Reconcile open positions in Positions & Orders before requesting execution.",
-            "technical_details": "Human intervention always overrides AI; unmanaged manual positions are never modified.",
+            "failure_reason": (
+                None
+                if checks["6_existing_positions_reconciled"]
+                else (
+                    "Fresh live broker position evidence required; disconnected or stale state cannot pass Gate #6."
+                    if not fresh_broker_evidence_ok
+                    else "Unreconciled open positions, manual-override suspension, or netting collision detected."
+                )
+            ),
+            "required_next_action": None if checks["6_existing_positions_reconciled"] else "Connect live MT5 terminal with fresh EA heartbeat and reconcile open positions in Positions & Orders.",
+            "technical_details": f"fresh_broker_evidence={fresh_broker_evidence_ok}, positions_reconciled={existing_positions_reconciled}. Human intervention always overrides AI; unmanaged manual positions are never modified.",
         },
         {
             "gate_number": 7,

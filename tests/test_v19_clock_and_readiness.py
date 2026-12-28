@@ -154,7 +154,7 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
         "expert_trade_allowed": False,
         "account_trade_mode": "DEMO",
         "account_margin_mode": "RETAIL_HEDGING",
-        "masked_login": "******8663",
+        "masked_login": "******0000",
         "account_fingerprint": "e" * 64,
         "broker_server": "MetaQuotes-Demo",
         "terminal_identity": "C:\\MT5_Demo",
@@ -182,7 +182,9 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
     (bridge_root / "state" / "heartbeat.json").write_text(json.dumps(fresh_hb), encoding="utf-8")
 
     snap = build_v18_laboratory_snapshot(storage, repo_root=mock_repo, bridge_root=bridge_root)
-    assert snap["version"] == "1.9.1"
+    assert snap["version"] == "1.9.2"
+    assert snap["account"]["connected"] is True
+    assert snap["account"]["source"] == "mt5_ea_heartbeat"
     # Gate #1 MUST pass with fresh authoritative DEMO EA heartbeat!
     assert snap["phase18_readiness"]["checks"]["1_account_authoritatively_demo"] is True
     # Gate #3 (Clock) & Gate #9 (Grant Eligible) MUST stay blocked!
@@ -197,12 +199,23 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
     assert snap["clock_integrity"]["live_ea_feed"]["normalized_utc_active"] is False
     assert snap["clock_integrity"]["live_ea_feed"]["ea_quote_time_utc_is_server_wall_clock_not_utc"] is True
 
-    # Stale heartbeat (>15s old) MUST fail closed on Gate #1!
+    # Stale heartbeat (>15s old) MUST fail closed on Gate #1, Gate #4, Gate #6, Gate #10 AND report account.connected=False!
+    # Even if stale cached forward/market.json contains a legacy spec, Gate #4 MUST stay blocked!
+    (tmp_path / "data" / "forward").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "data" / "forward" / "market.json").write_text(
+        json.dumps({"connected": False, "status": "disconnected", "spec": {"symbol": "XAUUSD", "digits": 2}}),
+        encoding="utf-8",
+    )
     stale_hb = dict(fresh_hb, heartbeat_utc=(now - timedelta(seconds=45)).isoformat())
     (bridge_root / "state" / "heartbeat.json").write_text(json.dumps(stale_hb), encoding="utf-8")
     stale_snap = build_v18_laboratory_snapshot(storage, repo_root=mock_repo, bridge_root=bridge_root)
+    assert stale_snap["account"]["connected"] is False
+    assert stale_snap["account"]["source"] == "mt5_ea_heartbeat_stale"
     assert stale_snap["phase18_readiness"]["checks"]["1_account_authoritatively_demo"] is False
+    assert stale_snap["phase18_readiness"]["checks"]["4_broker_contract_info_verified"] is False
+    assert stale_snap["phase18_readiness"]["checks"]["6_existing_positions_reconciled"] is False
     assert stale_snap["phase18_readiness"]["checks"]["9_valid_session_grant_issuable"] is False
+    assert stale_snap["phase18_readiness"]["checks"]["10_operator_mt5_visibility_ready"] is False
 
     # REAL account heartbeat MUST fail closed on Gate #1 & show REAL ACCOUNT — READ ONLY!
     real_hb = dict(fresh_hb, account_trade_mode="REAL")

@@ -147,6 +147,7 @@ class DemoSessionGrantStore:
         max_positions: int = 1,
         max_entries: int = 1,
         ea_boot_id: str = "",
+        require_bound_ea_boot_id: bool = False,
         permitted_actions: list[str] | None = None,
         operator_confirmation_note: str = "Explicit operator demo authorization",
         clock_verified: bool = False,
@@ -170,6 +171,10 @@ class DemoSessionGrantStore:
         if not strategy_approved_for_demo:
             raise DemoGrantError(
                 "Cannot issue demo grant: strategy has not passed required DEMO_CANDIDATE lifecycle validation."
+            )
+        if require_bound_ea_boot_id and not ea_boot_id.strip():
+            raise DemoGrantError(
+                "Cannot issue live demo grant without final verified ea_boot_id (enable EA inputs/permissions first, then bind grant to the resulting ea_boot_id)."
             )
         if duration_seconds < 60 or duration_seconds > 28800:
             raise ValueError("Demo grant duration must be between 60s and 28,800s (8 hours).")

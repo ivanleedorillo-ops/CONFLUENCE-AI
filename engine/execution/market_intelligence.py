@@ -225,8 +225,18 @@ class ClockIntegrityGate:
         completed_bars_aligned: bool = False,
         feed_connected: bool = False,
         run_live_windows_query: bool = False,
+        run_live_ntp_compare: bool = False,
+        forward_only_winter_policy_active: bool = False,
+        approved_seasonal_scope: str | None = None,
+        summer_utc_plus_3_empirically_verified: bool = False,
+        active_policy_id: str | None = None,
+        active_policy_hard_expires_at_utc: str | None = None,
     ) -> dict[str, Any]:
-        wc = windows_clock if windows_clock is not None else (diagnose_windows_clock(compare=False) if run_live_windows_query else {})
+        wc = (
+            windows_clock
+            if windows_clock is not None
+            else (diagnose_windows_clock(compare=run_live_ntp_compare) if run_live_windows_query else {})
+        )
         service_running = str(wc.get("service", "")).strip().lower() == "running"
         source = str(wc.get("source") or "")
         leap = str(wc.get("leap") or "")
@@ -241,13 +251,14 @@ class ClockIntegrityGate:
         )
         lead_acceptable = observed_lead_seconds is not None and abs(observed_lead_seconds) <= 2.0
         quote_fresh = quote_age_seconds is not None and 0.0 <= quote_age_seconds <= max_quote_age_seconds
+        seasonal_scope_satisfied = bool(seasonal_dst_verified or forward_only_winter_policy_active)
 
         checks = {
             "1_windows_time_synchronized": windows_sync_verified,
             "2_independent_ntp_comparison_within_1s": offsets_within_1s,
             "3_broker_timestamp_convention_verified": bool(broker_utc_verified),
             "4_utc_mapping_and_lead_verified": bool(broker_utc_verified and lead_acceptable),
-            "5_seasonal_dst_behavior_verified": bool(seasonal_dst_verified),
+            "5_seasonal_dst_behavior_verified": seasonal_scope_satisfied,
             "6_completed_bar_boundaries_verified": bool(completed_bars_aligned),
             "7_quote_freshness_verified": bool(quote_fresh),
             "8_spread_and_contract_metadata_verified": bool(spread_valid and contract_spec_verified),
@@ -260,16 +271,20 @@ class ClockIntegrityGate:
             blockers.append("WINDOWS_TIME_UNSYNCHRONIZED")
         if not broker_utc_verified or not lead_acceptable:
             blockers.append("BROKER_UTC_MAPPING_UNVERIFIED")
-        if not seasonal_dst_verified:
+        if not seasonal_scope_satisfied:
             blockers.append("SEASONAL_DST_CONVENTION_UNVERIFIED")
-        if quarantined_samples_count > 0:
+        # Historical 2,721 quarantined observations stay permanently isolated & untouched;
+        # they block forward execution whenever NO authorized forward-only policy is active.
+        if quarantined_samples_count > 0 and not forward_only_winter_policy_active:
             blockers.append("FEED_QUARANTINED_HISTORICAL_SAMPLES_UNRESOLVED")
         if not feed_connected or not quote_fresh:
             blockers.append("LIVE_FEED_DISCONNECTED_OR_STALE")
         if not (spread_valid and contract_spec_verified):
             blockers.append("CONTRACT_OR_SPREAD_UNVERIFIED")
 
-        gate_passed = len(blockers) == 0 and all(checks.values())
+        passed_count = sum(1 for v in checks.values() if v)
+        total_checks = len(checks)
+        gate_passed = len(blockers) == 0 and passed_count == total_checks
         eval_iso = datetime.now(timezone.utc).isoformat()
         checks_detailed = [
             {
@@ -314,13 +329,21 @@ class ClockIntegrityGate:
             },
             {
                 "id": "5_seasonal_dst_behavior_verified",
-                "human_name": "Seasonal daylight-saving (DST) transitions verified",
+                "human_name": (
+                    "Approved winter-only seasonal scope active (summer UTC+3 unverified)"
+                    if forward_only_winter_policy_active and not summer_utc_plus_3_empirically_verified
+                    else "Seasonal daylight-saving (DST) transitions verified"
+                ),
                 "status": "pass" if checks["5_seasonal_dst_behavior_verified"] else "blocked",
-                "why_it_matters": "Handles EU March spring-forward gaps and October fall-back ambiguous hours safely.",
-                "evidence_source": "clock_normalizer.py offline EET/EEST rule",
+                "why_it_matters": "Distinguishes approved time-bounded winter UTC+2 operating scope (hard-expiring before EU spring DST) from unverified summer UTC+3 behavior.",
+                "evidence_source": (
+                    f"WinterClockPolicyAuthorizationStore ({active_policy_id}, expires {active_policy_hard_expires_at_utc})"
+                    if forward_only_winter_policy_active
+                    else "clock_normalizer.py offline EET/EEST rule"
+                ),
                 "last_verified_utc": eval_iso,
                 "failure_reason": None if checks["5_seasonal_dst_behavior_verified"] else "Offline DST normalizer implemented & tested; production activation awaits operator sign-off.",
-                "suggested_action": None if checks["5_seasonal_dst_behavior_verified"] else "Approve EET/EEST seasonal policy activation.",
+                "suggested_action": None if checks["5_seasonal_dst_behavior_verified"] else "Approve bounded winter-only policy activation (or full seasonal verification).",
             },
             {
                 "id": "6_completed_bar_boundaries_verified",
@@ -354,13 +377,13 @@ class ClockIntegrityGate:
             },
             {
                 "id": "9_feed_connected_and_no_stale_gaps",
-                "human_name": "Live market feed connected without stale gaps",
+                "human_name": "Live market feed continuous without frozen/stale quotes",
                 "status": "pass" if checks["9_feed_connected_and_no_stale_gaps"] else "blocked",
-                "why_it_matters": "Confirms continuous terminal and bridge connectivity before allowing live decisions.",
-                "evidence_source": "EA heartbeat & legacy forward/market.json",
+                "why_it_matters": "Distinguishes terminal connectivity and fresh EA heartbeats from actively ticking, non-frozen market quotes before allowing live decisions.",
+                "evidence_source": "EA heartbeat connectivity + quote-freshness continuity check",
                 "last_verified_utc": eval_iso,
-                "failure_reason": None if checks["9_feed_connected_and_no_stale_gaps"] else "Live EA heartbeat or verified forward feed disconnected/stale.",
-                "suggested_action": None if checks["9_feed_connected_and_no_stale_gaps"] else "Attach ConfluenceAI_ExecutionBridge EA to XAUUSD chart in MT5.",
+                "failure_reason": None if checks["9_feed_connected_and_no_stale_gaps"] else "Terminal disconnected, EA heartbeat stale, or market quotes are frozen/stale (e.g., daily rollover break).",
+                "suggested_action": None if checks["9_feed_connected_and_no_stale_gaps"] else "Confirm MT5 is connected with ConfluenceAI_ExecutionBridge attached during an active trading session.",
             },
             {
                 "id": "10_quarantined_samples_preserved_not_silently_released",
@@ -377,12 +400,21 @@ class ClockIntegrityGate:
             "evaluated_at_utc": eval_iso,
             "gate_passed": gate_passed,
             "native_demo_execution_permitted_by_clock_gate": gate_passed,
+            "passed_count": passed_count,
+            "blocked_count": total_checks - passed_count,
+            "total_checks": total_checks,
             "checks": checks,
             "checks_detailed": checks_detailed,
             "blockers": blockers,
             "quarantined_samples_count": int(quarantined_samples_count),
             "observed_lead_seconds": observed_lead_seconds,
             "arbitrary_offset_subtraction_prohibited": True,
+            "forward_only_winter_policy_active": bool(forward_only_winter_policy_active),
+            "approved_seasonal_scope": approved_seasonal_scope
+            or ("full_seasonal_verified" if seasonal_dst_verified else "none_unverified"),
+            "summer_utc_plus_3_empirically_verified": bool(summer_utc_plus_3_empirically_verified),
+            "active_policy_id": active_policy_id,
+            "active_policy_hard_expires_at_utc": active_policy_hard_expires_at_utc,
             "windows_clock_snapshot": wc,
         }
 

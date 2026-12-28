@@ -8,6 +8,7 @@ import json
 import sys
 import uuid
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -279,6 +280,19 @@ def main(argv: list[str] | None = None) -> int:
     v18s.add_argument("--probe-mt5-readonly", action="store_true")
     v18c = sub.add_parser("v18-clock-check", help="Run read-only V1.8 10-point clock-integrity gate check.")
     v18c.add_argument("--live-windows-query", action="store_true")
+    sub.add_parser(
+        "v18-refresh-clock-evidence",
+        help="Capture fresh read-only Windows Time + dual-source NTP evidence into local checkpoints (never mutates OS clock).",
+    )
+    v18awp = sub.add_parser(
+        "v18-activate-winter-clock-policy",
+        help="Persist or deactivate the separately authorized winter-only bounded clock policy locally (never enables trading or creates grants).",
+    )
+    v18awp.add_argument("--bridge-root", default=None)
+    v18awp.add_argument("--operator-note", default="")
+    v18awp.add_argument("--confirm-winter-clock-policy", action="store_true")
+    v18awp.add_argument("--deactivate", action="store_true")
+    v18awp.add_argument("--reason", default="operator_deactivation")
     v18bp = sub.add_parser(
         "v18-broker-clock-probe",
         help="Bounded read-only broker-vs-UTC clock diagnostic (max 12 samples / 60s; never modifies clock or data).",
@@ -920,8 +934,156 @@ def main(argv: list[str] | None = None) -> int:
             quarantined_samples_count=obs["quarantined_samples_total"],
             observed_lead_seconds=obs["observed_median_lead_seconds"],
             run_live_windows_query=bool(args.live_windows_query),
+            run_live_ntp_compare=bool(args.live_windows_query),
         )
         return _emit({"ok": True, "clock_gate": gate, "observation_preservation": obs})
+
+    if args.command == "v18-refresh-clock-evidence":
+        from engine.execution.clock_normalizer import capture_fresh_windows_clock_evidence
+
+        ev = capture_fresh_windows_clock_evidence(data_root=storage.root)
+        return _emit({"ok": True, "windows_clock_evidence": ev})
+
+    if args.command == "v18-activate-winter-clock-policy":
+        from engine.execution.bridge_protocol import LocalBridgeFilesystem
+        from engine.execution.clock_normalizer import (
+            WinterBoundedMappingPolicy,
+            WinterClockPolicyAuthorizationStore,
+            capture_fresh_windows_clock_evidence,
+            evaluate_winter_only_bounded_policy,
+        )
+        from engine.execution.grants import DemoSessionGrantStore
+        from engine.execution.status_snapshot import _discover_configured_bridge_root
+
+        store = WinterClockPolicyAuthorizationStore(storage.root)
+        audit_path = storage.root / "checkpoints" / "clock_policy_audit.jsonl"
+
+        if args.deactivate:
+            res = store.deactivate(reason=args.reason)
+            audit_entry = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "action": "deactivate_winter_clock_policy",
+                "reason": args.reason,
+                "activated_in_production": False,
+                "creates_execution_grant_or_enables_trading": False,
+            }
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(audit_entry) + "\n")
+            return _emit({"ok": True, "deactivated": True, "audit": audit_entry})
+
+        if not args.confirm_winter_clock_policy or len(str(args.operator_note or "").strip()) < 5:
+            return _emit(
+                {
+                    "ok": False,
+                    "error": "Refusing activation without --confirm-winter-clock-policy and explicit --operator-note.",
+                    "activated_in_production": False,
+                },
+                exit_code=1,
+            )
+
+        b_root = Path(args.bridge_root) if args.bridge_root else _discover_configured_bridge_root(storage)
+        if b_root is None or not b_root.is_dir():
+            return _emit({"ok": False, "error": "MT5 bridge root unavailable; cannot verify live DEMO identity."}, exit_code=1)
+        hb = LocalBridgeFilesystem(b_root).read_heartbeat()
+        if hb is None or hb.age_seconds() > 15.0 or not hb.terminal_connected:
+            return _emit({"ok": False, "error": "Fresh connected MT5 EA heartbeat required before activation."}, exit_code=1)
+        if hb.account_trade_mode != "DEMO" or hb.broker_server.strip().lower() != "metaquotes-demo":
+            return _emit({"ok": False, "error": f"Refusing activation on non-MetaQuotes-Demo account ({hb.broker_server}/{hb.account_trade_mode})."}, exit_code=1)
+        if hb.expert_trade_allowed:
+            return _emit({"ok": False, "error": "Refusing clock policy activation while EA Algo Trading is enabled."}, exit_code=1)
+        if hb.open_positions or hb.pending_orders:
+            return _emit({"ok": False, "error": "Refusing clock policy activation while broker positions or pending orders exist."}, exit_code=1)
+        if DemoSessionGrantStore(storage).active_grants():
+            return _emit({"ok": False, "error": "Refusing clock policy activation while an execution grant is active."}, exit_code=1)
+
+        wc = capture_fresh_windows_clock_evidence(data_root=storage.root)
+        offs = wc.get("offset_seconds") or []
+        ntp_ok = bool(offs) and all(abs(float(x)) <= 1.0 for x in offs)
+        w32_ok = (
+            str(wc.get("service", "")).strip().lower() == "running"
+            and "cmos" not in str(wc.get("source") or "").lower()
+            and bool(wc.get("source"))
+            and not str(wc.get("leap") or "").startswith("3")
+            and ntp_ok
+        )
+        if not w32_ok:
+            return _emit({"ok": False, "error": "Fresh Windows Time / NTP verification failed; policy NOT activated.", "windows_clock_evidence": wc}, exit_code=1)
+
+        now_dt = datetime.now(timezone.utc)
+        # Anchor activation slightly prior to current quote so the live tick itself is verified,
+        # strictly forward-only after this authorization timestamp (zero retroactive quarantine release!).
+        act_iso = (now_dt - timedelta(seconds=10)).isoformat()
+        candidate = WinterBoundedMappingPolicy(
+            broker_server_exact="MetaQuotes-Demo",
+            account_fingerprint_exact=hb.account_fingerprint,
+            terminal_identity_exact=hb.terminal_identity,
+            winter_offset_seconds=7200,
+            activated_at_utc=act_iso,
+            activated_in_production=True,
+        )
+        if hb.quote_time_msc is None:
+            return _emit({"ok": False, "error": "Live quote timestamp missing; policy NOT activated."}, exit_code=1)
+        eval_check = evaluate_winter_only_bounded_policy(
+            raw_broker_epoch_seconds=float(hb.quote_time_msc) / 1000.0,
+            broker_server=hb.broker_server,
+            local_receipt_utc=now_dt,
+            windows_time_synchronized=True,
+            ntp_offsets_within_1s=True,
+            account_fingerprint=hb.account_fingerprint,
+            terminal_identity=hb.terminal_identity,
+            feed_connected=True,
+            windows_sync_evidence_age_seconds=0.0,
+            ntp_evidence_age_seconds=0.0,
+            policy=candidate,
+        )
+        if not eval_check["permitted_for_forward_use"]:
+            return _emit(
+                {
+                    "ok": False,
+                    "error": f"Pre-activation live check failed closed: {eval_check['blockers']}",
+                    "evaluation": eval_check,
+                    "activated_in_production": False,
+                },
+                exit_code=1,
+            )
+
+        store.save_authorized_state(policy=candidate, operator_approval_note=str(args.operator_note).strip())
+        audit_entry = {
+            "timestamp_utc": now_dt.isoformat(),
+            "action": "activate_winter_clock_policy",
+            "policy_id": candidate.policy_id,
+            "broker_server": candidate.broker_server_exact,
+            "account_fingerprint_bound": bool(hb.account_fingerprint),
+            "terminal_identity_bound": bool(hb.terminal_identity),
+            "winter_offset_seconds": candidate.winter_offset_seconds,
+            "activated_at_utc": candidate.activated_at_utc,
+            "hard_expires_at_utc": candidate.hard_expires_at_utc,
+            "summer_utc_plus_3_empirically_verified": False,
+            "creates_execution_grant_or_enables_trading": False,
+            "operator_note": str(args.operator_note).strip(),
+            "ntp_accounting": wc.get("ntp_accounting"),
+        }
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with audit_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(audit_entry) + "\n")
+        return _emit(
+            {
+                "ok": True,
+                "activated_in_production": True,
+                "policy_id": candidate.policy_id,
+                "activated_at_utc": candidate.activated_at_utc,
+                "hard_expires_at_utc": candidate.hard_expires_at_utc,
+                "creates_execution_grant_or_enables_trading": False,
+                "summer_utc_plus_3_empirically_verified": False,
+                "pre_activation_eval": {
+                    "quote_age_seconds": eval_check["quote_age_seconds"],
+                    "raw_lead_seconds": eval_check["raw_lead_seconds"],
+                    "normalized_utc": eval_check["candidate_normalized_utc"],
+                },
+                "ntp_accounting": wc.get("ntp_accounting"),
+            }
+        )
 
     if args.command == "v18-broker-clock-probe":
         if not args.confirm_readonly_clock_probe:

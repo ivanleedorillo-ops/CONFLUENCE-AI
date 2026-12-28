@@ -87,7 +87,7 @@ class UnifiedWorkspaceV19Test extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '1.9.1')
+            ->assertJsonPath('version', '1.9.2')
             ->assertJsonPath('real_money_execution_prohibited', true)
             ->assertJsonPath('demo_execution_currently_active', false);
 
