@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Research\DashboardController;
+use App\Http\Controllers\Research\PaperController;
 use App\Http\Controllers\Research\ResearchActionController;
 use App\Http\Controllers\Research\ResearchLabController;
 use Illuminate\Support\Facades\Route;
@@ -36,3 +37,6 @@ Route::prefix('api/research')->name('api.research.')->group(function () {
     Route::get('/lab/experiments/{experiment:uuid}', [ResearchLabController::class, 'showLabExperiment'])->name('lab.experiments.show');
     Route::get('/lab/experiments/{experiment:uuid}/export', [ResearchLabController::class, 'exportLabReport'])->name('lab.experiments.export');
 });
+
+Route::get('/api/paper', [PaperController::class, 'status']);
+Route::post('/research/paper/{id}/stop', [PaperController::class, 'stop'])->where('id', '[a-f0-9]{32}');

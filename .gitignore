@@ -69,3 +69,10 @@ worker_queue.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local-only paper sessions and sidecars
+/forward/
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+.ruff_cache/

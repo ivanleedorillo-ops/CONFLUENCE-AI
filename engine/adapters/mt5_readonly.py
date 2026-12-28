@@ -24,6 +24,7 @@ APPROVED_READ_ONLY_MT5_CALLS: frozenset[str] = frozenset(
         "terminal_info",
         "account_info",
         "symbol_info",
+        "symbol_info_tick",
         "symbols_get",
         "symbol_select",
         "copy_rates_range",

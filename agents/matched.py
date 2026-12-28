@@ -1,10 +1,10 @@
 """Offline matched protocol. This module has no provider, grant or network capability."""
 
+import json
 from dataclasses import asdict, replace
 from datetime import datetime
 from hashlib import sha256
 from itertools import product
-import json
 from time import perf_counter
 
 import pandas as pd
@@ -20,8 +20,8 @@ from backtesting.simulator import DeterministicBacktester
 from backtesting.validation import run_cost_sensitivity, run_walk_forward_validation
 from engine.data.market_library import HistoricalMarketLibrary
 from engine.data.protocol import (
-    build_evaluation_manifest_and_slice,
     PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE,
+    build_evaluation_manifest_and_slice,
 )
 
 TASKS = ("EURUSD_H1", "EURUSD_H4", "XAUUSD_H4")
@@ -296,6 +296,7 @@ def compare(storage, task, snapshot_id, transcripts):
 
 if __name__ == "__main__":
     import sys
+
     from engine.storage import ResearchStorage
 
     for name in TASKS:

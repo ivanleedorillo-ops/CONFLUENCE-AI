@@ -1,3 +1,4 @@
+import { PaperTerminal } from '../Components/PaperTerminal';
 import React, { useMemo, useState } from 'react';
 import { Head, router, usePage } from '@inertiajs/react';
 import { AdaptiveResearchCenter, AdaptiveResearchOverviewState } from '../Components/AdaptiveResearchCenter';
@@ -194,6 +195,7 @@ interface DashboardProps {
 
 type TabKey =
     | 'overview'
+    | 'paper'
     | 'adaptive'
     | 'lab'
     | 'background'
@@ -208,6 +210,7 @@ type TabKey =
 
 const TABS: { key: TabKey; label: string }[] = [
     { key: 'overview', label: 'Overview' },
+    { key: 'paper', label: 'Paper Terminal' },
     { key: 'adaptive', label: 'Adaptive Research' },
     { key: 'lab', label: 'AI Experimentation Lab' },
     { key: 'background', label: 'Background Research' },
@@ -576,6 +579,7 @@ export default function Dashboard({
                     )}
 
                     {/* AI EXPERIMENTATION LAB TAB (V1.2) */}
+                    {activeTab === 'paper' && <PaperTerminal lab={labState} research={adaptiveOverview} />}
                     {activeTab === 'lab' && (
                         <ExperimentationLab
                             datasets={datasets}

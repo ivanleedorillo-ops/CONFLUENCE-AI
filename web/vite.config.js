@@ -12,7 +12,15 @@ export default defineConfig({
         react(),
         tailwindcss(),
     ],
+    build: {
+        rollupOptions: {
+            output: {
+                manualChunks: { framework: ['react', 'react-dom', '@inertiajs/react', 'axios'] },
+            },
+        },
+    },
     server: {
+        host: '127.0.0.1',
         watch: {
             ignored: ['**/storage/framework/views/**'],
         },
