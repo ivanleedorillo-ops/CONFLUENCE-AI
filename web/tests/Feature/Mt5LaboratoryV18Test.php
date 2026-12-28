@@ -88,6 +88,10 @@ class Mt5LaboratoryV18Test extends TestCase
         $pos = PositionOwnership::create([
             'trading_session_id' => $session->id,
             'broker_position_ticket' => 900101,
+            'position_identifier' => 600101,
+            'deal_position_id' => 600101,
+            'order_ticket' => 800101,
+            'deal_ticket' => 700101,
             'account_fingerprint' => str_repeat('a', 64),
             'intent_id' => 'int-001',
             'signal_id' => 'sig-001',
@@ -102,6 +106,30 @@ class Mt5LaboratoryV18Test extends TestCase
             'opened_at' => now(),
         ]);
         $this->assertSame('AI_OWNED', $pos->ownership ?? 'AI_OWNED');
+        $this->assertSame(600101, (int) $pos->position_identifier);
+        $this->assertSame(600101, (int) $pos->deal_position_id);
+        $this->assertTrue(Schema::hasColumns('broker_execution_intents', [
+            'order_ticket', 'deal_ticket', 'position_ticket', 'position_identifier', 'deal_position_id',
+        ]));
+        $this->assertTrue(Schema::hasColumns('broker_deals', [
+            'position_identifier', 'deal_position_id',
+        ]));
+
+        $intentOk = BrokerExecutionIntent::create([
+            'intent_id' => 'int-ok-5id-001',
+            'command_id' => 'cmd-ok-5id-001',
+            'idempotency_key' => 'idem-ok-5id-001',
+            'trading_session_id' => $session->id,
+            'action' => 'market_buy',
+            'symbol' => 'XAUUSD',
+            'order_ticket' => 800101,
+            'deal_ticket' => 700101,
+            'position_ticket' => 900101,
+            'position_identifier' => 600101,
+            'deal_position_id' => 600101,
+        ]);
+        $this->assertSame(800101, (int) $intentOk->order_ticket);
+        $this->assertSame(600101, (int) $intentOk->position_identifier);
 
         ManualInterventionEvent::create([
             'event_id' => 'mint-001',

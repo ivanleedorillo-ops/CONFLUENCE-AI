@@ -14,6 +14,8 @@ class PositionOwnership extends Model
         'uuid',
         'trading_session_id',
         'broker_position_ticket',
+        'position_identifier',
+        'deal_position_id',
         'account_fingerprint',
         'order_ticket',
         'deal_ticket',

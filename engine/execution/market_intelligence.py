@@ -281,3 +281,113 @@ class ClockIntegrityGate:
             "arbitrary_offset_subtraction_prohibited": True,
             "windows_clock_snapshot": wc,
         }
+
+
+# Documented broker server timezone/DST metadata (explicitly informational — never silently subtracted!)
+KNOWN_BROKER_SERVER_CONVENTIONS: dict[str, dict[str, Any]] = {
+    "metaquotes-demo": {
+        "server_name": "MetaQuotes-Demo",
+        "documented_timezone": "EET/EEST (Eastern European Time)",
+        "winter_utc_offset_seconds": 7200,
+        "summer_utc_offset_seconds": 10800,
+        "dst_rule": "European DST (last Sunday of March UTC+2->UTC+3; last Sunday of October UTC+3->UTC+2)",
+        "mt5_tick_time_domain": "broker_server_wall_clock_encoded_as_pseudo_unix_epoch_not_pure_utc",
+        "native_mt5_server_timezone_api_available": False,
+        "auto_offset_applied": False,
+    }
+}
+
+
+def summarize_broker_clock_probe(
+    *,
+    samples: list[dict[str, Any]],
+    broker_server: str,
+    symbol: str = "XAUUSD",
+    windows_ntp_offsets: list[float] | None = None,
+) -> dict[str, Any]:
+    """Deterministically analyze bounded read-only broker-vs-UTC clock samples without altering any data."""
+    if not samples:
+        return {
+            "ok": False,
+            "error": "No broker tick samples captured.",
+            "auto_offset_applied": False,
+            "quarantined_samples_modified": 0,
+        }
+    deltas = [float(s["delta_vs_local_utc_sec"]) for s in samples]
+    sorted_d = sorted(deltas)
+    mid = len(sorted_d) // 2
+    median_delta = (
+        sorted_d[mid]
+        if len(sorted_d) % 2 == 1
+        else (sorted_d[mid - 1] + sorted_d[mid]) / 2.0
+    )
+    spread_sec = max(deltas) - min(deltas)
+    nearest_hour_offset = round(median_delta / 3600.0) * 3600
+    residual_after_integer_hour = round(median_delta - nearest_hour_offset, 3)
+
+    conv = KNOWN_BROKER_SERVER_CONVENTIONS.get(broker_server.strip().lower())
+    matches_documented_eet_winter = (
+        conv is not None and abs(median_delta - float(conv["winter_utc_offset_seconds"])) <= 5.0
+    )
+    matches_documented_eet_summer = (
+        conv is not None and abs(median_delta - float(conv["summer_utc_offset_seconds"])) <= 5.0
+    )
+
+    return {
+        "ok": True,
+        "probed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "read_only_enforced": True,
+        "broker_orders_submitted": 0,
+        "windows_clock_modified": False,
+        "quarantined_samples_modified": 0,
+        "auto_offset_applied": False,
+        "broker_server": broker_server,
+        "symbol": symbol,
+        "sample_count": len(samples),
+        "delta_min_seconds": round(min(deltas), 3),
+        "delta_median_seconds": round(median_delta, 3),
+        "delta_max_seconds": round(max(deltas), 3),
+        "delta_dispersion_seconds": round(spread_sec, 3),
+        "nearest_integer_hour_offset_seconds": int(nearest_hour_offset),
+        "residual_vs_nearest_hour_seconds": residual_after_integer_hour,
+        "documented_server_convention": conv,
+        "matches_documented_winter_offset": matches_documented_eet_winter,
+        "matches_documented_summer_offset": matches_documented_eet_summer,
+        "windows_ntp_offsets_seconds": list(windows_ntp_offsets or []),
+        "operator_action_required": (
+            "Explicitly authorize verified broker-server-to-UTC timestamp mapping with DST transition "
+            "handling before unlocking forward clock gate. Quarantined historical samples stay untouched."
+        ),
+        "samples": samples,
+    }
+
+
+def run_bounded_broker_clock_probe(
+    *,
+    symbol: str = "XAUUSD",
+    sample_count: int = 6,
+    interval_seconds: float = 5.0,
+    max_wall_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """Bounded read-only diagnostic comparing live MT5 broker tick time vs local UTC (max 12 samples / 60s).
+
+    Routed exclusively through `MT5ReadOnlyAdapter` so zero non-adapter module imports MetaTrader5.
+    NEVER modifies Windows Time, NEVER submits broker orders, NEVER releases quarantined data,
+    and NEVER applies an unverified offset.
+    """
+    try:
+        from engine.adapters.mt5_readonly import MT5ReadOnlyAdapter
+
+        broker_server, captured = MT5ReadOnlyAdapter().sample_broker_clock_ticks_readonly(
+            symbol=symbol,
+            sample_count=sample_count,
+            interval_seconds=interval_seconds,
+            max_wall_seconds=max_wall_seconds,
+        )
+        return summarize_broker_clock_probe(
+            samples=captured,
+            broker_server=broker_server,
+            symbol=symbol,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "broker_orders_submitted": 0}

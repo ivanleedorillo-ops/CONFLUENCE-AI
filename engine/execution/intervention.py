@@ -52,11 +52,12 @@ ManagementStatus = Literal["AI_MANAGED", "MANUAL_OVERRIDE_SUSPENDED", "CLOSED"]
 
 
 class BrokerPositionState(BaseModel):
-    """Authoritative live open position observed from MT5 terminal/bridge."""
+    """Authoritative live open position observed from MT5 terminal/bridge (distinguishes ticket & identifier)."""
 
     model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
     position_ticket: int = Field(ge=1)
+    position_identifier: int | None = None
     symbol: str
     side: Literal["BUY", "SELL"]
     magic_number: int = 0
@@ -71,11 +72,13 @@ class BrokerPositionState(BaseModel):
 
 
 class OwnedPositionRecord(BaseModel):
-    """Durable local ownership record binding AI intent to broker tickets."""
+    """Durable local ownership record binding AI intent to all 5 distinct MT5 broker identifiers."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     position_ticket: int = Field(ge=1)
+    position_identifier: int | None = None
+    deal_position_id: int | None = None
     order_ticket: int | None = None
     deal_ticket: int | None = None
     intent_id: str
@@ -142,13 +145,16 @@ class PositionOwnershipRegistry:
     def _load(self) -> dict[str, Any]:
         if not self.path.exists():
             return {
-                "schema_version": 1,
+                "schema_version": 2,
                 "positions": {},
                 "consumed_signal_ids": [],
                 "interventions": [],
+                "processed_tx_keys": [],
                 "new_entries_suspended_reason": None,
             }
-        return json.loads(self.path.read_text(encoding="utf-8"))
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        data.setdefault("processed_tx_keys", [])
+        return data
 
     def _save(self, data: dict[str, Any]) -> None:
         self.storage.atomic_write_json(self.REGISTRY_REL_PATH, data, overwrite=True)
@@ -164,7 +170,13 @@ class PositionOwnershipRegistry:
     def get_position(self, position_ticket: int) -> OwnedPositionRecord | None:
         data = self._load()
         raw = data["positions"].get(str(position_ticket))
-        return OwnedPositionRecord(**raw) if raw else None
+        if raw:
+            return OwnedPositionRecord(**raw)
+        # Also resolve by persistent POSITION_IDENTIFIER / DEAL_POSITION_ID if distinct from POSITION_TICKET
+        for candidate in data["positions"].values():
+            if candidate.get("position_identifier") == position_ticket or candidate.get("deal_position_id") == position_ticket:
+                return OwnedPositionRecord(**candidate)
+        return None
 
     def list_positions(self, *, only_open: bool = False) -> list[OwnedPositionRecord]:
         data = self._load()
@@ -275,11 +287,15 @@ class PositionOwnershipRegistry:
         data = self._load()
         now_iso = datetime.now(timezone.utc).isoformat()
         live_by_ticket = {bp.position_ticket: bp for bp in broker_positions}
+        live_by_identifier = {
+            bp.position_identifier: bp for bp in broker_positions if bp.position_identifier is not None
+        }
         deals_by_pos: dict[int, dict[str, Any]] = {}
         for d in recent_closed_deals or []:
-            pt = int(d.get("position_ticket") or 0)
-            if pt > 0:
-                deals_by_pos[pt] = d
+            for key in ("deal_position_id", "position_identifier", "position_ticket"):
+                pt = int(d.get(key) or 0)
+                if pt > 0:
+                    deals_by_pos[pt] = d
 
         detected_events: list[ManualInterventionEvent] = []
         unmanaged_positions: list[dict[str, Any]] = []
@@ -305,9 +321,16 @@ class PositionOwnershipRegistry:
                 continue
 
             bp = live_by_ticket.get(rec.position_ticket)
+            if bp is None and rec.position_identifier is not None:
+                bp = live_by_identifier.get(rec.position_identifier)
             if bp is None:
                 # Position disappeared from open broker positions -> closed!
-                deal = deals_by_pos.get(rec.position_ticket, {})
+                deal = (
+                    deals_by_pos.get(rec.position_identifier or -1)
+                    or deals_by_pos.get(rec.deal_position_id or -1)
+                    or deals_by_pos.get(rec.position_ticket)
+                    or {}
+                )
                 deal_reason = str(deal.get("deal_reason", "")).upper()
                 if deal_reason in ("SL", "DEAL_REASON_SL", "STOP_LOSS"):
                     outcome = ExitOutcomeClass.STOP_LOSS_EXIT
@@ -482,4 +505,229 @@ class PositionOwnershipRegistry:
             "unmanaged_positions": unmanaged_positions,
             "new_entries_suspended_reason": data.get("new_entries_suspended_reason"),
             "open_tracked_positions": len([p for p in data["positions"].values() if p.get("management_status") != "CLOSED"]),
+        }
+
+    def reconcile_transaction_stream(
+        self,
+        *,
+        transactions: list[dict[str, Any]],
+        ai_correlated_orders: set[int] | None = None,
+        ai_correlated_deals: set[int] | None = None,
+        price_tolerance: float = 1e-4,
+    ) -> dict[str, Any]:
+        """Classify asynchronous & out-of-order MT5 transactions using broker evidence (no g_inAiMutation)."""
+        data = self._load()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        corr_orders = set(ai_correlated_orders or set())
+        corr_deals = set(ai_correlated_deals or set())
+        processed_keys: list[str] = list(data.get("processed_tx_keys") or [])
+        seen_keys = set(processed_keys)
+
+        detected_events: list[ManualInterventionEvent] = []
+        classified_records: list[dict[str, Any]] = []
+        skipped_duplicates = 0
+
+        def _find_pos_entry(tx: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+            for cand_id in (
+                int(tx.get("position_ticket") or 0),
+                int(tx.get("position_identifier") or 0),
+                int(tx.get("deal_position_id") or 0),
+            ):
+                if cand_id <= 0:
+                    continue
+                if str(cand_id) in data["positions"]:
+                    return str(cand_id), data["positions"][str(cand_id)]
+                for k, raw_p in data["positions"].items():
+                    if raw_p.get("position_identifier") == cand_id or raw_p.get("deal_position_id") == cand_id:
+                        return k, raw_p
+            return None, None
+
+        for tx in transactions:
+            tx_type_raw = tx.get("tx_type")
+            tx_type_str = str(tx_type_raw or "").upper()
+            ord_t = int(tx.get("order_ticket") or 0)
+            deal_t = int(tx.get("deal_ticket") or 0)
+            pos_t = int(tx.get("position_ticket") or 0)
+            pos_id = int(tx.get("position_identifier") or 0)
+            deal_pos_id = int(tx.get("deal_position_id") or 0)
+            tx_key = (
+                f"{tx_type_str}:{ord_t}:{deal_t}:{pos_t}:{pos_id}:{deal_pos_id}:"
+                f"{tx.get('price', '')}:{tx.get('stop_loss', '')}:{tx.get('take_profit', '')}:{tx.get('volume', '')}:"
+                f"{tx.get('event_utc', '')}"
+            )
+            if tx_key in seen_keys:
+                skipped_duplicates += 1
+                continue
+            seen_keys.add(tx_key)
+            processed_keys.append(tx_key)
+
+            pos_key, raw = _find_pos_entry(tx)
+            if raw is None:
+                classified_records.append({"tx_key": tx_key, "classification": "unmanaged_or_unknown_position"})
+                continue
+
+            rec = OwnedPositionRecord(**raw)
+            deal_reason = str(tx.get("deal_reason") or "").upper()
+            is_correlated_ai = (
+                (ord_t > 0 and ord_t in corr_orders)
+                or (deal_t > 0 and deal_t in corr_deals)
+                or bool(tx.get("correlated_ai_order"))
+            )
+
+            # 1. Deal transaction (MT5 TRADE_TRANSACTION_DEAL_ADD == 2) — may arrive out-of-order!
+            if tx_type_str in ("2", "DEAL_ADD", "TRADE_TRANSACTION_DEAL_ADD"):
+                if deal_reason in ("SL", "DEAL_REASON_SL"):
+                    classified_records.append({"tx_key": tx_key, "classification": ExitOutcomeClass.STOP_LOSS_EXIT.value})
+                    continue
+                if deal_reason in ("TP", "DEAL_REASON_TP"):
+                    classified_records.append({"tx_key": tx_key, "classification": ExitOutcomeClass.TAKE_PROFIT_EXIT.value})
+                    continue
+                if deal_reason in ("SO", "DEAL_REASON_SO"):
+                    classified_records.append({"tx_key": tx_key, "classification": ExitOutcomeClass.BROKER_FORCED_EXIT.value})
+                    continue
+                if deal_reason in ("EXPERT", "AI") and is_correlated_ai:
+                    # Late or out-of-order correlated AI deal -> NEVER misclassify as manual intervention!
+                    classified_records.append({"tx_key": tx_key, "classification": "AI_CORRELATED_DEAL"})
+                    continue
+
+                # Explicit human deal reason (CLIENT/MOBILE/WEB) OR uncorrelated EXPERT deal -> manual takeover!
+                tx_vol = float(tx.get("volume") or 0.0)
+                is_full_close = (tx.get("deal_entry") in ("OUT", "DEAL_ENTRY_OUT", 1) and tx_vol >= rec.current_volume - 1e-6) or bool(tx.get("closes_position"))
+                intervention_type = ExitOutcomeClass.MANUAL_CLOSE if is_full_close else ExitOutcomeClass.MANUAL_PARTIAL_CLOSE
+                raw["ownership"] = "MANUAL_TAKEOVER"
+                raw["manual_intervention_detected"] = True
+                if is_full_close:
+                    raw["current_volume"] = 0.0
+                    raw["management_status"] = "CLOSED"
+                    raw["closed_at_utc"] = now_iso
+                    raw["exit_outcome"] = ExitOutcomeClass.MANUAL_CLOSE.value
+                else:
+                    raw["management_status"] = "MANUAL_OVERRIDE_SUSPENDED"
+                    if tx_vol > 0:
+                        raw["current_volume"] = max(0.0, round(rec.current_volume - tx_vol, 6))
+                if rec.signal_id and rec.signal_id not in data["consumed_signal_ids"]:
+                    data["consumed_signal_ids"].append(rec.signal_id)
+                ev = ManualInterventionEvent(
+                    event_id=f"mint-{uuid.uuid4().hex[:12]}",
+                    occurred_at_utc=now_iso,
+                    session_id=rec.session_id,
+                    position_ticket=rec.position_ticket,
+                    symbol=rec.symbol,
+                    intervention_type=intervention_type,
+                    original_ai_intention={
+                        "volume": rec.current_volume,
+                        "stop_loss": rec.current_stop_loss,
+                        "take_profit": rec.current_take_profit,
+                        "signal_id": rec.signal_id,
+                    },
+                    actual_human_action={
+                        "tx_type": tx_type_str,
+                        "deal_reason": deal_reason or "UNCORRELATED",
+                        "deal_ticket": deal_t,
+                        "order_ticket": ord_t,
+                        "volume": tx_vol,
+                    },
+                    resulting_broker_state={"management_status": raw["management_status"], "volume": raw["current_volume"]},
+                    ai_management_suspended=True,
+                    new_entries_suspended=False,
+                    consumed_signal_id=rec.signal_id,
+                    operator_alert=(
+                        f"Asynchronous broker transaction ({deal_reason or 'UNCORRELATED'}) classified as "
+                        f"{intervention_type.value} on position {rec.position_ticket}. AI management suspended."
+                    ),
+                )
+                data["interventions"].append(ev.model_dump())
+                detected_events.append(ev)
+                classified_records.append({"tx_key": tx_key, "classification": intervention_type.value})
+                continue
+
+            # 2. Position update transaction (MT5 TRADE_TRANSACTION_POSITION == 9)
+            if tx_type_str in ("9", "POSITION", "TRADE_TRANSACTION_POSITION"):
+                tx_sl = float(tx.get("stop_loss", rec.current_stop_loss))
+                tx_tp = float(tx.get("take_profit", rec.current_take_profit))
+                tx_vol = float(tx.get("volume", rec.current_volume)) if tx.get("volume") is not None else rec.current_volume
+
+                sl_diff = not isclose(tx_sl, rec.current_stop_loss, abs_tol=price_tolerance)
+                tp_diff = not isclose(tx_tp, rec.current_take_profit, abs_tol=price_tolerance)
+                vol_diff = tx_vol > 0 and not isclose(tx_vol, rec.current_volume, abs_tol=1e-6)
+
+                if not (sl_diff or tp_diff or vol_diff):
+                    classified_records.append({"tx_key": tx_key, "classification": "AI_STATE_MATCHED_NO_INTERVENTION"})
+                    continue
+
+                if is_correlated_ai and not (tx_sl <= 0.0):
+                    # Correlated AI modification confirmed via broker order correlation
+                    raw["current_stop_loss"] = tx_sl
+                    raw["current_take_profit"] = tx_tp
+                    raw["current_volume"] = tx_vol
+                    classified_records.append({"tx_key": tx_key, "classification": "AI_CORRELATED_POSITION_UPDATE"})
+                    continue
+
+                stop_removed = sl_diff and tx_sl <= 0.0
+                increased = vol_diff and tx_vol > rec.current_volume
+                if sl_diff:
+                    itype = ExitOutcomeClass.MANUAL_STOP_MODIFICATION
+                elif tp_diff:
+                    itype = ExitOutcomeClass.MANUAL_TARGET_MODIFICATION
+                else:
+                    itype = ExitOutcomeClass.MANUAL_PARTIAL_CLOSE
+
+                raw["current_stop_loss"] = tx_sl
+                raw["current_take_profit"] = tx_tp
+                raw["current_volume"] = tx_vol
+                raw["ownership"] = "MANUAL_TAKEOVER"
+                raw["management_status"] = "MANUAL_OVERRIDE_SUSPENDED"
+                raw["manual_intervention_detected"] = True
+                if rec.signal_id and rec.signal_id not in data["consumed_signal_ids"]:
+                    data["consumed_signal_ids"].append(rec.signal_id)
+                alert = (
+                    f"Async position update diverged from AI state on {rec.symbol} ticket {rec.position_ticket} "
+                    f"(SL={tx_sl}, TP={tx_tp}, vol={tx_vol}). AI management suspended."
+                )
+                if stop_removed or increased:
+                    data["new_entries_suspended_reason"] = alert
+                ev = ManualInterventionEvent(
+                    event_id=f"mint-{uuid.uuid4().hex[:12]}",
+                    occurred_at_utc=now_iso,
+                    session_id=rec.session_id,
+                    position_ticket=rec.position_ticket,
+                    symbol=rec.symbol,
+                    intervention_type=itype,
+                    protective_stop_removed=stop_removed,
+                    exposure_increased=increased,
+                    original_ai_intention={
+                        "stop_loss": rec.current_stop_loss,
+                        "take_profit": rec.current_take_profit,
+                        "volume": rec.current_volume,
+                    },
+                    actual_human_action={"stop_loss": tx_sl, "take_profit": tx_tp, "volume": tx_vol},
+                    resulting_broker_state={"stop_loss": tx_sl, "take_profit": tx_tp, "volume": tx_vol},
+                    ai_management_suspended=True,
+                    new_entries_suspended=bool(stop_removed or increased),
+                    consumed_signal_id=rec.signal_id,
+                    operator_alert=alert,
+                )
+                data["interventions"].append(ev.model_dump())
+                detected_events.append(ev)
+                classified_records.append({"tx_key": tx_key, "classification": itype.value})
+                continue
+
+            # 3. Order add/update/delete events arriving out-of-order
+            classified_records.append(
+                {
+                    "tx_key": tx_key,
+                    "classification": "AI_CORRELATED_ORDER_EVENT" if is_correlated_ai else "OBSERVED_ORDER_EVENT",
+                }
+            )
+
+        # Keep bounded tail of deduplication keys (last 1000)
+        data["processed_tx_keys"] = processed_keys[-1000:]
+        self._save(data)
+        return {
+            "reconciled_at_utc": now_iso,
+            "processed_count": len(classified_records),
+            "skipped_duplicates": skipped_duplicates,
+            "classified_records": classified_records,
+            "detected_interventions": [ev.model_dump() for ev in detected_events],
+            "new_entries_suspended_reason": data.get("new_entries_suspended_reason"),
         }

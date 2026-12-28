@@ -64,6 +64,9 @@ class DemoSessionGrant(BaseModel):
     max_positions: int = Field(default=1, ge=1, le=5)
     max_entries: int = Field(default=1, ge=1, le=100)
     entries_used: int = Field(default=0, ge=0)
+    entries_reserved: int = Field(default=0, ge=0)
+    reserved_intent_ids: list[str] = Field(default_factory=list)
+    ea_boot_id: str = Field(default="", max_length=96)
     permitted_actions: list[str]
     issued_at_utc: str
     expires_at_utc: str
@@ -143,6 +146,7 @@ class DemoSessionGrantStore:
         duration_seconds: int = 3600,
         max_positions: int = 1,
         max_entries: int = 1,
+        ea_boot_id: str = "",
         permitted_actions: list[str] | None = None,
         operator_confirmation_note: str = "Explicit operator demo authorization",
         clock_verified: bool = False,
@@ -200,6 +204,9 @@ class DemoSessionGrantStore:
             max_positions=max_positions,
             max_entries=max_entries,
             entries_used=0,
+            entries_reserved=0,
+            reserved_intent_ids=[],
+            ea_boot_id=ea_boot_id.strip(),
             permitted_actions=sorted(set(actions)),
             issued_at_utc=now.isoformat(),
             expires_at_utc=(now + timedelta(seconds=duration_seconds)).isoformat(),
@@ -223,6 +230,7 @@ class DemoSessionGrantStore:
         risk_config_fingerprint: str,
         emergency_stopped: bool = False,
         is_new_entry: bool = False,
+        expected_ea_boot_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> DemoSessionGrant:
         """Validate all bindings immediately before a broker mutation. Fails closed on any mismatch."""
@@ -248,6 +256,12 @@ class DemoSessionGrantStore:
             raise DemoGrantError(
                 f"BLOCKED: Demo grant [{grant_id}] was issued in a previous process lifetime; fresh authorization required."
             )
+        if expected_ea_boot_id is not None and expected_ea_boot_id.strip() != "":
+            if grant.ea_boot_id and grant.ea_boot_id != expected_ea_boot_id.strip():
+                self.revoke(grant_id, "ea_restarted_stale_grant", now_utc=now_utc)
+                raise DemoGrantError(
+                    f"BLOCKED: EA or terminal restarted (grant ea_boot_id={grant.ea_boot_id} != live {expected_ea_boot_id}); stale grant revoked."
+                )
         if grant.is_expired(now_utc):
             self._mark_expired(grant_id, now_utc=now_utc)
             raise DemoGrantError(f"BLOCKED: Demo grant [{grant_id}] has expired.")
@@ -271,11 +285,93 @@ class DemoSessionGrantStore:
             raise DemoGrantError("BLOCKED: Risk configuration fingerprint changed; grant revoked.")
         if action not in SUPPORTED_DEMO_ACTIONS or action not in grant.permitted_actions:
             raise DemoGrantError(f"BLOCKED: Action [{action}] is not permitted by grant [{grant_id}].")
-        if is_new_entry and grant.entries_used >= grant.max_entries:
+        if is_new_entry and (grant.entries_used + grant.entries_reserved) >= grant.max_entries:
             raise DemoGrantError(
-                f"BLOCKED: Grant [{grant_id}] reached maximum permitted entries ({grant.max_entries})."
+                f"BLOCKED: Grant [{grant_id}] reached maximum permitted entries "
+                f"(used={grant.entries_used} + reserved={grant.entries_reserved} >= max={grant.max_entries})."
             )
         return grant
+
+    def bind_ea_boot_id(
+        self,
+        grant_id: str,
+        ea_boot_id: str,
+        *,
+        now_utc: datetime | None = None,
+    ) -> DemoSessionGrant:
+        """Bind a live EA boot identity once; revoke immediately if a restart changed ea_boot_id."""
+        boot = ea_boot_id.strip()
+        if not boot:
+            raise DemoGrantError("Cannot bind empty ea_boot_id.")
+        data = self._load()
+        for item in data["grants"]:
+            if item["grant_id"] == grant_id:
+                existing = str(item.get("ea_boot_id") or "").strip()
+                if existing and existing != boot:
+                    self.revoke(grant_id, "ea_restarted_stale_grant", now_utc=now_utc)
+                    raise DemoGrantError(
+                        f"BLOCKED: EA restarted (bound={existing} != live={boot}); stale grant [{grant_id}] revoked."
+                    )
+                if not existing:
+                    item["ea_boot_id"] = boot
+                    self._save(data)
+                return DemoSessionGrant(**item)
+        raise DemoGrantError(f"Grant [{grant_id}] not found.")
+
+    def reserve_entry_slot(self, grant_id: str, intent_id: str) -> DemoSessionGrant:
+        """Reserve entry capacity BEFORE broker dispatch (covers accepted-but-unfilled & uncertain orders)."""
+        data = self._load()
+        for item in data["grants"]:
+            if item["grant_id"] == grant_id:
+                if item.get("status") != "active":
+                    raise DemoGrantError(f"Cannot reserve slot: grant [{grant_id}] is {item.get('status')}.")
+                reserved_ids = list(item.get("reserved_intent_ids") or [])
+                if intent_id in reserved_ids:
+                    return DemoSessionGrant(**item)
+                used = int(item.get("entries_used", 0))
+                max_ent = int(item.get("max_entries", 1))
+                if used + len(reserved_ids) >= max_ent:
+                    raise DemoGrantError(
+                        f"BLOCKED: Grant [{grant_id}] entry capacity exhausted "
+                        f"(used={used}, reserved={len(reserved_ids)}, max={max_ent})."
+                    )
+                reserved_ids.append(intent_id)
+                item["reserved_intent_ids"] = reserved_ids
+                item["entries_reserved"] = len(reserved_ids)
+                updated = DemoSessionGrant(**item)
+                self._save(data)
+                return updated
+        raise DemoGrantError(f"Grant [{grant_id}] not found.")
+
+    def confirm_entry_reservation(self, grant_id: str, intent_id: str) -> DemoSessionGrant:
+        """Convert a pre-dispatch reservation into a confirmed used entry upon fill/partial fill."""
+        data = self._load()
+        for item in data["grants"]:
+            if item["grant_id"] == grant_id:
+                reserved_ids = list(item.get("reserved_intent_ids") or [])
+                if intent_id in reserved_ids:
+                    reserved_ids.remove(intent_id)
+                item["reserved_intent_ids"] = reserved_ids
+                item["entries_reserved"] = len(reserved_ids)
+                item["entries_used"] = int(item.get("entries_used", 0)) + 1
+                updated = DemoSessionGrant(**item)
+                self._save(data)
+                return updated
+        raise DemoGrantError(f"Grant [{grant_id}] not found.")
+
+    def release_entry_reservation(self, grant_id: str, intent_id: str) -> DemoSessionGrant:
+        """Release a pre-dispatch reservation ONLY after explicit non-fill rejection or reconciliation."""
+        data = self._load()
+        for item in data["grants"]:
+            if item["grant_id"] == grant_id:
+                reserved_ids = list(item.get("reserved_intent_ids") or [])
+                if intent_id in reserved_ids:
+                    reserved_ids.remove(intent_id)
+                    item["reserved_intent_ids"] = reserved_ids
+                    item["entries_reserved"] = len(reserved_ids)
+                    self._save(data)
+                return DemoSessionGrant(**item)
+        raise DemoGrantError(f"Grant [{grant_id}] not found.")
 
     def record_entry_used(self, grant_id: str) -> DemoSessionGrant:
         data = self._load()

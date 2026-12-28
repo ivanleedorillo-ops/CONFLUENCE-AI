@@ -15,7 +15,7 @@ from agents.strategy_lifecycle import StrategyLifecycleRegistry
 from agents.v162_orchestrator import inspect_v162_production_status
 from agents.v173_runner import summarize_v173_proposals_status
 from engine.execution.account import compute_equity_allocation
-from engine.execution.bridge_protocol import LocalBridgeFilesystem
+from engine.execution.bridge_protocol import BRIDGE_PROTOCOL_VERSION, LocalBridgeFilesystem
 from engine.execution.dual_engine import DualEngineCoordinator, evaluate_phase18_demo_readiness
 from engine.execution.grants import DemoSessionGrantStore
 from engine.execution.intervention import PositionOwnershipRegistry
@@ -70,12 +70,35 @@ def _load_market_frames_readonly(storage: ResearchStorage) -> dict[str, Any]:
         return {"connected": False, "frames": {}, "quarantined_frames": {}, "last_quote": None, "spec": None}
 
 
+def _discover_configured_bridge_root(storage: ResearchStorage) -> Path | None:
+    cfg_path = storage.root / "checkpoints" / "mt5_bridge_config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        body = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw = str(body.get("bridge_root") or "").strip()
+        return Path(raw) if raw else None
+    except Exception:
+        return None
+
+
+def _probe_live_mt5_readonly(symbol: str = "XAUUSD") -> dict[str, Any] | None:
+    """Strictly read-only MT5 terminal query routed exclusively through MT5ReadOnlyAdapter (ZERO orders)."""
+    try:
+        from engine.adapters.mt5_readonly import MT5ReadOnlyAdapter
+
+        return MT5ReadOnlyAdapter().snapshot_account_and_quote_readonly(symbol)
+    except Exception:
+        return None
+
+
 def build_v18_laboratory_snapshot(
     storage: ResearchStorage,
     *,
     repo_root: Path | None = None,
     bridge_root: Path | None = None,
     run_live_clock_query: bool = False,
+    probe_mt5_readonly: bool = False,
 ) -> dict[str, Any]:
     """Assemble the authoritative V1.8 dashboard & readiness state without fabricating live values."""
     storage.ensure_structure()
@@ -99,19 +122,23 @@ def build_v18_laboratory_snapshot(
         run_live_windows_query=run_live_clock_query,
     )
 
-    # Read EA heartbeat if configured and present
+    # Read EA heartbeat if configured (explicit arg or persisted non-secret checkpoints/mt5_bridge_config.json)
+    effective_bridge_root = bridge_root if bridge_root is not None else _discover_configured_bridge_root(storage)
     heartbeat_data = None
     heartbeat_fresh = False
     heartbeat_error: str | None = None
-    if bridge_root is not None and bridge_root.is_dir():
+    if effective_bridge_root is not None and effective_bridge_root.is_dir():
         try:
-            hb = LocalBridgeFilesystem(bridge_root).read_heartbeat()
+            hb = LocalBridgeFilesystem(effective_bridge_root).read_heartbeat()
             if hb is not None:
                 heartbeat_data = hb.model_dump()
                 heartbeat_fresh = -5.0 <= hb.age_seconds() <= 15.0
         except Exception as exc:
             heartbeat_data = None
             heartbeat_error = str(exc)
+
+    # Strictly read-only MT5 terminal probe fallback when EA chart heartbeat isn't attached yet (ZERO orders!)
+    readonly_probe = _probe_live_mt5_readonly("XAUUSD") if (heartbeat_data is None and probe_mt5_readonly) else None
 
     # Check compiled MQL5 artifact locally (without mutating anything)
     effective_repo = repo_root or Path(__file__).resolve().parents[2]
@@ -134,8 +161,16 @@ def build_v18_laboratory_snapshot(
         for s in strategies
     )
 
-    hb_trade_mode = heartbeat_data.get("account_trade_mode") if heartbeat_data else None
-    hb_connected = bool(heartbeat_data.get("terminal_connected")) if heartbeat_data else bool(market_info.get("connected"))
+    hb_trade_mode = (
+        heartbeat_data.get("account_trade_mode")
+        if heartbeat_data
+        else (readonly_probe.get("trade_mode") if readonly_probe else None)
+    )
+    hb_connected = (
+        bool(heartbeat_data.get("terminal_connected"))
+        if heartbeat_data
+        else (bool(readonly_probe.get("connected")) if readonly_probe else bool(market_info.get("connected")))
+    )
     hb_emergency = bool(heartbeat_data.get("emergency_stop_active")) if heartbeat_data else False
 
     badge = derive_status_badge(
@@ -155,7 +190,8 @@ def build_v18_laboratory_snapshot(
     mtf_verified = analyze_multi_timeframe_xauusd(verified_frames)
     mtf_quarantined = analyze_multi_timeframe_xauusd(quarantined_frames) if quarantined_frames else None
 
-    broker_equity = float(heartbeat_data.get("equity", 0.0)) if heartbeat_data else 0.0
+    acct_src = heartbeat_data or readonly_probe
+    broker_equity = float(acct_src.get("equity", 0.0)) if acct_src else 0.0
     allocation_summary = compute_equity_allocation(
         broker_equity=broker_equity,
         allocated_strategy_budget=default_risk.allocated_strategy_budget_usd,
@@ -164,7 +200,7 @@ def build_v18_laboratory_snapshot(
         current_total_open_risk=sum(
             p.planned_cash_risk for p in ownership.list_positions(only_open=True)
         ),
-        currency=(heartbeat_data.get("currency") if heartbeat_data else None) or "USD",
+        currency=(acct_src.get("currency") if acct_src else None) or "USD",
     ).model_dump()
 
     readiness = evaluate_phase18_demo_readiness(
@@ -181,7 +217,7 @@ def build_v18_laboratory_snapshot(
     )
 
     return {
-        "version": "1.8.0",
+        "version": "1.8.2",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
@@ -189,26 +225,28 @@ def build_v18_laboratory_snapshot(
         "demo_execution_currently_active": len(active_grants) > 0 and op_mode is OperatingMode.MT5_DEMO,
         "account": {
             "connected": hb_connected,
+            "source": "mt5_ea_heartbeat" if heartbeat_data else (readonly_probe["source"] if readonly_probe else "disconnected"),
             "trade_mode": hb_trade_mode or "DISCONNECTED",
-            "masked_login": heartbeat_data.get("masked_login") if heartbeat_data else None,
-            "broker_server": heartbeat_data.get("broker_server") if heartbeat_data else None,
-            "margin_mode": heartbeat_data.get("account_margin_mode") if heartbeat_data else None,
-            "currency": heartbeat_data.get("currency") if heartbeat_data else "USD",
-            "balance": heartbeat_data.get("balance") if heartbeat_data else None,
-            "equity": heartbeat_data.get("equity") if heartbeat_data else None,
-            "floating_pnl": heartbeat_data.get("floating_pnl") if heartbeat_data else None,
-            "margin_used": heartbeat_data.get("margin_used") if heartbeat_data else None,
-            "free_margin": heartbeat_data.get("free_margin") if heartbeat_data else None,
-            "margin_level": heartbeat_data.get("margin_level") if heartbeat_data else None,
-            "leverage": heartbeat_data.get("leverage") if heartbeat_data else None,
-            "trade_allowed": heartbeat_data.get("trade_allowed") if heartbeat_data else False,
-            "expert_trade_allowed": heartbeat_data.get("expert_trade_allowed") if heartbeat_data else False,
-            "heartbeat_utc": heartbeat_data.get("heartbeat_utc") if heartbeat_data else None,
+            "masked_login": acct_src.get("masked_login") if acct_src else None,
+            "broker_server": acct_src.get("broker_server") if acct_src else None,
+            "margin_mode": (heartbeat_data.get("account_margin_mode") if heartbeat_data else (readonly_probe.get("margin_mode") if readonly_probe else None)),
+            "currency": (acct_src.get("currency") if acct_src else None) or "USD",
+            "balance": acct_src.get("balance") if acct_src else None,
+            "equity": acct_src.get("equity") if acct_src else None,
+            "floating_pnl": acct_src.get("floating_pnl") if acct_src else None,
+            "margin_used": acct_src.get("margin_used") if acct_src else None,
+            "free_margin": acct_src.get("free_margin") if acct_src else None,
+            "margin_level": acct_src.get("margin_level") if acct_src else None,
+            "leverage": acct_src.get("leverage") if acct_src else None,
+            "trade_allowed": acct_src.get("trade_allowed") if acct_src else False,
+            "expert_trade_allowed": acct_src.get("expert_trade_allowed") if acct_src else False,
+            "heartbeat_utc": heartbeat_data.get("heartbeat_utc") if heartbeat_data else (readonly_probe.get("observed_utc") if readonly_probe else None),
             "allocation": allocation_summary,
         },
         "mql5_bridge": {
             "ea_name": "ConfluenceAI_ExecutionBridge.mq5",
-            "protocol_version": "confluence-mt5-bridge-v1.8.1",
+            "protocol_version": BRIDGE_PROTOCOL_VERSION,
+            "bridge_root_configured": effective_bridge_root is not None,
             "source_present": mq5_path.is_file(),
             "compiled_ex5_present": ex5_path.is_file(),
             "compiled_ex5_bytes": ex5_path.stat().st_size if ex5_path.is_file() else 0,
@@ -217,8 +255,12 @@ def build_v18_laboratory_snapshot(
             "heartbeat_present": heartbeat_data is not None,
             "heartbeat_fresh": heartbeat_fresh,
             "heartbeat_seq": heartbeat_data.get("heartbeat_seq") if heartbeat_data else None,
-            "quote_time_msc": heartbeat_data.get("quote_time_msc") if heartbeat_data else None,
-            "quote_time_utc": heartbeat_data.get("quote_time_utc") if heartbeat_data else None,
+            "ea_boot_id": heartbeat_data.get("ea_boot_id") if heartbeat_data else None,
+            "ea_chart_id": heartbeat_data.get("ea_chart_id") if heartbeat_data else None,
+            "single_instance_locked": bool(heartbeat_data.get("single_instance_locked")) if heartbeat_data else False,
+            "storage_fail_closed": bool(heartbeat_data.get("storage_fail_closed")) if heartbeat_data else False,
+            "quote_time_msc": heartbeat_data.get("quote_time_msc") if heartbeat_data else ((readonly_probe.get("quote") or {}).get("quote_time_msc") if readonly_probe else None),
+            "quote_time_utc": heartbeat_data.get("quote_time_utc") if heartbeat_data else ((readonly_probe.get("quote") or {}).get("quote_time_utc") if readonly_probe else None),
             "pending_orders_count": len(heartbeat_data.get("pending_orders") or []) if heartbeat_data else 0,
             "recent_deals_count": len(heartbeat_data.get("recent_deals") or []) if heartbeat_data else 0,
             "uncertain_quarantine_active": bool(heartbeat_data.get("uncertain_quarantine_active")) if heartbeat_data else False,
@@ -230,7 +272,18 @@ def build_v18_laboratory_snapshot(
             "symbol": "XAUUSD",
             "verified_mtf": mtf_verified,
             "quarantined_mtf_present": mtf_quarantined is not None,
-            "last_quote": market_info.get("last_quote"),
+            "last_quote": (
+                {
+                    "bid": heartbeat_data.get("bid"),
+                    "ask": heartbeat_data.get("ask"),
+                    "spread_points": heartbeat_data.get("spread_points"),
+                    "quote_time_msc": heartbeat_data.get("quote_time_msc"),
+                    "quote_time_utc": heartbeat_data.get("quote_time_utc"),
+                    "source": "mt5_ea_heartbeat",
+                }
+                if heartbeat_data and heartbeat_data.get("bid") is not None
+                else (readonly_probe.get("quote") if readonly_probe and readonly_probe.get("quote") else market_info.get("last_quote"))
+            ),
             "frames": verified_frames,
             "quarantined_frames": quarantined_frames,
             "spec": market_info.get("spec"),

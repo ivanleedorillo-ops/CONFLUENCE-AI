@@ -65,6 +65,19 @@ def prepare_mt5_bridge_config(
             overwrite=True,
         )
         key_fingerprint_short = hashlib.sha256(secret_for_self_test.encode("utf-8")).hexdigest()[:12]
+        # Persist non-secret bridge directory pointer so v18-status & Engine A auto-discover the demo bridge
+        storage.atomic_write_json(
+            Path("checkpoints/mt5_bridge_config.json"),
+            {
+                "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                "bridge_root": str(bridge_root),
+                "execution_enabled_default": False,
+                "dll_imports_required": False,
+                "key_sha256_prefix": key_fingerprint_short,
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            },
+            overwrite=True,
+        )
     else:
         if key_path.is_file():
             raw = key_path.read_text(encoding="utf-8").strip()
@@ -98,6 +111,7 @@ def prepare_mt5_bridge_config(
     grant_env = build_signed_grant_envelope(
         grant_id="dgrant-selftest",
         session_id="sess-selftest",
+        ea_boot_id="eaboot-selftest-001",
         account_fingerprint="a" * 64,
         terminal_identity="selftest_terminal",
         authorized_symbol="XAUUSD",
@@ -124,6 +138,10 @@ def prepare_mt5_bridge_config(
                     "present": True,
                     "protocol_version": hb.protocol_version,
                     "ea_version": hb.ea_version,
+                    "ea_boot_id": hb.ea_boot_id,
+                    "ea_chart_id": hb.ea_chart_id,
+                    "single_instance_locked": hb.single_instance_locked,
+                    "storage_fail_closed": hb.storage_fail_closed,
                     "heartbeat_seq": hb.heartbeat_seq,
                     "age_seconds": round(hb.age_seconds(), 2),
                     "account_trade_mode": hb.account_trade_mode,

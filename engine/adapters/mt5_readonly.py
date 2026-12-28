@@ -476,3 +476,100 @@ class MT5ReadOnlyAdapter:
                 **meta,
                 "coverage": coverage,
             }
+
+    def snapshot_account_and_quote_readonly(self, symbol: str = "XAUUSD") -> dict[str, Any] | None:
+        """Strictly read-only masked account, equity, and live quote snapshot (ZERO orders)."""
+        if not bool(self._call("initialize")):
+            return None
+        try:
+            tinfo = self._call("terminal_info")
+            ainfo = self._call("account_info")
+            if tinfo is None or ainfo is None:
+                return None
+            trade_mode_map = {0: "DEMO", 1: "CONTEST", 2: "REAL"}
+            margin_mode_map = {0: "RETAIL_NETTING", 1: "EXCHANGE", 2: "RETAIL_HEDGING"}
+            ls = str(getattr(ainfo, "login", ""))
+            masked = f"****{ls[-4:]}" if len(ls) >= 4 else "****"
+            sym_name = symbol.upper().strip()
+            tick = self._call("symbol_info_tick", sym_name)
+            sym = self._call("symbol_info", sym_name)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            return {
+                "source": "mt5_python_readonly_adapter",
+                "connected": bool(getattr(tinfo, "connected", False)),
+                "trade_mode": trade_mode_map.get(int(getattr(ainfo, "trade_mode", -1)), "UNKNOWN"),
+                "margin_mode": margin_mode_map.get(int(getattr(ainfo, "margin_mode", -1)), "UNKNOWN"),
+                "masked_login": masked,
+                "broker_server": str(getattr(ainfo, "server", "")),
+                "currency": str(getattr(ainfo, "currency", "USD")),
+                "balance": float(getattr(ainfo, "balance", 0.0)),
+                "equity": float(getattr(ainfo, "equity", 0.0)),
+                "floating_pnl": float(getattr(ainfo, "profit", 0.0)),
+                "margin_used": float(getattr(ainfo, "margin", 0.0)),
+                "free_margin": float(getattr(ainfo, "margin_free", 0.0)),
+                "margin_level": float(getattr(ainfo, "margin_level", 0.0)),
+                "leverage": int(getattr(ainfo, "leverage", 1)),
+                "trade_allowed": bool(getattr(ainfo, "trade_allowed", False)),
+                "expert_trade_allowed": bool(getattr(tinfo, "trade_allowed", False)),
+                "dlls_allowed": bool(getattr(tinfo, "dlls_allowed", False)),
+                "observed_utc": now_iso,
+                "quote": {
+                    "symbol": sym_name,
+                    "bid": float(tick.bid),
+                    "ask": float(tick.ask),
+                    "spread_points": int(getattr(sym, "spread", 0)) if sym is not None else None,
+                    "quote_time_msc": int(tick.time_msc),
+                    "quote_time_utc": datetime.fromtimestamp(tick.time, tz=timezone.utc).isoformat(),
+                }
+                if tick is not None
+                else None,
+            }
+        finally:
+            self._call("shutdown")
+
+    def sample_broker_clock_ticks_readonly(
+        self,
+        *,
+        symbol: str = "XAUUSD",
+        sample_count: int = 6,
+        interval_seconds: float = 5.0,
+        max_wall_seconds: float = 60.0,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Bounded read-only tick timestamp sampling via approved MT5ReadOnlyAdapter calls only."""
+        import time as _time
+
+        bounded_samples = max(1, min(12, int(sample_count)))
+        bounded_interval = max(0.5, min(15.0, float(interval_seconds)))
+        bounded_wall = max(5.0, min(60.0, float(max_wall_seconds)))
+        sym_name = symbol.upper().strip()
+
+        if not bool(self._call("initialize")):
+            raise MT5ReadOnlyError(f"mt5.initialize failed: {self._call('last_error')}")
+        try:
+            ainfo = self._call("account_info")
+            broker_server = str(getattr(ainfo, "server", "unknown")) if ainfo is not None else "unknown"
+            captured: list[dict[str, Any]] = []
+            deadline = _time.monotonic() + bounded_wall
+            for i in range(bounded_samples):
+                if _time.monotonic() > deadline:
+                    break
+                now_utc = datetime.now(timezone.utc)
+                tick = self._call("symbol_info_tick", sym_name)
+                if tick is not None:
+                    captured.append(
+                        {
+                            "sample_index": i + 1,
+                            "local_utc_iso": now_utc.isoformat(),
+                            "broker_tick_time_epoch": int(tick.time),
+                            "broker_tick_time_msc": int(tick.time_msc),
+                            "broker_tick_as_utc_iso": datetime.fromtimestamp(tick.time, tz=timezone.utc).isoformat(),
+                            "bid": float(tick.bid),
+                            "ask": float(tick.ask),
+                            "delta_vs_local_utc_sec": round((tick.time_msc / 1000.0) - now_utc.timestamp(), 3),
+                        }
+                    )
+                if i + 1 < bounded_samples and (_time.monotonic() + bounded_interval) <= deadline:
+                    _time.sleep(bounded_interval)
+            return broker_server, captured
+        finally:
+            self._call("shutdown")

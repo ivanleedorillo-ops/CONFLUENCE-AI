@@ -70,12 +70,15 @@ class PythonEngineBridge
      *
      * @return array<string, mixed>
      */
-    public function v18Status(?string $bridgeRoot = null): array
+    public function v18Status(?string $bridgeRoot = null, bool $probeMt5Readonly = false): array
     {
         $args = ['v18-status'];
         if ($bridgeRoot !== null && trim($bridgeRoot) !== '') {
             $args[] = '--bridge-root';
             $args[] = trim($bridgeRoot);
+        }
+        if ($probeMt5Readonly) {
+            $args[] = '--probe-mt5-readonly';
         }
 
         return $this->invokeCli($args, timeoutSeconds: 45, forwardNimEnv: false);

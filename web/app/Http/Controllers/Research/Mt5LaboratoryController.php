@@ -26,7 +26,9 @@ final class Mt5LaboratoryController extends Controller
     public function status(): JsonResponse
     {
         try {
-            $payload = $this->engineBridge->v18Status();
+            $payload = $this->engineBridge->v18Status(
+                probeMt5Readonly: ! app()->runningUnitTests(),
+            );
         } catch (Throwable $e) {
             $payload = [
                 'ok' => false,

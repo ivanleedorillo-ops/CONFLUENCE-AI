@@ -1,35 +1,39 @@
 //+------------------------------------------------------------------+
 //|                               ConfluenceAI_ExecutionBridge.mq5   |
-//|              CONFLUENCE AI V1.8.1 — Hardened Demo Bridge EA      |
+//|         CONFLUENCE AI V1.8.2 — Final Demo Readiness Bridge EA    |
 //|                                          Apache-2.0 Open Source  |
 //+------------------------------------------------------------------+
-//| V1.8.1 HARDENED EXECUTION BOUNDARY INVARIANTS:                   |
-//| 1. DURABLE DUPLICATE & IN-FLIGHT RECONCILIATION: Persists every  |
-//|    command_id + intent_id to state/processed_intents.log and     |
-//|    tracks state/inflight_intent.txt across terminal restarts.    |
-//| 2. EA-SIDE SIGNED GRANT ENFORCEMENT: Verifies HMAC-SHA256 signed |
-//|    state/active_grant.txt (account, session, symbol, actions,    |
-//|    expiry, max_positions, durable max_entries) on every command. |
-//| 3. FULL-FIELD HMAC-SHA256 & STRICT PARSER: Authenticates ALL 20  |
-//|    command fields incl. max_deviation_points & comment; rejects  |
-//|    wrong protocol_version, duplicate keys, malformed/future msgs.|
-//| 4. DURABLE OWNERSHIP, NETTING GUARD & MANUAL PRECEDENCE IN EA:   |
-//|    Tracks state/ea_positions.tsv + state/consumed_signals.log;   |
-//|    blocks netting collisions & manual-takeover outstanding cmds. |
-//| 5. INDEPENDENT TICKET RECONCILIATION & HONEST UNKNOWN VALUES:    |
-//|    Resolves DEAL_POSITION_ID separately from ResultOrder();      |
-//|    emits real pending_orders, deals, commission/swap or null.    |
-//| 6. FAIL-CLOSED RESTART-SAFE EMERGENCY STOP & ACCOUNT SWITCHING:  |
-//|    Continuous OnTimer account monitor + fail-closed estop file.  |
+//| V1.8.2 EXECUTION-INTEGRITY INVARIANTS (ZERO DLL IMPORTS):        |
+//| 1. SINGLE EXECUTING EA INSTANCE: Terminal-wide GlobalVariableTemp|
+//|    mutex + state/ea_instance.lock with live ChartID verification.|
+//|    Duplicate attachment returns INIT_FAILED immediately.         |
+//| 2. STALE GRANT RESTART INVALIDATION: Mints fresh g_eaBootId on   |
+//|    every OnInit(), deletes pre-restart state/active_grant.txt,   |
+//|    and requires HMAC-verified ea_boot_id == g_eaBootId on grant. |
+//| 3. PRE-DISPATCH GRANT CAPACITY RESERVATION: Durably records      |
+//|    RESERVED before OrderSend in state/grant_reservations_*.log;  |
+//|    accepted/submitted/uncertain orders keep capacity reserved.   |
+//| 4. DURABLE IN-FLIGHT MARKER & FAIL-CLOSED STORAGE QUARANTINE:    |
+//|    Retains state/inflight_intent.txt until outcome, reservation, |
+//|    ownership, processed log, and ACK all persist cleanly; writes |
+//|    state/uncertain_quarantine.json across restarts and fails     |
+//|    closed (g_storageFailClosed) on ANY critical storage error.   |
+//| 5. FIVE DISTINCT MT5 BROKER IDENTIFIERS: Emits order_ticket,     |
+//|    deal_ticket, position_ticket (POSITION_TICKET),               |
+//|    position_identifier (POSITION_IDENTIFIER), and                |
+//|    deal_position_id (DEAL_POSITION_ID) independently everywhere. |
+//| 6. NO g_inAiMutation BOOLEAN RELIANCE: Uses durable broker order |
+//|    correlation (state/ea_ai_orders.log), DEAL_REASON evidence,   |
+//|    and expected AI SL/TP/volume verification for async/OOO txns. |
 //+------------------------------------------------------------------+
 #property copyright "CONFLUENCE AI — Ivan Lee Dorillo"
 #property link      "https://github.com/ivanleedorillo-ops/CONFLUENCE-AI"
-#property version   "1.81"
+#property version   "1.82"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.8.1"
+#define BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.8.2"
 
 //--- Operator-configured inputs (no passwords, no sockets, zero DLL imports)
 input string   InpBridgeSubdir       = "ConfluenceAI"; // Subfolder inside MQL5/Files
@@ -40,10 +44,12 @@ input int      InpHeartbeatSeconds   = 2;              // Heartbeat write cadenc
 input int      InpMaxDeviationPoints = 20;             // Default max slippage deviation in points
 input bool     InpExecutionEnabled   = false;          // Safe default: DISABLED until explicitly enabled
 
-//--- Durable AI Position Ownership record inside EA
+//--- Durable AI Position Ownership record inside EA (distinct ticket & identifier!)
 struct EaOwnedPosition
 {
    ulong  position_ticket;
+   ulong  position_identifier;
+   ulong  deal_position_id;
    string symbol;
    long   magic;
    string intent_id;
@@ -54,11 +60,29 @@ struct EaOwnedPosition
    int    takeover_flag;
 };
 
+//--- Durable correlated AI order/deal ledger (replaces temporary g_inAiMutation flag!)
+struct EaAiOrderRecord
+{
+   ulong  order_ticket;
+   ulong  deal_ticket;
+   ulong  position_ticket;
+   ulong  position_identifier;
+   string action;
+   double exp_vol;
+   double exp_sl;
+   double exp_tp;
+};
+
 //--- Global state
 CTrade           g_trade;
 string           g_sharedSecret          = "";
 string           g_terminalIdentity      = "";
 string           g_accountFp             = "";
+string           g_eaBootId              = "";
+string           g_mutexVarName          = "";
+bool             g_singleInstanceLocked  = false;
+bool             g_storageFailClosed     = false;
+string           g_storageFailReason     = "";
 long             g_lastLogin             = -1;
 string           g_lastServer            = "";
 long             g_lastTradeMode         = -1;
@@ -68,12 +92,20 @@ string           g_activeSessionId       = "";
 string           g_activeGrantId         = "";
 bool             g_emergencyStop         = false;
 bool             g_uncertainQuarantine   = false;
-bool             g_inAiMutation          = false;
 int              g_txSequence            = 0;
 string           g_processedCommandIds[];
 string           g_processedIntentIds[];
 string           g_consumedSignalIds[];
 EaOwnedPosition  g_ownedPositions[];
+EaAiOrderRecord  g_aiOrderRecords[];
+
+//--- Expected broker target during an active AI modify/partial-close (verified by target SL/TP/vol, NOT a blind boolean!)
+bool             g_expectedMutActive     = false;
+ulong            g_expectedMutPosId      = 0;
+ulong            g_expectedMutPosTicket  = 0;
+double           g_expectedMutSl         = 0.0;
+double           g_expectedMutTp         = 0.0;
+double           g_expectedMutVol        = 0.0;
 
 //+------------------------------------------------------------------+
 //| Pure MQL5 SHA-256 and RFC 2104 HMAC-SHA256 (zero DLL imports)    |
@@ -192,6 +224,15 @@ string DealReasonString(const long r)
    return "UNKNOWN";
 }
 
+string DealEntryString(const long e)
+{
+   if(e == DEAL_ENTRY_IN)     return "IN";
+   if(e == DEAL_ENTRY_OUT)    return "OUT";
+   if(e == DEAL_ENTRY_INOUT)  return "INOUT";
+   if(e == DEAL_ENTRY_OUT_BY) return "OUT_BY";
+   return "UNKNOWN";
+}
+
 string OrderTypeString(const long t)
 {
    if(t == ORDER_TYPE_BUY_LIMIT)       return "BUY_LIMIT";
@@ -279,7 +320,7 @@ string ComputeCurrentAccountFingerprint()
 }
 
 //+------------------------------------------------------------------+
-//| File I/O Helpers                                                 |
+//| File I/O Helpers with Explicit Fail-Closed Error Propagation     |
 //+------------------------------------------------------------------+
 string ReadSmallFile(const string relPath, bool &fileOpened)
 {
@@ -303,9 +344,10 @@ bool WriteTextFile(const string relPath, const string body)
    int handle = FileOpen(relPath, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
    if(handle == INVALID_HANDLE)
       return false;
-   FileWriteString(handle, body);
+   uint written = FileWriteString(handle, body);
+   FileFlush(handle);
    FileClose(handle);
-   return true;
+   return (written > 0 || StringLen(body) == 0);
 }
 
 bool AppendLineFile(const string relPath, const string line)
@@ -314,9 +356,121 @@ bool AppendLineFile(const string relPath, const string line)
    if(handle == INVALID_HANDLE)
       return false;
    FileSeek(handle, 0, SEEK_END);
-   FileWriteString(handle, line + "\n");
+   uint written = FileWriteString(handle, line + "\n");
+   FileFlush(handle);
    FileClose(handle);
+   return (written > 0);
+}
+
+void PersistUncertainQuarantine(const string intentId, const string reason)
+{
+   g_uncertainQuarantine = true;
+   string body = "{";
+   body += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
+   body += "\"quarantine_active\":true,";
+   body += "\"intent_id\":\"" + JsonEscape(intentId) + "\",";
+   body += "\"reason\":\"" + JsonEscape(reason) + "\",";
+   body += "\"ea_boot_id\":\"" + JsonEscape(g_eaBootId) + "\",";
+   body += "\"updated_at_utc\":\"" + IsoUtcNow() + "\"";
+   body += "}";
+   WriteTextFile(InpBridgeSubdir + "\\state\\uncertain_quarantine.json", body);
+}
+
+void TripStorageFailClosed(const string reason)
+{
+   g_storageFailClosed = true;
+   g_storageFailReason = reason;
+   g_uncertainQuarantine = true;
+   Print("CONFLUENCE AI V1.8.2 STORAGE FAIL-CLOSED: ", reason);
+   PersistUncertainQuarantine("storage_error", reason);
+}
+
+//+------------------------------------------------------------------+
+//| Single Executing EA Instance Enforcement (Section 1 Item 8)      |
+//+------------------------------------------------------------------+
+bool IsChartStillOpen(const long targetChartId)
+{
+   if(targetChartId <= 0) return false;
+   long cid = ChartFirst();
+   while(cid >= 0)
+   {
+      if(cid == targetChartId) return true;
+      cid = ChartNext(cid);
+   }
+   return false;
+}
+
+bool AcquireSingleInstanceLock()
+{
+   g_mutexVarName = "CAI_V182_LOCK_" + InpAuthorizedSymbol;
+   long myChart = ChartID();
+
+   if(GlobalVariableCheck(g_mutexVarName))
+   {
+      long ownerChart = (long)GlobalVariableGet(g_mutexVarName);
+      if(ownerChart != myChart && IsChartStillOpen(ownerChart))
+      {
+         string blockJson = "{";
+         blockJson += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
+         blockJson += "\"blocked_at_utc\":\"" + IsoUtcNow() + "\",";
+         blockJson += "\"symbol\":\"" + JsonEscape(InpAuthorizedSymbol) + "\",";
+         blockJson += "\"owner_chart_id\":" + IntegerToString(ownerChart) + ",";
+         blockJson += "\"duplicate_chart_id\":" + IntegerToString(myChart);
+         blockJson += "}";
+         WriteTextFile(InpBridgeSubdir + "\\state\\duplicate_instance_blocked.json", blockJson);
+         Print("CONFLUENCE AI V1.8.2 BLOCKED: Another active EA instance already holds ", g_mutexVarName,
+               " (owner ChartID=", ownerChart, ", this ChartID=", myChart, "). Refusing duplicate execution.");
+         g_singleInstanceLocked = false;
+         return false;
+      }
+   }
+
+   GlobalVariableTemp(g_mutexVarName);
+   if(GlobalVariableSet(g_mutexVarName, (double)myChart) == 0)
+   {
+      Print("CONFLUENCE AI V1.8.2 FAIL-CLOSED: Could not acquire terminal mutex ", g_mutexVarName);
+      g_singleInstanceLocked = false;
+      return false;
+   }
+
+   string lockBody = "{";
+   lockBody += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
+   lockBody += "\"symbol\":\"" + JsonEscape(InpAuthorizedSymbol) + "\",";
+   lockBody += "\"chart_id\":" + IntegerToString(myChart) + ",";
+   lockBody += "\"ea_boot_id\":\"" + JsonEscape(g_eaBootId) + "\",";
+   lockBody += "\"acquired_at_utc\":\"" + IsoUtcNow() + "\"";
+   lockBody += "}";
+   if(!WriteTextFile(InpBridgeSubdir + "\\state\\ea_instance.lock", lockBody))
+   {
+      GlobalVariableDel(g_mutexVarName);
+      g_singleInstanceLocked = false;
+      return false;
+   }
+
+   g_singleInstanceLocked = true;
    return true;
+}
+
+bool VerifySingleInstanceStillOwned()
+{
+   if(!g_singleInstanceLocked || g_mutexVarName == "")
+      return false;
+   if(!GlobalVariableCheck(g_mutexVarName))
+      return false;
+   return ((long)GlobalVariableGet(g_mutexVarName) == ChartID());
+}
+
+void ReleaseSingleInstanceLock()
+{
+   if(g_singleInstanceLocked && g_mutexVarName != "" && GlobalVariableCheck(g_mutexVarName))
+   {
+      if((long)GlobalVariableGet(g_mutexVarName) == ChartID())
+      {
+         GlobalVariableDel(g_mutexVarName);
+         FileDelete(InpBridgeSubdir + "\\state\\ea_instance.lock");
+      }
+   }
+   g_singleInstanceLocked = false;
 }
 
 //+------------------------------------------------------------------+
@@ -334,13 +488,12 @@ bool ParseStrictKeyValue(const string body, string &keys[], string &vals[])
       StringReplace(line, "\r", "");
       if(line == "") continue;
       int eq = StringFind(line, "=");
-      if(eq <= 0) return false; // Malformed line
+      if(eq <= 0) return false;
       string k = StringSubstr(line, 0, eq);
       string v = StringSubstr(line, eq + 1);
       StringTrimLeft(k);
       StringTrimRight(k);
       if(k == "") return false;
-      // Reject duplicate/ambiguous keys!
       int n = ArraySize(keys);
       for(int j = 0; j < n; j++)
          if(keys[j] == k)
@@ -369,7 +522,8 @@ string LookupField(const string &keys[], const string &vals[], const string key,
 }
 
 //+------------------------------------------------------------------+
-//| Durable Restart-Safe Duplicate, Signal & Ownership Persistence   |
+//| Durable Restart-Safe Ledgers: Duplicates, Signals, Ownership,    |
+//| Correlated AI Orders, Pre-Dispatch Grant Slots & Quarantine      |
 //+------------------------------------------------------------------+
 bool ArrayContainsStr(const string &arr[], const string needle)
 {
@@ -392,6 +546,7 @@ void LoadDurableState()
    ArrayResize(g_processedIntentIds, 0);
    ArrayResize(g_consumedSignalIds, 0);
    ArrayResize(g_ownedPositions, 0);
+   ArrayResize(g_aiOrderRecords, 0);
 
    bool opened = false;
    string procText = ReadSmallFile(InpBridgeSubdir + "\\state\\processed_intents.log", opened);
@@ -431,40 +586,90 @@ void LoadDurableState()
       for(int i = 0; i < cnt; i++)
       {
          string cols[];
-         if(StringSplit(lines[i], '\t', cols) >= 9)
+         int nCols = StringSplit(lines[i], '\t', cols);
+         if(nCols >= 11)
          {
             int idx = ArraySize(g_ownedPositions);
             ArrayResize(g_ownedPositions, idx + 1);
-            g_ownedPositions[idx].position_ticket = (ulong)StringToInteger(cols[0]);
-            g_ownedPositions[idx].symbol          = cols[1];
-            g_ownedPositions[idx].magic           = StringToInteger(cols[2]);
-            g_ownedPositions[idx].intent_id       = cols[3];
-            g_ownedPositions[idx].signal_id       = cols[4];
-            g_ownedPositions[idx].last_ai_vol     = StringToDouble(cols[5]);
-            g_ownedPositions[idx].last_ai_sl      = StringToDouble(cols[6]);
-            g_ownedPositions[idx].last_ai_tp      = StringToDouble(cols[7]);
-            g_ownedPositions[idx].takeover_flag   = (int)StringToInteger(cols[8]);
+            g_ownedPositions[idx].position_ticket     = (ulong)StringToInteger(cols[0]);
+            g_ownedPositions[idx].position_identifier = (ulong)StringToInteger(cols[1]);
+            g_ownedPositions[idx].deal_position_id    = (ulong)StringToInteger(cols[2]);
+            g_ownedPositions[idx].symbol              = cols[3];
+            g_ownedPositions[idx].magic               = StringToInteger(cols[4]);
+            g_ownedPositions[idx].intent_id           = cols[5];
+            g_ownedPositions[idx].signal_id           = cols[6];
+            g_ownedPositions[idx].last_ai_vol         = StringToDouble(cols[7]);
+            g_ownedPositions[idx].last_ai_sl          = StringToDouble(cols[8]);
+            g_ownedPositions[idx].last_ai_tp          = StringToDouble(cols[9]);
+            g_ownedPositions[idx].takeover_flag       = (int)StringToInteger(cols[10]);
          }
       }
    }
 
-   // Detect crashed in-flight execution across terminal restart -> FAIL-CLOSED QUARANTINE!
-   string inflight = ReadSmallFile(InpBridgeSubdir + "\\state\\inflight_intent.txt", opened);
-   if(opened && StringLen(inflight) > 0)
+   // Load durable correlated AI orders & deals (replaces temporary g_inAiMutation flag!)
+   string ordText = ReadSmallFile(InpBridgeSubdir + "\\state\\ea_ai_orders.log", opened);
+   if(opened)
    {
-      g_uncertainQuarantine = true;
-      Print("CONFLUENCE AI V1.8.1 FAIL-CLOSED: Unresolved inflight intent detected on restart: ", inflight);
+      string lines[];
+      int cnt = StringSplit(ordText, '\n', lines);
+      for(int i = 0; i < cnt; i++)
+      {
+         string cols[];
+         if(StringSplit(lines[i], '\t', cols) >= 8)
+         {
+            int idx = ArraySize(g_aiOrderRecords);
+            ArrayResize(g_aiOrderRecords, idx + 1);
+            g_aiOrderRecords[idx].order_ticket        = (ulong)StringToInteger(cols[0]);
+            g_aiOrderRecords[idx].deal_ticket         = (ulong)StringToInteger(cols[1]);
+            g_aiOrderRecords[idx].position_ticket     = (ulong)StringToInteger(cols[2]);
+            g_aiOrderRecords[idx].position_identifier = (ulong)StringToInteger(cols[3]);
+            g_aiOrderRecords[idx].action              = cols[4];
+            g_aiOrderRecords[idx].exp_vol             = StringToDouble(cols[5]);
+            g_aiOrderRecords[idx].exp_sl              = StringToDouble(cols[6]);
+            g_aiOrderRecords[idx].exp_tp              = StringToDouble(cols[7]);
+         }
+      }
+   }
+
+   // 1. Load persisted uncertain-outcome quarantine across restarts (FAIL-CLOSED if unreadable or corrupted!)
+   string qPath = InpBridgeSubdir + "\\state\\uncertain_quarantine.json";
+   if(FileIsExist(qPath))
+   {
+      string qRaw = ReadSmallFile(qPath, opened);
+      if(!opened || qRaw == "" ||
+         StringFind(qRaw, "\"quarantine_active\":true") >= 0 ||
+         StringFind(qRaw, "\"quarantine_active\": true") >= 0 ||
+         StringFind(qRaw, "\"quarantine_active\"") < 0)
+      {
+         g_uncertainQuarantine = true;
+         Print("CONFLUENCE AI V1.8.2 FAIL-CLOSED: Persisted uncertain quarantine active on restart.");
+      }
+   }
+
+   // 2. Detect unreconciled in-flight intent across terminal restart -> FAIL-CLOSED QUARANTINE!
+   string inflightPath = InpBridgeSubdir + "\\state\\inflight_intent.txt";
+   if(FileIsExist(inflightPath))
+   {
+      string inflight = ReadSmallFile(inflightPath, opened);
+      if(!opened || StringLen(inflight) > 0)
+      {
+         g_uncertainQuarantine = true;
+         PersistUncertainQuarantine("restarted_inflight", "Unreconciled inflight_intent.txt present across restart");
+         Print("CONFLUENCE AI V1.8.2 FAIL-CLOSED: Unreconciled inflight intent detected on restart: ", inflight);
+      }
    }
 }
 
-void PersistOwnedPositions()
+bool PersistOwnedPositions()
 {
    string body = "";
    int n = ArraySize(g_ownedPositions);
    for(int i = 0; i < n; i++)
    {
-      body += StringFormat("%I64u\t%s\t%I64d\t%s\t%s\t%.6f\t%.6f\t%.6f\t%d\n",
+      body += StringFormat("%I64u\t%I64u\t%I64u\t%s\t%I64d\t%s\t%s\t%.6f\t%.6f\t%.6f\t%d\n",
                            g_ownedPositions[i].position_ticket,
+                           g_ownedPositions[i].position_identifier,
+                           g_ownedPositions[i].deal_position_id,
                            g_ownedPositions[i].symbol,
                            g_ownedPositions[i].magic,
                            g_ownedPositions[i].intent_id,
@@ -474,48 +679,160 @@ void PersistOwnedPositions()
                            g_ownedPositions[i].last_ai_tp,
                            g_ownedPositions[i].takeover_flag);
    }
-   WriteTextFile(InpBridgeSubdir + "\\state\\ea_positions.tsv", body);
+   if(!WriteTextFile(InpBridgeSubdir + "\\state\\ea_positions.tsv", body))
+   {
+      TripStorageFailClosed("failed_writing_ea_positions_tsv");
+      return false;
+   }
+   return true;
 }
 
-int FindOwnedPositionIndex(const ulong posTicket)
+bool RecordCorrelatedAiOrder(
+   const ulong orderTicket,
+   const ulong dealTicket,
+   const ulong posTicket,
+   const ulong posId,
+   const string action,
+   const double expVol,
+   const double expSl,
+   const double expTp
+)
 {
+   if(orderTicket == 0 && dealTicket == 0)
+      return true;
+   int idx = ArraySize(g_aiOrderRecords);
+   ArrayResize(g_aiOrderRecords, idx + 1);
+   g_aiOrderRecords[idx].order_ticket        = orderTicket;
+   g_aiOrderRecords[idx].deal_ticket         = dealTicket;
+   g_aiOrderRecords[idx].position_ticket     = posTicket;
+   g_aiOrderRecords[idx].position_identifier = posId;
+   g_aiOrderRecords[idx].action              = action;
+   g_aiOrderRecords[idx].exp_vol             = expVol;
+   g_aiOrderRecords[idx].exp_sl              = expSl;
+   g_aiOrderRecords[idx].exp_tp              = expTp;
+
+   string line = StringFormat("%I64u\t%I64u\t%I64u\t%I64u\t%s\t%.6f\t%.6f\t%.6f\t%s",
+                              orderTicket, dealTicket, posTicket, posId, action,
+                              expVol, expSl, expTp, IsoUtcNow());
+   if(!AppendLineFile(InpBridgeSubdir + "\\state\\ea_ai_orders.log", line))
+   {
+      TripStorageFailClosed("failed_appending_ea_ai_orders_log");
+      return false;
+   }
+   return true;
+}
+
+bool IsCorrelatedAiOrderOrDeal(const ulong orderTicket, const ulong dealTicket)
+{
+   int n = ArraySize(g_aiOrderRecords);
+   for(int i = n - 1; i >= 0; i--)
+   {
+      if(orderTicket > 0 && g_aiOrderRecords[i].order_ticket == orderTicket) return true;
+      if(dealTicket  > 0 && g_aiOrderRecords[i].deal_ticket  == dealTicket)  return true;
+   }
+   return false;
+}
+
+int FindOwnedPositionIndex(const ulong anyPosIdOrTicket)
+{
+   if(anyPosIdOrTicket == 0) return -1;
    int n = ArraySize(g_ownedPositions);
    for(int i = 0; i < n; i++)
-      if(g_ownedPositions[i].position_ticket == posTicket)
+   {
+      if(g_ownedPositions[i].position_ticket == anyPosIdOrTicket ||
+         g_ownedPositions[i].position_identifier == anyPosIdOrTicket ||
+         g_ownedPositions[i].deal_position_id == anyPosIdOrTicket)
          return i;
+   }
    return -1;
 }
 
-void RecordProcessedDurable(const string cmdId, const string intentId, const string status)
+bool RecordProcessedDurable(const string cmdId, const string intentId, const string status)
 {
    if(cmdId != "" && !ArrayContainsStr(g_processedCommandIds, cmdId))
       ArrayAppendStr(g_processedCommandIds, cmdId);
    if(intentId != "" && !ArrayContainsStr(g_processedIntentIds, intentId))
       ArrayAppendStr(g_processedIntentIds, intentId);
-   AppendLineFile(InpBridgeSubdir + "\\state\\processed_intents.log",
-                  cmdId + "\t" + intentId + "\t" + status + "\t" + IsoUtcNow());
+   if(!AppendLineFile(InpBridgeSubdir + "\\state\\processed_intents.log",
+                      cmdId + "\t" + intentId + "\t" + status + "\t" + IsoUtcNow()))
+   {
+      TripStorageFailClosed("failed_appending_processed_intents_log");
+      return false;
+   }
+   return true;
 }
 
-void ConsumeSignalDurable(const string sigId)
+bool ConsumeSignalDurable(const string sigId)
 {
    if(sigId == "" || ArrayContainsStr(g_consumedSignalIds, sigId))
-      return;
+      return true;
    ArrayAppendStr(g_consumedSignalIds, sigId);
-   AppendLineFile(InpBridgeSubdir + "\\state\\consumed_signals.log", sigId);
+   if(!AppendLineFile(InpBridgeSubdir + "\\state\\consumed_signals.log", sigId))
+   {
+      TripStorageFailClosed("failed_appending_consumed_signals_log");
+      return false;
+   }
+   return true;
 }
 
-int ReadGrantEntriesUsed(const string grantId)
+//+------------------------------------------------------------------+
+//| Pre-Dispatch Grant Capacity Reservation Ledger (Section 1 Item 2)|
+//+------------------------------------------------------------------+
+int CountGrantReservedAndUsedSlots(const string grantId, bool &ioOk)
 {
+   ioOk = true;
+   string relPath = InpBridgeSubdir + "\\state\\grant_reservations_" + grantId + ".log";
+   if(!FileIsExist(relPath))
+      return 0;
    bool opened = false;
-   string raw = ReadSmallFile(InpBridgeSubdir + "\\state\\grant_usage_" + grantId + ".txt", opened);
-   if(!opened) return 0;
-   return (int)StringToInteger(raw);
+   string raw = ReadSmallFile(relPath, opened);
+   if(!opened)
+   {
+      ioOk = false;
+      TripStorageFailClosed("unreadable_grant_reservations_log");
+      return 999999; // Fail-closed!
+   }
+   string intents[];
+   string states[];
+   string lines[];
+   int cnt = StringSplit(raw, '\n', lines);
+   for(int i = 0; i < cnt; i++)
+   {
+      string cols[];
+      if(StringSplit(lines[i], '\t', cols) < 2) continue;
+      string iid = cols[0];
+      string st  = cols[1];
+      StringReplace(st, "\r", "");
+      int found = -1;
+      for(int j = 0; j < ArraySize(intents); j++)
+         if(intents[j] == iid) { found = j; break; }
+      if(found >= 0)
+         states[found] = st;
+      else
+      {
+         int n = ArraySize(intents);
+         ArrayResize(intents, n + 1);
+         ArrayResize(states, n + 1);
+         intents[n] = iid;
+         states[n]  = st;
+      }
+   }
+   int activeCount = 0;
+   for(int j = 0; j < ArraySize(states); j++)
+      if(states[j] == "RESERVED" || states[j] == "FILLED")
+         activeCount++;
+   return activeCount;
 }
 
-void IncrementGrantEntriesUsed(const string grantId)
+bool RecordGrantReservationState(const string grantId, const string intentId, const string state)
 {
-   int next = ReadGrantEntriesUsed(grantId) + 1;
-   WriteTextFile(InpBridgeSubdir + "\\state\\grant_usage_" + grantId + ".txt", IntegerToString(next));
+   string relPath = InpBridgeSubdir + "\\state\\grant_reservations_" + grantId + ".log";
+   if(!AppendLineFile(relPath, intentId + "\t" + state + "\t" + IsoUtcNow()))
+   {
+      TripStorageFailClosed("failed_writing_grant_reservation_" + state);
+      return false;
+   }
+   return true;
 }
 
 //+------------------------------------------------------------------+
@@ -541,19 +858,14 @@ bool CheckEmergencyStopFailClosed()
       return false;
    bool opened = false;
    string raw = ReadSmallFile(flagPath, opened);
-   // FAIL-CLOSED: if emergency_stop.json exists but cannot be read or is malformed, halt!
    if(!opened || StringLen(raw) == 0)
    {
       g_emergencyStop = true;
       return true;
    }
    if(StringFind(raw, "\"emergency_stop_active\": true") >= 0 ||
-      StringFind(raw, "\"emergency_stop_active\":true") >= 0)
-   {
-      g_emergencyStop = true;
-      return true;
-   }
-   if(StringFind(raw, "\"emergency_stop_active\"") < 0)
+      StringFind(raw, "\"emergency_stop_active\":true") >= 0 ||
+      StringFind(raw, "\"emergency_stop_active\"") < 0)
    {
       g_emergencyStop = true;
       return true;
@@ -570,11 +882,12 @@ void PersistEmergencyStopFlag(const string reason)
    body += "\"reason\":\"" + JsonEscape(reason) + "\",";
    body += "\"updated_at_utc\":\"" + IsoUtcNow() + "\"";
    body += "}";
-   WriteTextFile(InpBridgeSubdir + "\\state\\emergency_stop.json", body);
+   if(!WriteTextFile(InpBridgeSubdir + "\\state\\emergency_stop.json", body))
+      TripStorageFailClosed("failed_writing_emergency_stop_json");
 }
 
 //+------------------------------------------------------------------+
-//| EA-Side Active Signed Grant Verification (Phase A Item 2)        |
+//| EA-Side Active Signed Grant Verification (includes ea_boot_id!)  |
 //+------------------------------------------------------------------+
 bool ValidateActiveSignedGrant(
    const string reqGrantId,
@@ -582,10 +895,12 @@ bool ValidateActiveSignedGrant(
    const string reqAction,
    const string reqSymbol,
    const string currentFp,
-   string &failReason
+   string &failReason,
+   bool &outStaleBoot
 )
 {
    failReason = "";
+   outStaleBoot = false;
    bool opened = false;
    string raw = ReadSmallFile(InpBridgeSubdir + "\\state\\active_grant.txt", opened);
    if(!opened || raw == "")
@@ -603,6 +918,7 @@ bool ValidateActiveSignedGrant(
    string proto     = LookupField(k, v, "protocol_version", f);
    string grantId   = LookupField(k, v, "grant_id", f);
    string sessionId = LookupField(k, v, "session_id", f);
+   string eaBootId  = LookupField(k, v, "ea_boot_id", f);
    string acctFp    = LookupField(k, v, "account_fingerprint", f);
    string termId    = LookupField(k, v, "terminal_identity", f);
    string authSym   = LookupField(k, v, "authorized_symbol", f);
@@ -626,6 +942,7 @@ bool ValidateActiveSignedGrant(
       "protocol_version=" + proto +
       "|grant_id=" + grantId +
       "|session_id=" + sessionId +
+      "|ea_boot_id=" + eaBootId +
       "|account_fingerprint=" + acctFp +
       "|terminal_identity=" + termId +
       "|authorized_symbol=" + authSym +
@@ -642,6 +959,14 @@ bool ValidateActiveSignedGrant(
    if(g_sharedSecret == "" || HmacSha256Hex(g_sharedSecret, canonical) != sig)
    {
       failReason = "Active grant HMAC-SHA256 verification failed";
+      return false;
+   }
+   // Stale-boot check: grant MUST match THIS EA boot lifetime (prevents post-restart resumption!)
+   if(eaBootId == "" || eaBootId != g_eaBootId)
+   {
+      outStaleBoot = true;
+      failReason = "Stale grant from prior EA/terminal boot (grant ea_boot_id != live " + g_eaBootId + ")";
+      FileDelete(InpBridgeSubdir + "\\state\\active_grant.txt");
       return false;
    }
    if(status != "active")
@@ -677,10 +1002,16 @@ bool ValidateActiveSignedGrant(
    }
    if(reqAction == "market_buy" || reqAction == "market_sell")
    {
-      int used = ReadGrantEntriesUsed(grantId);
-      if(used >= maxEnt)
+      bool ioOk = true;
+      int reservedOrUsed = CountGrantReservedAndUsedSlots(grantId, ioOk);
+      if(!ioOk)
       {
-         failReason = "Grant max_entries limit reached at EA boundary";
+         failReason = "Grant reservation ledger unreadable (fail-closed)";
+         return false;
+      }
+      if(reservedOrUsed >= maxEnt)
+      {
+         failReason = "Grant max_entries (used + reserved) limit reached at EA boundary";
          return false;
       }
       int openAiCount = 0;
@@ -703,18 +1034,18 @@ bool ValidateActiveSignedGrant(
 }
 
 //+------------------------------------------------------------------+
-//| Independent Ticket & Deal Reconciliation (Phase A Items 6 & 7)   |
+//| Independent 5-ID Broker Resolution (Section 1 Item 4)            |
 //+------------------------------------------------------------------+
 bool ResolveDealDetails(
    const ulong dealTicket,
-   ulong &outPositionId,
+   ulong &outDealPositionId,
    double &outCommission,
    double &outSwap,
    double &outFee,
    bool &outHasFinancials
 )
 {
-   outPositionId = 0;
+   outDealPositionId = 0;
    outCommission = 0.0;
    outSwap = 0.0;
    outFee = 0.0;
@@ -724,7 +1055,7 @@ bool ResolveDealDetails(
    HistorySelect(TimeCurrent() - 86400, TimeCurrent() + 120);
    if(!HistoryDealSelect(dealTicket))
       return false;
-   outPositionId = (ulong)HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+   outDealPositionId = (ulong)HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
    outCommission = HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
    outSwap       = HistoryDealGetDouble(dealTicket, DEAL_SWAP);
    outFee        = HistoryDealGetDouble(dealTicket, DEAL_FEE);
@@ -732,10 +1063,36 @@ bool ResolveDealDetails(
    return true;
 }
 
+bool ResolveLivePositionByIdentifier(
+   const ulong dealPositionId,
+   ulong &outPositionTicket,
+   ulong &outPositionIdentifier
+)
+{
+   outPositionTicket = 0;
+   outPositionIdentifier = 0;
+   if(dealPositionId == 0)
+      return false;
+   int total = PositionsTotal();
+   for(int i = 0; i < total; i++)
+   {
+      ulong pt = PositionGetTicket(i);
+      if(pt == 0 || !PositionSelectByTicket(pt)) continue;
+      ulong pid = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      if(pid == dealPositionId)
+      {
+         outPositionTicket = pt;
+         outPositionIdentifier = pid;
+         return true;
+      }
+   }
+   return false;
+}
+
 //+------------------------------------------------------------------+
-//| Write ACK JSON to outbox/<command_id>.ack.json                   |
+//| Write ACK JSON emitting all 5 distinct broker identifiers        |
 //+------------------------------------------------------------------+
-void WriteAck(
+bool WriteAck(
    const string cmdId,
    const string intentId,
    const string status,
@@ -744,6 +1101,8 @@ void WriteAck(
    const ulong orderTicket,
    const ulong dealTicket,
    const ulong posTicket,
+   const ulong posIdentifier,
+   const ulong dealPosId,
    const double execPrice,
    const double execVol,
    const double reqVol,
@@ -767,6 +1126,8 @@ void WriteAck(
    json += "\"order_ticket\":" + (orderTicket > 0 ? IntegerToString((long)orderTicket) : "null") + ",";
    json += "\"deal_ticket\":" + (dealTicket > 0 ? IntegerToString((long)dealTicket) : "null") + ",";
    json += "\"position_ticket\":" + (posTicket > 0 ? IntegerToString((long)posTicket) : "null") + ",";
+   json += "\"position_identifier\":" + (posIdentifier > 0 ? IntegerToString((long)posIdentifier) : "null") + ",";
+   json += "\"deal_position_id\":" + (dealPosId > 0 ? IntegerToString((long)dealPosId) : "null") + ",";
    json += "\"executed_price\":" + (execPrice > 0.0 ? DoubleToString(execPrice, _Digits) : "null") + ",";
    json += "\"executed_volume\":" + (execVol > 0.0 ? DoubleToString(execVol, 4) : "null") + ",";
    json += "\"requested_volume\":" + (reqVol > 0.0 ? DoubleToString(reqVol, 4) : "null") + ",";
@@ -781,11 +1142,16 @@ void WriteAck(
    json += "\"preflight_only\":false";
    json += "}";
 
-   WriteTextFile(InpBridgeSubdir + "\\outbox\\" + cmdId + ".ack.json", json);
+   if(!WriteTextFile(InpBridgeSubdir + "\\outbox\\" + cmdId + ".ack.json", json))
+   {
+      TripStorageFailClosed("failed_writing_ack_json:" + cmdId);
+      return false;
+   }
+   return true;
 }
 
 //+------------------------------------------------------------------+
-//| Publish state/heartbeat.json (positions, pending orders, deals)  |
+//| Publish state/heartbeat.json (5 distinct IDs, boot ID, lock)     |
 //+------------------------------------------------------------------+
 void WriteHeartbeat()
 {
@@ -802,7 +1168,7 @@ void WriteHeartbeat()
    double ask = hasTick ? latestTick.ask : SymbolInfoDouble(InpAuthorizedSymbol, SYMBOL_ASK);
    long spreadPts = SymbolInfoInteger(InpAuthorizedSymbol, SYMBOL_SPREAD);
 
-   // 1. Open positions
+   // 1. Open positions (emits BOTH POSITION_TICKET and POSITION_IDENTIFIER distinctly!)
    string posJson = "[";
    int totalPos = PositionsTotal();
    bool firstPos = true;
@@ -825,7 +1191,8 @@ void WriteHeartbeat()
       double pSwap = PositionGetDouble(POSITION_SWAP);
       string pComment = PositionGetString(POSITION_COMMENT);
       posJson += "{";
-      posJson += "\"position_ticket\":" + IntegerToString((long)posId) + ",";
+      posJson += "\"position_ticket\":" + IntegerToString((long)ticket) + ",";
+      posJson += "\"position_identifier\":" + IntegerToString((long)posId) + ",";
       posJson += "\"symbol\":\"" + JsonEscape(pSym) + "\",";
       posJson += "\"side\":\"" + (pType == POSITION_TYPE_BUY ? "BUY" : "SELL") + "\",";
       posJson += "\"magic_number\":" + IntegerToString(pMagic) + ",";
@@ -841,7 +1208,7 @@ void WriteHeartbeat()
    }
    posJson += "]";
 
-   // 2. Actual pending orders (Phase A Item 7)
+   // 2. Actual pending orders
    string ordJson = "[";
    int totalOrd = OrdersTotal();
    bool firstOrd = true;
@@ -866,7 +1233,7 @@ void WriteHeartbeat()
    }
    ordJson += "]";
 
-   // 3. Recent broker deal history (last 20 deals within 24h)
+   // 3. Recent broker deal history (distinguishes deal_ticket, order_ticket, deal_position_id, live position_ticket!)
    string dealJson = "[";
    if(HistorySelect(TimeCurrent() - 86400, TimeCurrent() + 120))
    {
@@ -879,12 +1246,18 @@ void WriteHeartbeat()
          if(dTicket == 0) continue;
          if(!firstDeal) dealJson += ",";
          firstDeal = false;
+         ulong dPosId = (ulong)HistoryDealGetInteger(dTicket, DEAL_POSITION_ID);
+         ulong livePt = 0, livePid = 0;
+         ResolveLivePositionByIdentifier(dPosId, livePt, livePid);
          dealJson += "{";
          dealJson += "\"deal_ticket\":" + IntegerToString((long)dTicket) + ",";
          dealJson += "\"order_ticket\":" + IntegerToString((long)HistoryDealGetInteger(dTicket, DEAL_ORDER)) + ",";
-         dealJson += "\"position_ticket\":" + IntegerToString((long)HistoryDealGetInteger(dTicket, DEAL_POSITION_ID)) + ",";
+         dealJson += "\"deal_position_id\":" + IntegerToString((long)dPosId) + ",";
+         dealJson += "\"position_identifier\":" + IntegerToString((long)dPosId) + ",";
+         dealJson += "\"position_ticket\":" + (livePt > 0 ? IntegerToString((long)livePt) : "null") + ",";
          dealJson += "\"symbol\":\"" + JsonEscape(HistoryDealGetString(dTicket, DEAL_SYMBOL)) + "\",";
          dealJson += "\"deal_reason\":\"" + DealReasonString(HistoryDealGetInteger(dTicket, DEAL_REASON)) + "\",";
+         dealJson += "\"deal_entry\":\"" + DealEntryString(HistoryDealGetInteger(dTicket, DEAL_ENTRY)) + "\",";
          dealJson += "\"volume\":" + DoubleToString(HistoryDealGetDouble(dTicket, DEAL_VOLUME), 4) + ",";
          dealJson += "\"price\":" + DoubleToString(HistoryDealGetDouble(dTicket, DEAL_PRICE), _Digits) + ",";
          dealJson += "\"commission\":" + DoubleToString(HistoryDealGetDouble(dTicket, DEAL_COMMISSION), 4) + ",";
@@ -900,7 +1273,11 @@ void WriteHeartbeat()
    string json = "{";
    json += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
    json += "\"ea_name\":\"ConfluenceAI_ExecutionBridge\",";
-   json += "\"ea_version\":\"1.8.1\",";
+   json += "\"ea_version\":\"1.8.2\",";
+   json += "\"ea_boot_id\":\"" + JsonEscape(g_eaBootId) + "\",";
+   json += "\"ea_chart_id\":" + IntegerToString(ChartID()) + ",";
+   json += "\"single_instance_locked\":" + (VerifySingleInstanceStillOwned() ? "true" : "false") + ",";
+   json += "\"storage_fail_closed\":" + (g_storageFailClosed ? "true" : "false") + ",";
    json += "\"heartbeat_seq\":" + IntegerToString(g_heartbeatSeq) + ",";
    json += "\"session_id\":\"" + JsonEscape(g_activeSessionId) + "\",";
    json += "\"active_grant_id\":\"" + JsonEscape(g_activeGrantId) + "\",";
@@ -941,7 +1318,7 @@ void WriteHeartbeat()
 }
 
 //+------------------------------------------------------------------+
-//| Continuous Account-Switch Monitor inside EA (Phase A Item 10)    |
+//| Continuous Account-Switch Monitor inside EA                      |
 //+------------------------------------------------------------------+
 void CheckAccountIdentityContinuity()
 {
@@ -988,7 +1365,7 @@ void ProcessCommandFile(const string fileName)
    string relPath = InpBridgeSubdir + "\\inbox\\" + fileName;
    bool opened = false;
    string body = ReadSmallFile(relPath, opened);
-   FileDelete(relPath); // Consume atomically
+   FileDelete(relPath);
    if(!opened || body == "")
       return;
 
@@ -996,7 +1373,7 @@ void ProcessCommandFile(const string fileName)
    if(!ParseStrictKeyValue(body, k, v))
    {
       WriteAck(fileName, "", "malformed_rejected", -101, "Malformed or duplicate-key command file rejected",
-               0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
       return;
    }
 
@@ -1017,6 +1394,7 @@ void ProcessCommandFile(const string fileName)
    double sl      = StringToDouble(LookupField(k, v, "stop_loss", f));
    double tp      = StringToDouble(LookupField(k, v, "take_profit", f));
    ulong  ticket  = (ulong)StringToInteger(LookupField(k, v, "position_ticket", f));
+   ulong  posIdIn = (ulong)StringToInteger(LookupField(k, v, "position_identifier", f));
    int    devPts  = (int)StringToInteger(LookupField(k, v, "max_deviation_points", f));
    string comment = LookupField(k, v, "comment", f);
    string issued  = LookupField(k, v, "issued_at_utc", f);
@@ -1027,37 +1405,51 @@ void ProcessCommandFile(const string fileName)
    {
       WriteAck(cmdId != "" ? cmdId : fileName, intent, "malformed_rejected", -102,
                "Missing required identifiers or forbidden characters in command",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
    if(proto != BRIDGE_PROTOCOL_VER)
    {
       WriteAck(cmdId, intent, "protocol_rejected", -103, "Protocol version mismatch",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
-   // Durable duplicate check across restarts (command_id AND intent_id!)
    if(ArrayContainsStr(g_processedCommandIds, cmdId) || ArrayContainsStr(g_processedIntentIds, intent))
    {
       WriteAck(cmdId, intent, "duplicate_rejected", -1, "Duplicate command_id or intent_id rejected (durable)",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
-   // Emergency stop command always honored & persisted durably
    if(action == "emergency_stop")
    {
       PersistEmergencyStopFlag("command_emergency_stop:" + cmdId);
       RecordProcessedDurable(cmdId, intent, "emergency_acknowledged");
       WriteAck(cmdId, intent, "emergency_acknowledged", 0, "Emergency stop persisted in EA",
-               0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
       WriteHeartbeat();
       return;
    }
 
-   // Gate 1: Full-field HMAC-SHA256 authentication (all 20 execution fields!)
+   // Gate 0: Single-instance lock & fail-closed storage integrity
+   if(!VerifySingleInstanceStillOwned())
+   {
+      RecordProcessedDurable(cmdId, intent, "rejected");
+      WriteAck(cmdId, intent, "rejected", -22, "Single executing EA instance mutex lost; refusing execution",
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+      return;
+   }
+   if(g_storageFailClosed)
+   {
+      WriteAck(cmdId, intent, "storage_fail_closed_rejected", -21,
+               "EA storage fail-closed active: " + g_storageFailReason,
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+      return;
+   }
+
+   // Gate 1: Full-field HMAC-SHA256 authentication (all 21 execution fields incl. position_identifier!)
    string canonical =
       "protocol_version=" + proto +
       "|command_id=" + cmdId +
@@ -1075,6 +1467,7 @@ void ProcessCommandFile(const string fileName)
       "|stop_loss=" + DoubleToString(sl, 6) +
       "|take_profit=" + DoubleToString(tp, 6) +
       "|position_ticket=" + IntegerToString((long)ticket) +
+      "|position_identifier=" + IntegerToString((long)posIdIn) +
       "|max_deviation_points=" + IntegerToString(devPts) +
       "|comment=" + comment +
       "|issued_at_utc=" + issued +
@@ -1084,11 +1477,11 @@ void ProcessCommandFile(const string fileName)
    {
       RecordProcessedDurable(cmdId, intent, "auth_rejected");
       WriteAck(cmdId, intent, "auth_rejected", -2, "Full-field HMAC-SHA256 authentication failed",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
-   // Gate 2: Timestamp & expiration check (reject expired, invalid, or future-dated commands)
+   // Gate 2: Timestamp & expiration check
    datetime issTs = ParseIsoUtc(issued);
    datetime expTs = ParseIsoUtc(expires);
    datetime nowGmt = TimeGMT();
@@ -1096,7 +1489,7 @@ void ProcessCommandFile(const string fileName)
    {
       RecordProcessedDurable(cmdId, intent, "expired_rejected");
       WriteAck(cmdId, intent, "expired_rejected", -14, "Command expired or invalid timestamp window",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
@@ -1106,7 +1499,7 @@ void ProcessCommandFile(const string fileName)
    {
       RecordProcessedDurable(cmdId, intent, "account_mode_rejected");
       WriteAck(cmdId, intent, "account_mode_rejected", -3, "BLOCKED: Connected MT5 account is NOT DEMO",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
@@ -1115,7 +1508,7 @@ void ProcessCommandFile(const string fileName)
    {
       RecordProcessedDurable(cmdId, intent, "account_mode_rejected");
       WriteAck(cmdId, intent, "account_mode_rejected", -4, "BLOCKED: Account fingerprint mismatch",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
@@ -1124,43 +1517,50 @@ void ProcessCommandFile(const string fileName)
    {
       RecordProcessedDurable(cmdId, intent, "rejected");
       WriteAck(cmdId, intent, "rejected", -5, "Execution disabled, uncertain quarantine, or emergency stop active in EA",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
-   // Gate 5: Exact symbol & magic match + EA-side active signed grant verification
+   // Gate 5: Exact symbol & magic match + EA-side active signed grant verification (with ea_boot_id!)
    if(symbol != InpAuthorizedSymbol || magic != InpStrategyMagic || devPts < 1 || devPts > 200)
    {
       RecordProcessedDurable(cmdId, intent, "rejected");
       WriteAck(cmdId, intent, "rejected", -6, "Symbol, magic number, or max_deviation_points invalid",
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
    string grantErr = "";
-   if(!ValidateActiveSignedGrant(grantId, sessId, action, symbol, currentFp, grantErr))
+   bool isStaleBoot = false;
+   if(!ValidateActiveSignedGrant(grantId, sessId, action, symbol, currentFp, grantErr, isStaleBoot))
    {
-      RecordProcessedDurable(cmdId, intent, "grant_rejected");
-      WriteAck(cmdId, intent, "grant_rejected", -15, "EA grant check failed: " + grantErr,
-               0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+      string stCode = isStaleBoot ? "stale_boot_grant_rejected" : "grant_rejected";
+      int retCode   = isStaleBoot ? -20 : -15;
+      RecordProcessedDurable(cmdId, intent, stCode);
+      WriteAck(cmdId, intent, stCode, retCode, "EA grant check failed: " + grantErr,
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
       return;
    }
 
    // Gate 6: Netting collision, consumed signal, durable ownership & manual takeover check inside EA
-   if(action == "market_buy" || action == "market_sell")
+   bool isEntryAction = (action == "market_buy" || action == "market_sell");
+   ulong targetLiveTicket = 0;
+   ulong targetLivePosId  = 0;
+
+   if(isEntryAction)
    {
       if(vol <= 0.0 || sl <= 0.0)
       {
          RecordProcessedDurable(cmdId, intent, "rejected");
          WriteAck(cmdId, intent, "rejected", -7, "Market entry requires positive volume and mandatory protective SL",
-                  0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
          return;
       }
       if(sigId != "" && ArrayContainsStr(g_consumedSignalIds, sigId))
       {
          RecordProcessedDurable(cmdId, intent, "manual_takeover_rejected");
          WriteAck(cmdId, intent, "manual_takeover_rejected", -16, "Signal already consumed or manually closed",
-                  0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
          return;
       }
       long mmode = AccountInfoInteger(ACCOUNT_MARGIN_MODE);
@@ -1178,7 +1578,7 @@ void ProcessCommandFile(const string fileName)
                   RecordProcessedDurable(cmdId, intent, "netting_collision_rejected");
                   WriteAck(cmdId, intent, "netting_collision_rejected", -17,
                            "NETTING COLLISION BLOCKED inside EA: manual/unmanaged exposure exists on " + symbol,
-                           0, 0, pid, 0, 0, vol, sl, tp, false, 0, 0, 0);
+                           0, 0, pt, pid, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
                   return;
                }
             }
@@ -1187,23 +1587,31 @@ void ProcessCommandFile(const string fileName)
    }
    else if(action == "modify_sl" || action == "modify_tp" || action == "close_position" || action == "partial_close")
    {
-      if(ticket == 0 || !PositionSelectByTicket(ticket))
+      bool selected = (ticket > 0 && PositionSelectByTicket(ticket));
+      if(!selected && posIdIn > 0)
+      {
+         ulong foundPt = 0, foundPid = 0;
+         if(ResolveLivePositionByIdentifier(posIdIn, foundPt, foundPid))
+            selected = PositionSelectByTicket(foundPt);
+      }
+      if(!selected)
       {
          RecordProcessedDurable(cmdId, intent, "rejected");
-         WriteAck(cmdId, intent, "rejected", -8, "Position ticket not found",
-                  0, 0, ticket, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         WriteAck(cmdId, intent, "rejected", -8, "Position ticket/identifier not found",
+                  0, 0, ticket, posIdIn, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
          return;
       }
-      ulong pid = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
-      int idx = FindOwnedPositionIndex(pid);
+      targetLiveTicket = (ulong)PositionGetInteger(POSITION_TICKET);
+      targetLivePosId  = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      int idx = FindOwnedPositionIndex(targetLivePosId);
+      if(idx < 0) idx = FindOwnedPositionIndex(targetLiveTicket);
       if(PositionGetString(POSITION_SYMBOL) != symbol || PositionGetInteger(POSITION_MAGIC) != InpStrategyMagic || idx < 0)
       {
          RecordProcessedDurable(cmdId, intent, "manual_takeover_rejected");
          WriteAck(cmdId, intent, "manual_takeover_rejected", -18, "Position is unmanaged or not in durable EA ownership",
-                  0, 0, pid, 0, 0, vol, sl, tp, false, 0, 0, 0);
+                  0, 0, targetLiveTicket, targetLivePosId, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
          return;
       }
-      // Check if human intervened externally while command was queued!
       double liveVol = PositionGetDouble(POSITION_VOLUME);
       double liveSl  = PositionGetDouble(POSITION_SL);
       double liveTp  = PositionGetDouble(POSITION_TP);
@@ -1217,19 +1625,40 @@ void ProcessCommandFile(const string fileName)
          RecordProcessedDurable(cmdId, intent, "manual_takeover_rejected");
          WriteAck(cmdId, intent, "manual_takeover_rejected", -19,
                   "HUMAN INTERVENTION PRECEDENCE inside EA: manual edit detected; outstanding AI command blocked",
-                  0, 0, pid, 0, 0, vol, sl, tp, false, 0, 0, 0);
+                  0, 0, targetLiveTicket, targetLivePosId, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
          return;
       }
    }
 
-   // Write durable in-flight marker BEFORE sending to broker (restart-safe crash recovery!)
-   WriteTextFile(InpBridgeSubdir + "\\state\\inflight_intent.txt", cmdId + "\t" + intent + "\t" + action + "\t" + IsoUtcNow());
+   // Gate 7: PRE-DISPATCH GRANT CAPACITY RESERVATION & DURABLE IN-FLIGHT MARKER (fail closed on write error!)
+   if(isEntryAction)
+   {
+      if(!RecordGrantReservationState(grantId, intent, "RESERVED"))
+      {
+         WriteAck(cmdId, intent, "storage_fail_closed_rejected", -21,
+                  "Failed persisting pre-dispatch grant reservation; aborted before broker send",
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+   }
+   string inflightPath = InpBridgeSubdir + "\\state\\inflight_intent.txt";
+   if(!WriteTextFile(inflightPath, cmdId + "\t" + intent + "\t" + grantId + "\t" + action + "\t" + IsoUtcNow()))
+   {
+      TripStorageFailClosed("failed_writing_inflight_intent_txt");
+      WriteAck(cmdId, intent, "storage_fail_closed_rejected", -21,
+               "Failed writing durable inflight_intent.txt; aborted before broker send",
+               0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+      return;
+   }
 
    g_trade.SetExpertMagicNumber(InpStrategyMagic);
    g_trade.SetDeviationInPoints(devPts);
-   g_inAiMutation = true;
 
    bool ok = false;
+   double targetSlForMut = sl;
+   double targetTpForMut = tp;
+   double targetVolForMut = vol;
+
    if(action == "market_buy")
       ok = g_trade.Buy(vol, symbol, 0.0, sl, tp, comment);
    else if(action == "market_sell")
@@ -1238,46 +1667,51 @@ void ProcessCommandFile(const string fileName)
    {
       double newSl = (action == "modify_sl") ? sl : PositionGetDouble(POSITION_SL);
       double newTp = (action == "modify_tp") ? tp : PositionGetDouble(POSITION_TP);
+      double curVol = PositionGetDouble(POSITION_VOLUME);
       if(newSl <= 0.0)
       {
-         g_inAiMutation = false;
-         FileDelete(InpBridgeSubdir + "\\state\\inflight_intent.txt");
          RecordProcessedDurable(cmdId, intent, "rejected");
-         WriteAck(cmdId, intent, "rejected", -9, "Refused removing protective stop-loss",
-                  0, 0, ticket, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         bool ackOk = WriteAck(cmdId, intent, "rejected", -9, "Refused removing protective stop-loss",
+                               0, 0, targetLiveTicket, targetLivePosId, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         if(ackOk && !g_storageFailClosed) FileDelete(inflightPath);
          return;
       }
-      ok = g_trade.PositionModify(ticket, newSl, newTp);
+      targetSlForMut = newSl;
+      targetTpForMut = newTp;
+      targetVolForMut = curVol;
+      g_expectedMutActive    = true;
+      g_expectedMutPosId     = targetLivePosId;
+      g_expectedMutPosTicket = targetLiveTicket;
+      g_expectedMutSl        = newSl;
+      g_expectedMutTp        = newTp;
+      g_expectedMutVol       = curVol;
+      ok = g_trade.PositionModify(targetLiveTicket, newSl, newTp);
+      g_expectedMutActive    = false;
    }
    else if(action == "close_position")
-      ok = g_trade.PositionClose(ticket);
+      ok = g_trade.PositionClose(targetLiveTicket);
    else if(action == "partial_close")
-      ok = g_trade.PositionClosePartial(ticket, vol);
+      ok = g_trade.PositionClosePartial(targetLiveTicket, vol);
    else if(action == "cancel_pending")
    {
       if(ticket == 0 || !OrderSelect(ticket) || OrderGetInteger(ORDER_MAGIC) != InpStrategyMagic || OrderGetString(ORDER_SYMBOL) != symbol)
       {
-         g_inAiMutation = false;
-         FileDelete(InpBridgeSubdir + "\\state\\inflight_intent.txt");
          RecordProcessedDurable(cmdId, intent, "rejected");
-         WriteAck(cmdId, intent, "rejected", -12, "Refused cancelling non-AI-owned pending order",
-                  ticket, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         bool ackOk = WriteAck(cmdId, intent, "rejected", -12, "Refused cancelling non-AI-owned pending order",
+                               ticket, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         if(ackOk && !g_storageFailClosed) FileDelete(inflightPath);
          return;
       }
       ok = g_trade.OrderDelete(ticket);
    }
    else
    {
-      g_inAiMutation = false;
-      FileDelete(InpBridgeSubdir + "\\state\\inflight_intent.txt");
       RecordProcessedDurable(cmdId, intent, "rejected");
-      WriteAck(cmdId, intent, "rejected", -13, "Unsupported action rejected explicitly",
-               0, 0, ticket, 0, 0, vol, sl, tp, false, 0, 0, 0);
+      bool ackOk = WriteAck(cmdId, intent, "rejected", -13, "Unsupported action rejected explicitly",
+                            0, 0, ticket, posIdIn, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+      if(ackOk && !g_storageFailClosed) FileDelete(inflightPath);
       return;
    }
-
-   g_inAiMutation = false;
-   FileDelete(InpBridgeSubdir + "\\state\\inflight_intent.txt");
 
    int   ret         = (int)g_trade.ResultRetcode();
    ulong orderTicket = g_trade.ResultOrder();
@@ -1285,22 +1719,34 @@ void ProcessCommandFile(const string fileName)
    double execPrice  = g_trade.ResultPrice();
    double execVol    = g_trade.ResultVolume();
 
-   // Independent ticket & financial reconciliation (NEVER assume order_ticket == position_ticket!)
-   ulong resolvedPosId = (action == "modify_sl" || action == "modify_tp" || action == "close_position" || action == "partial_close") ? ticket : 0;
+   // Independent 5-ID & financial reconciliation (NEVER assume order_ticket == position_ticket == position_identifier!)
+   ulong dealPosId   = 0;
+   ulong resolvedPt  = targetLiveTicket;
+   ulong resolvedPid = targetLivePosId;
    double comm = 0.0, swp = 0.0, fee = 0.0;
    bool hasFin = false;
    if(dealTicket > 0)
    {
-      ulong dealPosId = 0;
       if(ResolveDealDetails(dealTicket, dealPosId, comm, swp, fee, hasFin) && dealPosId > 0)
-         resolvedPosId = dealPosId;
+      {
+         resolvedPid = dealPosId;
+         ulong livePt = 0, livePid = 0;
+         if(ResolveLivePositionByIdentifier(dealPosId, livePt, livePid))
+         {
+            resolvedPt  = livePt;
+            resolvedPid = livePid;
+         }
+      }
    }
+
+   // Record broker-returned order_ticket & deal_ticket in durable AI correlation ledger!
+   RecordCorrelatedAiOrder(orderTicket, dealTicket, resolvedPt, resolvedPid, action, targetVolForMut, targetSlForMut, targetTpForMut);
 
    string status = "rejected";
    if(ret == TRADE_RETCODE_TIMEOUT || ret == TRADE_RETCODE_CONNECTION || !TerminalInfoInteger(TERMINAL_CONNECTED))
    {
       status = "uncertain_outcome";
-      g_uncertainQuarantine = true;
+      PersistUncertainQuarantine(intent, "broker_timeout_or_connection_loss");
    }
    else if(ok && ret == TRADE_RETCODE_PLACED)
    {
@@ -1318,65 +1764,92 @@ void ProcessCommandFile(const string fileName)
          status = "closed";
       else if(action == "cancel_pending")
          status = "cancelled";
-      else if(resolvedPosId == 0)
+      else if(resolvedPt == 0 || resolvedPid == 0 || dealPosId == 0)
       {
-         // Fill retcode without resolvable DEAL_POSITION_ID -> uncertain until reconciled!
          status = "uncertain_outcome";
-         g_uncertainQuarantine = true;
+         PersistUncertainQuarantine(intent, "fill_retcode_missing_resolved_position_ids");
       }
       else
          status = (execVol > 0.0 && execVol < vol - 1e-6) ? "partial_fill" : "filled";
    }
 
-   // Persist durable AI ownership & grant entry count updates
-   if((status == "filled" || status == "partial_fill") && resolvedPosId > 0)
+   // Finalize reservation, durable ownership, processed ledger, and ACK BEFORE clearing inflight_intent.txt!
+   bool allReconciledCleanly = true;
+
+   if(isEntryAction)
    {
-      IncrementGrantEntriesUsed(grantId);
-      ConsumeSignalDurable(sigId);
-      int idx = FindOwnedPositionIndex(resolvedPosId);
-      if(idx < 0)
+      if(status == "filled" || status == "partial_fill")
       {
-         idx = ArraySize(g_ownedPositions);
-         ArrayResize(g_ownedPositions, idx + 1);
+         allReconciledCleanly = allReconciledCleanly && RecordGrantReservationState(grantId, intent, "FILLED");
+         allReconciledCleanly = allReconciledCleanly && ConsumeSignalDurable(sigId);
+         int idx = FindOwnedPositionIndex(resolvedPid);
+         if(idx < 0)
+         {
+            idx = ArraySize(g_ownedPositions);
+            ArrayResize(g_ownedPositions, idx + 1);
+         }
+         g_ownedPositions[idx].position_ticket     = resolvedPt;
+         g_ownedPositions[idx].position_identifier = resolvedPid;
+         g_ownedPositions[idx].deal_position_id    = dealPosId;
+         g_ownedPositions[idx].symbol              = symbol;
+         g_ownedPositions[idx].magic               = InpStrategyMagic;
+         g_ownedPositions[idx].intent_id           = intent;
+         g_ownedPositions[idx].signal_id           = sigId;
+         g_ownedPositions[idx].last_ai_vol         = execVol > 0.0 ? execVol : vol;
+         g_ownedPositions[idx].last_ai_sl          = sl;
+         g_ownedPositions[idx].last_ai_tp          = tp;
+         g_ownedPositions[idx].takeover_flag       = 0;
+         allReconciledCleanly = allReconciledCleanly && PersistOwnedPositions();
       }
-      g_ownedPositions[idx].position_ticket = resolvedPosId;
-      g_ownedPositions[idx].symbol          = symbol;
-      g_ownedPositions[idx].magic           = InpStrategyMagic;
-      g_ownedPositions[idx].intent_id       = intent;
-      g_ownedPositions[idx].signal_id       = sigId;
-      g_ownedPositions[idx].last_ai_vol     = execVol > 0.0 ? execVol : vol;
-      g_ownedPositions[idx].last_ai_sl      = sl;
-      g_ownedPositions[idx].last_ai_tp      = tp;
-      g_ownedPositions[idx].takeover_flag   = 0;
-      PersistOwnedPositions();
+      else if(status == "accepted" || status == "submitted" || status == "uncertain_outcome")
+      {
+         // KEEP reservation RESERVED and KEEP inflight_intent.txt until explicitly reconciled!
+         allReconciledCleanly = false;
+      }
+      else
+      {
+         // Clean broker rejection -> release pre-dispatch reservation
+         allReconciledCleanly = allReconciledCleanly && RecordGrantReservationState(grantId, intent, "RELEASED");
+      }
    }
-   else if(status == "modified" && resolvedPosId > 0)
+   else if(status == "modified" && resolvedPid > 0)
    {
-      int idx = FindOwnedPositionIndex(resolvedPosId);
+      int idx = FindOwnedPositionIndex(resolvedPid);
       if(idx >= 0)
       {
-         if(action == "modify_sl") g_ownedPositions[idx].last_ai_sl = sl;
-         if(action == "modify_tp") g_ownedPositions[idx].last_ai_tp = tp;
-         PersistOwnedPositions();
+         if(action == "modify_sl") g_ownedPositions[idx].last_ai_sl = targetSlForMut;
+         if(action == "modify_tp") g_ownedPositions[idx].last_ai_tp = targetTpForMut;
+         allReconciledCleanly = allReconciledCleanly && PersistOwnedPositions();
       }
    }
-   else if(status == "closed" && resolvedPosId > 0)
+   else if(status == "closed" && resolvedPid > 0)
    {
-      int idx = FindOwnedPositionIndex(resolvedPosId);
+      int idx = FindOwnedPositionIndex(resolvedPid);
       if(idx >= 0)
       {
-         if(action == "partial_close" && PositionSelectByTicket(resolvedPosId))
+         if(action == "partial_close" && PositionSelectByTicket(resolvedPt))
             g_ownedPositions[idx].last_ai_vol = PositionGetDouble(POSITION_VOLUME);
          else
             g_ownedPositions[idx].last_ai_vol = 0.0;
-         PersistOwnedPositions();
+         allReconciledCleanly = allReconciledCleanly && PersistOwnedPositions();
       }
    }
+   else if(status == "uncertain_outcome")
+   {
+      allReconciledCleanly = false;
+   }
 
-   RecordProcessedDurable(cmdId, intent, status);
-   WriteAck(cmdId, intent, status, ret, g_trade.ResultRetcodeDescription(),
-            orderTicket, dealTicket, resolvedPosId, execPrice, execVol, vol, sl, tp,
-            hasFin, comm, swp, fee);
+   allReconciledCleanly = allReconciledCleanly && RecordProcessedDurable(cmdId, intent, status);
+   allReconciledCleanly = allReconciledCleanly && WriteAck(
+      cmdId, intent, status, ret, g_trade.ResultRetcodeDescription(),
+      orderTicket, dealTicket, resolvedPt, resolvedPid, dealPosId,
+      execPrice, execVol, vol, sl, tp, hasFin, comm, swp, fee
+   );
+
+   // ONLY delete durable inflight_intent.txt when outcome, reservation, ownership, processed log & ACK ALL reconciled cleanly!
+   if(allReconciledCleanly && !g_storageFailClosed && !g_uncertainQuarantine)
+      FileDelete(inflightPath);
+
    WriteHeartbeat();
 }
 
@@ -1386,27 +1859,58 @@ void ProcessCommandFile(const string fileName)
 int OnInit()
 {
    g_terminalIdentity = TerminalInfoString(TERMINAL_DATA_PATH);
+   g_eaBootId = StringFormat("eaboot-%I64d-%I64u-%I64d", (long)TimeGMT(), GetTickCount64(), ChartID());
+
+   // Enforce single executing EA instance across the MT5 terminal!
+   if(!AcquireSingleInstanceLock())
+      return INIT_FAILED;
+
+   // Prevent stale pre-restart grants from EVER resuming execution after EA or terminal restart!
+   string grantPath = InpBridgeSubdir + "\\state\\active_grant.txt";
+   if(FileIsExist(grantPath))
+   {
+      FileDelete(grantPath);
+      string invBody = "{";
+      invBody += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
+      invBody += "\"event\":\"stale_grant_invalidated_on_ea_restart\",";
+      invBody += "\"new_ea_boot_id\":\"" + JsonEscape(g_eaBootId) + "\",";
+      invBody += "\"invalidated_at_utc\":\"" + IsoUtcNow() + "\"";
+      invBody += "}";
+      WriteTextFile(InpBridgeSubdir + "\\state\\grant_invalidated_on_restart.json", invBody);
+      Print("CONFLUENCE AI V1.8.2: Deleted pre-restart active_grant.txt; fresh boot authorization required.");
+   }
+
    LoadBridgeSecret();
    LoadDurableState();
    CheckEmergencyStopFailClosed();
    CheckAccountIdentityContinuity();
    EventSetMillisecondTimer(MathMax(250, InpPollMilliseconds));
    WriteHeartbeat();
-   Print("CONFLUENCE AI V1.8.1 Bridge initialized. TradeMode=", TradeModeString(AccountInfoInteger(ACCOUNT_TRADE_MODE)),
+   Print("CONFLUENCE AI V1.8.2 Bridge initialized. BootID=", g_eaBootId,
+         " TradeMode=", TradeModeString(AccountInfoInteger(ACCOUNT_TRADE_MODE)),
          " ExecutionEnabled=", InpExecutionEnabled ? "true" : "false",
          " EmergencyStop=", g_emergencyStop ? "true" : "false",
-         " UncertainQuarantine=", g_uncertainQuarantine ? "true" : "false");
+         " UncertainQuarantine=", g_uncertainQuarantine ? "true" : "false",
+         " StorageFailClosed=", g_storageFailClosed ? "true" : "false");
    return INIT_SUCCEEDED;
 }
 
 void OnDeinit(const int reason)
 {
    EventKillTimer();
-   PersistOwnedPositions();
+   if(!g_storageFailClosed)
+      PersistOwnedPositions();
+   ReleaseSingleInstanceLock();
 }
 
 void OnTimer()
 {
+   if(!VerifySingleInstanceStillOwned())
+   {
+      TripStorageFailClosed("single_instance_mutex_ownership_lost");
+      WriteHeartbeat();
+      return;
+   }
    CheckAccountIdentityContinuity();
    CheckEmergencyStopFailClosed();
    if(g_sharedSecret == "")
@@ -1428,21 +1932,104 @@ void OnTimer()
       WriteHeartbeat();
 }
 
+//+------------------------------------------------------------------+
+//| Broker-Evidence Transaction Classifier (NO g_inAiMutation flag!) |
+//+------------------------------------------------------------------+
 void OnTradeTransaction(
    const MqlTradeTransaction &trans,
    const MqlTradeRequest &request,
    const MqlTradeResult &result
 )
 {
-   // If an AI-owned position changed outside g_inAiMutation -> human intervention takeover!
-   if(!g_inAiMutation && trans.position > 0)
+   string dealReason = "NONE";
+   string dealEntry  = "NONE";
+   ulong  dealPosId  = 0;
+   long   dealMagic  = 0;
+   ulong  livePt     = 0;
+   ulong  livePid    = trans.position;
+
+   if(trans.deal > 0)
    {
-      int idx = FindOwnedPositionIndex(trans.position);
-      if(idx >= 0)
+      HistorySelect(TimeCurrent() - 86400, TimeCurrent() + 120);
+      if(HistoryDealSelect(trans.deal))
       {
-         g_ownedPositions[idx].takeover_flag = 1;
-         ConsumeSignalDurable(g_ownedPositions[idx].signal_id);
-         PersistOwnedPositions();
+         dealReason = DealReasonString(HistoryDealGetInteger(trans.deal, DEAL_REASON));
+         dealEntry  = DealEntryString(HistoryDealGetInteger(trans.deal, DEAL_ENTRY));
+         dealPosId  = (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
+         dealMagic  = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
+         if(dealPosId > 0) livePid = dealPosId;
+      }
+   }
+
+   if(livePid > 0)
+   {
+      ulong foundPt = 0, foundPid = 0;
+      if(ResolveLivePositionByIdentifier(livePid, foundPt, foundPid))
+      {
+         livePt  = foundPt;
+         livePid = foundPid;
+      }
+      else if(PositionSelectByTicket(trans.position))
+      {
+         livePt  = (ulong)PositionGetInteger(POSITION_TICKET);
+         livePid = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      }
+   }
+
+   bool correlatedAi = IsCorrelatedAiOrderOrDeal(trans.order, trans.deal);
+   string classification = "OBSERVED";
+   int idx = FindOwnedPositionIndex(livePid > 0 ? livePid : trans.position);
+
+   if(idx >= 0)
+   {
+      if(trans.type == TRADE_TRANSACTION_DEAL_ADD && trans.deal > 0)
+      {
+         if(dealReason == "CLIENT" || dealReason == "MOBILE" || dealReason == "WEB")
+         {
+            g_ownedPositions[idx].takeover_flag = 1;
+            ConsumeSignalDurable(g_ownedPositions[idx].signal_id);
+            PersistOwnedPositions();
+            classification = "MANUAL_DEAL_INTERVENTION";
+         }
+         else if(dealReason == "SL" || dealReason == "TP" || dealReason == "SO")
+         {
+            classification = "BROKER_" + dealReason + "_EXIT";
+         }
+         else if(dealReason == "EXPERT" && (correlatedAi || dealMagic == InpStrategyMagic))
+         {
+            classification = "AI_CORRELATED_DEAL";
+         }
+         else
+         {
+            g_ownedPositions[idx].takeover_flag = 1;
+            ConsumeSignalDurable(g_ownedPositions[idx].signal_id);
+            PersistOwnedPositions();
+            classification = "UNCORRELATED_DEAL_TAKEOVER";
+         }
+      }
+      else if(trans.type == TRADE_TRANSACTION_POSITION)
+      {
+         bool matchesExpectedAi =
+            (MathAbs(trans.price_sl - g_ownedPositions[idx].last_ai_sl) <= _Point * 2.0 &&
+             MathAbs(trans.price_tp - g_ownedPositions[idx].last_ai_tp) <= _Point * 2.0 &&
+             (trans.volume <= 0.0 || MathAbs(trans.volume - g_ownedPositions[idx].last_ai_vol) <= 1e-5))
+            ||
+            (g_expectedMutActive &&
+             (livePid == g_expectedMutPosId || livePt == g_expectedMutPosTicket) &&
+             MathAbs(trans.price_sl - g_expectedMutSl) <= _Point * 2.0 &&
+             MathAbs(trans.price_tp - g_expectedMutTp) <= _Point * 2.0);
+
+         if(matchesExpectedAi)
+         {
+            classification = "AI_VERIFIED_POSITION_STATE";
+         }
+         else
+         {
+            g_ownedPositions[idx].takeover_flag = 1;
+            ConsumeSignalDurable(g_ownedPositions[idx].signal_id);
+            PersistOwnedPositions();
+            classification = "MANUAL_POSITION_MODIFICATION";
+         }
       }
    }
 
@@ -1454,13 +2041,18 @@ void OnTradeTransaction(
    json += "\"tx_type\":" + IntegerToString((int)trans.type) + ",";
    json += "\"order_ticket\":" + IntegerToString((long)trans.order) + ",";
    json += "\"deal_ticket\":" + IntegerToString((long)trans.deal) + ",";
-   json += "\"position_ticket\":" + IntegerToString((long)trans.position) + ",";
+   json += "\"position_ticket\":" + (livePt > 0 ? IntegerToString((long)livePt) : "null") + ",";
+   json += "\"position_identifier\":" + (livePid > 0 ? IntegerToString((long)livePid) : "null") + ",";
+   json += "\"deal_position_id\":" + (dealPosId > 0 ? IntegerToString((long)dealPosId) : "null") + ",";
+   json += "\"deal_reason\":\"" + dealReason + "\",";
+   json += "\"deal_entry\":\"" + dealEntry + "\",";
+   json += "\"correlated_ai_order\":" + (correlatedAi ? "true" : "false") + ",";
+   json += "\"classification\":\"" + classification + "\",";
    json += "\"symbol\":\"" + JsonEscape(trans.symbol) + "\",";
    json += "\"price\":" + DoubleToString(trans.price, _Digits) + ",";
    json += "\"stop_loss\":" + DoubleToString(trans.price_sl, _Digits) + ",";
    json += "\"take_profit\":" + DoubleToString(trans.price_tp, _Digits) + ",";
    json += "\"volume\":" + DoubleToString(trans.volume, 4) + ",";
-   json += "\"by_ai_mutation\":" + (g_inAiMutation ? "true" : "false") + ",";
    json += "\"account_trade_mode\":\"" + TradeModeString(AccountInfoInteger(ACCOUNT_TRADE_MODE)) + "\",";
    json += "\"account_fingerprint\":\"" + ComputeCurrentAccountFingerprint() + "\"";
    json += "}";

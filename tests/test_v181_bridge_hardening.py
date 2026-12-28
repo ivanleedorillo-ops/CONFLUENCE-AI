@@ -298,13 +298,17 @@ def test_heartbeat_freshness_monotonicity_pending_orders_and_phase_c_setup_sync(
     raw_secret = (bridge_root / "bridge.key").read_text(encoding="utf-8").strip()
     assert raw_secret not in json.dumps(prep)
 
-    # Write a realistic V1.8.1 non-executing DEMO heartbeat (with raw quote_time_msc, pending_orders, recent_deals)
+    # Write a realistic V1.8.2 non-executing DEMO heartbeat (with raw quote_time_msc, pending_orders, recent_deals)
     fs = LocalBridgeFilesystem(bridge_root)
     now = datetime.now(timezone.utc)
     hb_payload = {
         "protocol_version": BRIDGE_PROTOCOL_VERSION,
         "ea_name": "ConfluenceAI_ExecutionBridge",
-        "ea_version": "1.8.1",
+        "ea_version": "1.8.2",
+        "ea_boot_id": "eaboot-test-042",
+        "ea_chart_id": 123456,
+        "single_instance_locked": True,
+        "storage_fail_closed": False,
         "heartbeat_seq": 42,
         "session_id": "sess-obs-01",
         "active_grant_id": "",

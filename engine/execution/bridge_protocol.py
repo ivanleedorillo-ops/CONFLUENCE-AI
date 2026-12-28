@@ -1,20 +1,12 @@
-"""Versioned, local-only HMAC-SHA256 IPC contract between Python gateway and MQL5 EA (V1.8.1 Hardened).
+"""Versioned, local-only HMAC-SHA256 IPC contract between Python gateway and MQL5 EA (V1.8.2 Hardened).
 
-V1.8.1 HARDENING IMPROVEMENTS:
-- Protocol version `confluence-mt5-bridge-v1.8.1` strictly validated on both Python and MQL5 sides.
-- Authenticates EVERY execution-relevant field: protocol_version, command_id, intent_id, session_id,
-  grant_id, action, symbol, expected_trade_mode, expected_account_fingerprint, magic_number,
-  strategy_version, signal_id, volume, stop_loss, take_profit, position_ticket,
-  max_deviation_points, comment, issued_at_utc, expires_at_utc.
-- Rejects pipe (`|`), newline, or control characters in fields to prevent canonical string ambiguity.
-- Adds signed EA-side `SignedGrantEnvelope` (`state/active_grant.txt`) so the EA enforces active
-  account-bound grants, session identity, expiration, revocation, permitted actions, max positions,
-  and max entries directly at the final execution boundary.
-- Distinguishes submitted, accepted, partial_fill, filled, rejected, and uncertain_outcome explicitly.
-- Keeps unknown commission, swap, and position_ticket strictly `None` (never fabricated 0.0 or
-  conflating order_ticket with position_ticket).
-- Adds heartbeat_seq, session_id, original raw quote_time_msc/quote_time_utc, pending_orders,
-  recent_deals, and heartbeat freshness/monotonicity validation.
+V1.8.2 EXECUTION-INTEGRITY IMPROVEMENTS:
+- Protocol version `confluence-mt5-bridge-v1.8.2` strictly validated on both sides.
+- Binds `ea_boot_id` inside `SignedGrantEnvelope` (and verifies it in HMAC-SHA256) so stale grants
+  from prior EA or terminal restarts can NEVER resume execution.
+- Distinguishes ALL FIVE broker identifiers cleanly across commands, ACKs, heartbeats, and DB:
+  `order_ticket`, `deal_ticket`, `position_ticket`, `position_identifier`, `deal_position_id`.
+- Adds `ea_boot_id`, `ea_chart_id`, `single_instance_locked`, `storage_fail_closed` to `BridgeHeartbeat`.
 """
 
 from __future__ import annotations
@@ -30,7 +22,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-BRIDGE_PROTOCOL_VERSION = "confluence-mt5-bridge-v1.8.1"
+BRIDGE_PROTOCOL_VERSION = "confluence-mt5-bridge-v1.8.2"
 
 _UNSAFE_FIELD_CHARS = re.compile(r"[\r\n\x00|]")
 
@@ -60,9 +52,11 @@ AckStatus = Literal[
     "expired_rejected",
     "auth_rejected",
     "grant_rejected",
+    "stale_boot_grant_rejected",
     "account_mode_rejected",
     "netting_collision_rejected",
     "manual_takeover_rejected",
+    "storage_fail_closed_rejected",
     "emergency_acknowledged",
     "uncertain_outcome",
     "unknown_outcome",
@@ -101,6 +95,7 @@ def canonical_signing_string(payload: dict[str, Any]) -> str:
         "stop_loss",
         "take_profit",
         "position_ticket",
+        "position_identifier",
         "max_deviation_points",
         "comment",
         "issued_at_utc",
@@ -120,11 +115,12 @@ def canonical_signing_string(payload: dict[str, Any]) -> str:
 
 
 def canonical_grant_signing_string(payload: dict[str, Any]) -> str:
-    """Deterministic canonical signing string for EA-enforced `state/active_grant.txt`."""
+    """Deterministic canonical signing string for EA-enforced `state/active_grant.txt` (includes ea_boot_id!)."""
     keys = (
         "protocol_version",
         "grant_id",
         "session_id",
+        "ea_boot_id",
         "account_fingerprint",
         "terminal_identity",
         "authorized_symbol",
@@ -179,7 +175,7 @@ class BridgeCommandEnvelope(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    protocol_version: Literal["confluence-mt5-bridge-v1.8.1"] = BRIDGE_PROTOCOL_VERSION
+    protocol_version: Literal["confluence-mt5-bridge-v1.8.2"] = BRIDGE_PROTOCOL_VERSION
     command_id: str = Field(min_length=8, max_length=64)
     intent_id: str = Field(min_length=8, max_length=64)
     session_id: str = Field(min_length=4, max_length=64)
@@ -195,6 +191,7 @@ class BridgeCommandEnvelope(BaseModel):
     stop_loss: float = Field(default=0.0, ge=0.0)
     take_profit: float = Field(default=0.0, ge=0.0)
     position_ticket: int = Field(default=0, ge=0)
+    position_identifier: int = Field(default=0, ge=0)
     max_deviation_points: int = Field(default=20, ge=1, le=200)
     comment: str = Field(default="", max_length=31)
     issued_at_utc: str
@@ -233,7 +230,6 @@ class BridgeCommandEnvelope(BaseModel):
         return verify_command_signature(self.model_dump(), self.hmac_sha256, secret)
 
     def to_pipe_record(self) -> str:
-        """Serialize to deterministic key=value lines (no duplicate keys, exact float format)."""
         data = self.model_dump()
         lines: list[str] = []
         for k, v in data.items():
@@ -266,13 +262,14 @@ def parse_pipe_record_strict(text: str) -> dict[str, str]:
 
 
 class SignedGrantEnvelope(BaseModel):
-    """HMAC-SHA256 signed grant synced to MQL5 EA `state/active_grant.txt`."""
+    """HMAC-SHA256 signed grant synced to MQL5 EA `state/active_grant.txt` (bound to ea_boot_id!)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    protocol_version: Literal["confluence-mt5-bridge-v1.8.1"] = BRIDGE_PROTOCOL_VERSION
+    protocol_version: Literal["confluence-mt5-bridge-v1.8.2"] = BRIDGE_PROTOCOL_VERSION
     grant_id: str = Field(min_length=4, max_length=64)
     session_id: str = Field(min_length=4, max_length=64)
+    ea_boot_id: str = Field(min_length=4, max_length=96)
     account_fingerprint: str = Field(min_length=64, max_length=64)
     terminal_identity: str = Field(min_length=1, max_length=256)
     authorized_symbol: str = Field(min_length=3, max_length=32)
@@ -299,6 +296,7 @@ def build_signed_grant_envelope(
     *,
     grant_id: str,
     session_id: str,
+    ea_boot_id: str,
     account_fingerprint: str,
     terminal_identity: str,
     authorized_symbol: str,
@@ -317,6 +315,7 @@ def build_signed_grant_envelope(
         "protocol_version": BRIDGE_PROTOCOL_VERSION,
         "grant_id": grant_id,
         "session_id": session_id,
+        "ea_boot_id": ea_boot_id,
         "account_fingerprint": account_fingerprint,
         "terminal_identity": terminal_identity,
         "authorized_symbol": authorized_symbol.upper().strip(),
@@ -351,6 +350,7 @@ def build_signed_command(
     stop_loss: float = 0.0,
     take_profit: float = 0.0,
     position_ticket: int = 0,
+    position_identifier: int = 0,
     max_deviation_points: int = 20,
     comment: str | None = None,
     ttl_seconds: int = 30,
@@ -384,6 +384,7 @@ def build_signed_command(
         "stop_loss": round(float(stop_loss), 6),
         "take_profit": round(float(take_profit), 6),
         "position_ticket": int(position_ticket),
+        "position_identifier": int(position_identifier),
         "max_deviation_points": int(max_deviation_points),
         "comment": safe_comment,
         "issued_at_utc": now.isoformat(),
@@ -394,11 +395,7 @@ def build_signed_command(
 
 
 class BridgeAck(BaseModel):
-    """Transaction acknowledgement returned by the MQL5 EA (or mock transport).
-
-    IMPORTANT: Unknown commission, swap, or position_ticket remain strictly `None` —
-    NEVER fabricated as 0.0 and NEVER assuming `order_ticket == position_ticket`.
-    """
+    """Transaction acknowledgement distinguishing all 5 MT5 broker IDs independently."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -411,6 +408,8 @@ class BridgeAck(BaseModel):
     order_ticket: int | None = None
     deal_ticket: int | None = None
     position_ticket: int | None = None
+    position_identifier: int | None = None
+    deal_position_id: int | None = None
     executed_price: float | None = None
     executed_volume: float | None = None
     requested_volume: float | None = None
@@ -426,13 +425,17 @@ class BridgeAck(BaseModel):
 
 
 class BridgeHeartbeat(BaseModel):
-    """Periodic EA heartbeat carrying authoritative terminal, account, quote, pending orders & deals."""
+    """Periodic EA heartbeat carrying ea_boot_id, single-instance lock, distinct IDs, orders & deals."""
 
     model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
     protocol_version: str = BRIDGE_PROTOCOL_VERSION
     ea_name: str = "ConfluenceAI_ExecutionBridge"
-    ea_version: str = "1.8.1"
+    ea_version: str = "1.8.2"
+    ea_boot_id: str = ""
+    ea_chart_id: int = 0
+    single_instance_locked: bool = False
+    storage_fail_closed: bool = False
     heartbeat_seq: int = Field(default=0, ge=0)
     session_id: str = ""
     active_grant_id: str = ""

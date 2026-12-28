@@ -276,8 +276,17 @@ def main(argv: list[str] | None = None) -> int:
     v18s = sub.add_parser("v18-status", help="Read-only V1.8 MT5 Trading Laboratory snapshot (never submits orders).")
     v18s.add_argument("--bridge-root", default=None)
     v18s.add_argument("--live-clock-query", action="store_true")
+    v18s.add_argument("--probe-mt5-readonly", action="store_true")
     v18c = sub.add_parser("v18-clock-check", help="Run read-only V1.8 10-point clock-integrity gate check.")
     v18c.add_argument("--live-windows-query", action="store_true")
+    v18bp = sub.add_parser(
+        "v18-broker-clock-probe",
+        help="Bounded read-only broker-vs-UTC clock diagnostic (max 12 samples / 60s; never modifies clock or data).",
+    )
+    v18bp.add_argument("--symbol", default="XAUUSD")
+    v18bp.add_argument("--samples", type=int, default=6)
+    v18bp.add_argument("--interval", type=float, default=5.0)
+    v18bp.add_argument("--confirm-readonly-clock-probe", action="store_true")
     sub.add_parser("v18-v162-status", help="Inspect V1.6.2 matched learning-effectiveness production readiness.")
     sub.add_parser("v18-v173-status", help="Inspect V1.7.3 frozen proposal manifests (12+2+7=21 arms).")
     v18sd = sub.add_parser("v18-dual-engine-control", help="Control V1.8 dual-engine lifecycle (startup_reconcile|shutdown|emergency_stop).")
@@ -898,6 +907,7 @@ def main(argv: list[str] | None = None) -> int:
             storage,
             bridge_root=Path(args.bridge_root) if args.bridge_root else None,
             run_live_clock_query=bool(args.live_clock_query),
+            probe_mt5_readonly=bool(args.probe_mt5_readonly),
         )
         return _emit({"ok": True, **snap})
 
@@ -912,6 +922,26 @@ def main(argv: list[str] | None = None) -> int:
             run_live_windows_query=bool(args.live_windows_query),
         )
         return _emit({"ok": True, "clock_gate": gate, "observation_preservation": obs})
+
+    if args.command == "v18-broker-clock-probe":
+        if not args.confirm_readonly_clock_probe:
+            return _emit(
+                {
+                    "ok": False,
+                    "error": "Refusing bounded broker clock probe without explicit --confirm-readonly-clock-probe flag.",
+                    "broker_orders_submitted": 0,
+                    "windows_clock_modified": False,
+                },
+                exit_code=1,
+            )
+        from engine.execution.market_intelligence import run_bounded_broker_clock_probe
+
+        res = run_bounded_broker_clock_probe(
+            symbol=args.symbol,
+            sample_count=args.samples,
+            interval_seconds=args.interval,
+        )
+        return _emit(res, exit_code=0 if res.get("ok") else 1)
 
     if args.command == "v18-v162-status":
         from agents.v162_orchestrator import inspect_v162_production_status

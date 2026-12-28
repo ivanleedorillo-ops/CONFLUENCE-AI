@@ -138,6 +138,8 @@ class LocalFileBridgeTransport(BridgeTransport):
             return {"ok": False, "preflight_only": True, "reason": "EA emergency stop is active"}
         if hb.uncertain_quarantine_active:
             return {"ok": False, "preflight_only": True, "reason": "EA uncertain-outcome quarantine is active"}
+        if hb.storage_fail_closed:
+            return {"ok": False, "preflight_only": True, "reason": "EA storage fail-closed state is active"}
         if hb.session_id and hb.session_id != env.session_id:
             return {"ok": False, "preflight_only": True, "reason": "EA session_id mismatch"}
         return {"ok": True, "preflight_only": True, "reason": "EA heartbeat & DEMO preflight passed (not a fill)"}
@@ -218,10 +220,14 @@ class LocalFileBridgeTransport(BridgeTransport):
 
 
 class MockBrokerTransport(BridgeTransport):
-    """Deterministic in-memory mock broker mirroring V1.8.1 EA verification rules.
+    """Deterministic in-memory mock broker mirroring V1.8.2 EA verification rules.
 
-    Generates DISTINCT order_ticket (800001+), deal_ticket (700001+), and position_ticket (900001+)
-    so tests prove independent ticket reconciliation without ever assuming order == position.
+    Generates DISTINCT broker identifiers across all 5 MT5 spaces:
+    - order_ticket (800001+)
+    - deal_ticket (700001+)
+    - position_ticket (900001+)
+    - position_identifier (600001+)
+    - deal_position_id (matches position_identifier, distinct from order_ticket & position_ticket!)
     """
 
     def __init__(
@@ -231,11 +237,16 @@ class MockBrokerTransport(BridgeTransport):
         secret: str,
         bid: float = 2650.00,
         ask: float = 2650.25,
+        ea_boot_id: str = "eaboot-mock-001",
     ) -> None:
         self.account = account
         self.secret = secret
         self.bid = bid
         self.ask = ask
+        self.ea_boot_id = ea_boot_id
+        self.ea_chart_id: int = 10001
+        self.single_instance_locked: bool = True
+        self.storage_fail_closed: bool = False
         self.positions: dict[int, BrokerPositionState] = {}
         self.pending_orders: list[dict[str, Any]] = []
         self.closed_deals: list[dict[str, Any]] = []
@@ -244,10 +255,12 @@ class MockBrokerTransport(BridgeTransport):
         self.seen_intent_ids: set[str] = set()
         self.synced_grant: SignedGrantEnvelope | None = None
         self.ea_grant_entries_used: dict[str, int] = {}
+        self.ea_grant_reserved_intents: dict[str, set[str]] = {}
         self.emergency_stopped: bool = False
         self._next_order_ticket: int = 800001
         self._next_deal_ticket: int = 700001
         self._next_position_ticket: int = 900001
+        self._next_position_identifier: int = 600001
         self._hb_seq: int = 0
         self.next_outcome_override: Literal[
             "normal",
@@ -264,6 +277,12 @@ class MockBrokerTransport(BridgeTransport):
         self.partial_fill_ratio: float = 0.5
         self.simulated_slippage_price: float = 0.0
 
+    def simulate_ea_restart(self, *, new_boot_id: str | None = None) -> str:
+        """Simulate EA or terminal restart: mints fresh ea_boot_id and invalidates prior active grant."""
+        self.ea_boot_id = new_boot_id or f"eaboot-mock-restarted-{uuid.uuid4().hex[:8]}"
+        self.synced_grant = None
+        return self.ea_boot_id
+
     def sync_signed_grant(self, grant_env: SignedGrantEnvelope) -> None:
         if not grant_env.verify_hmac(self.secret):
             raise ValueError("Invalid grant HMAC rejected by mock EA.")
@@ -274,6 +293,11 @@ class MockBrokerTransport(BridgeTransport):
         now = datetime.now(timezone.utc)
         return BridgeHeartbeat(
             protocol_version=BRIDGE_PROTOCOL_VERSION,
+            ea_version="1.8.2",
+            ea_boot_id=self.ea_boot_id,
+            ea_chart_id=self.ea_chart_id,
+            single_instance_locked=self.single_instance_locked,
+            storage_fail_closed=self.storage_fail_closed,
             heartbeat_seq=self._hb_seq,
             session_id=self.synced_grant.session_id if self.synced_grant else "",
             active_grant_id=self.synced_grant.grant_id if self.synced_grant else "",
@@ -368,9 +392,32 @@ class MockBrokerTransport(BridgeTransport):
                 received_at_utc=now_iso,
             )
 
-        # EA-side signed grant validation if synced
+        if self.storage_fail_closed:
+            return BridgeAck(
+                command_id=env.command_id,
+                intent_id=env.intent_id,
+                status="storage_fail_closed_rejected",
+                broker_retcode=-21,
+                broker_message="Mock EA storage fail-closed active",
+                account_trade_mode=self.account.trade_mode.value,
+                account_fingerprint=self.account.account_fingerprint,
+                received_at_utc=now_iso,
+            )
+
+        # EA-side signed grant validation including ea_boot_id & pre-dispatch reservation cap
         if self.synced_grant is not None:
             g = self.synced_grant
+            if g.ea_boot_id != self.ea_boot_id:
+                return BridgeAck(
+                    command_id=env.command_id,
+                    intent_id=env.intent_id,
+                    status="stale_boot_grant_rejected",
+                    broker_retcode=-20,
+                    broker_message="Stale grant from prior EA boot rejected",
+                    account_trade_mode=self.account.trade_mode.value,
+                    account_fingerprint=self.account.account_fingerprint,
+                    received_at_utc=now_iso,
+                )
             if (
                 g.status != "active"
                 or g.grant_id != env.grant_id
@@ -390,17 +437,19 @@ class MockBrokerTransport(BridgeTransport):
                 )
             if env.action in ("market_buy", "market_sell"):
                 used = self.ea_grant_entries_used.get(g.grant_id, 0)
-                if used >= g.max_entries:
+                reserved = self.ea_grant_reserved_intents.setdefault(g.grant_id, set())
+                if (used + len(reserved)) >= g.max_entries:
                     return BridgeAck(
                         command_id=env.command_id,
                         intent_id=env.intent_id,
                         status="grant_rejected",
                         broker_retcode=-15,
-                        broker_message="EA grant max_entries reached",
+                        broker_message="EA grant max_entries (used + reserved) reached",
                         account_trade_mode=self.account.trade_mode.value,
                         account_fingerprint=self.account.account_fingerprint,
                         received_at_utc=now_iso,
                     )
+                reserved.add(env.intent_id)
 
         mode = self.next_outcome_override
         self.next_outcome_override = "normal"
@@ -437,6 +486,8 @@ class MockBrokerTransport(BridgeTransport):
             )
 
         if mode == "rejected":
+            if self.synced_grant is not None:
+                self.ea_grant_reserved_intents.get(self.synced_grant.grant_id, set()).discard(env.intent_id)
             return BridgeAck(
                 command_id=env.command_id,
                 intent_id=env.intent_id,
@@ -451,6 +502,7 @@ class MockBrokerTransport(BridgeTransport):
         if mode in ("submitted", "accepted"):
             ord_t = self._next_order_ticket
             self._next_order_ticket += 1
+            # NOTE: pre-dispatch slot STAYS RESERVED for accepted/submitted orders!
             return BridgeAck(
                 command_id=env.command_id,
                 intent_id=env.intent_id,
@@ -460,6 +512,8 @@ class MockBrokerTransport(BridgeTransport):
                 order_ticket=ord_t,
                 deal_ticket=None,
                 position_ticket=None,
+                position_identifier=None,
+                deal_position_id=None,
                 requested_volume=env.volume,
                 stop_loss=env.stop_loss,
                 take_profit=env.take_profit,
@@ -479,9 +533,11 @@ class MockBrokerTransport(BridgeTransport):
             self._next_deal_ticket += 1
             pos_t = self._next_position_ticket
             self._next_position_ticket += 1
+            pos_id = self._next_position_identifier
+            self._next_position_identifier += 1
 
             if mode == "missing_position_ticket":
-                # Simulate EA unable to resolve DEAL_POSITION_ID -> MUST NOT substitute ord_t!
+                # Simulate EA unable to resolve DEAL_POSITION_ID -> MUST NOT substitute ord_t! Slot stays reserved!
                 return BridgeAck(
                     command_id=env.command_id,
                     intent_id=env.intent_id,
@@ -491,6 +547,8 @@ class MockBrokerTransport(BridgeTransport):
                     order_ticket=ord_t,
                     deal_ticket=deal_t,
                     position_ticket=None,
+                    position_identifier=None,
+                    deal_position_id=None,
                     requested_volume=env.volume,
                     commission=None,
                     swap=None,
@@ -505,9 +563,11 @@ class MockBrokerTransport(BridgeTransport):
             filled_vol = round(env.volume * self.partial_fill_ratio, 4) if mode == "partial_fill" else env.volume
             status = "partial_fill" if mode == "partial_fill" else "filled"
             if self.synced_grant is not None:
+                self.ea_grant_reserved_intents.get(self.synced_grant.grant_id, set()).discard(env.intent_id)
                 self.ea_grant_entries_used[self.synced_grant.grant_id] = self.ea_grant_entries_used.get(self.synced_grant.grant_id, 0) + 1
             self.positions[pos_t] = BrokerPositionState(
                 position_ticket=pos_t,
+                position_identifier=pos_id,
                 symbol=env.symbol,
                 side=side,
                 magic_number=env.magic_number,
@@ -530,6 +590,8 @@ class MockBrokerTransport(BridgeTransport):
                 order_ticket=ord_t,
                 deal_ticket=deal_t,
                 position_ticket=pos_t,
+                position_identifier=pos_id,
+                deal_position_id=pos_id,
                 executed_price=fill_price,
                 executed_volume=filled_vol,
                 requested_volume=env.volume,
@@ -603,6 +665,8 @@ class MockBrokerTransport(BridgeTransport):
                     {
                         "deal_ticket": deal_t,
                         "position_ticket": env.position_ticket,
+                        "position_identifier": bp.position_identifier,
+                        "deal_position_id": bp.position_identifier,
                         "deal_reason": "EXPERT",
                         "price": close_price,
                         "volume": closed_vol,
@@ -615,6 +679,8 @@ class MockBrokerTransport(BridgeTransport):
                 broker_retcode=10009,
                 broker_message="Position closed",
                 position_ticket=env.position_ticket,
+                position_identifier=bp.position_identifier,
+                deal_position_id=bp.position_identifier,
                 deal_ticket=deal_t,
                 executed_price=close_price,
                 executed_volume=closed_vol,
@@ -655,6 +721,8 @@ class MockBrokerTransport(BridgeTransport):
             {
                 "deal_ticket": self._next_deal_ticket,
                 "position_ticket": ticket,
+                "position_identifier": bp.position_identifier,
+                "deal_position_id": bp.position_identifier,
                 "deal_reason": "CLIENT",
                 "price": close_price or (self.bid if bp.side == "BUY" else self.ask),
                 "profit": profit,
@@ -677,7 +745,7 @@ class MockBrokerTransport(BridgeTransport):
 
 
 class DemoExecutionGateway:
-    """Single isolated authority for authorized MT5 demo broker mutations (V1.8.1 Hardened).
+    """Single isolated authority for authorized MT5 demo broker mutations (V1.8.2 Final Demo Readiness).
 
     LLM agents NEVER receive a reference to this class.
     """
@@ -685,6 +753,8 @@ class DemoExecutionGateway:
     INTENTS_REL_PATH = Path("execution_events/execution_intents.json")
     EVENTS_REL_PATH = Path("execution_events/gateway_events.jsonl")
     ESTOP_REL_PATH = Path("checkpoints/gateway_emergency_stop.json")
+    QUARANTINE_REL_PATH = Path("checkpoints/gateway_uncertain_quarantine.json")
+    INFLIGHT_REL_PATH = Path("checkpoints/gateway_inflight_intent.json")
 
     def __init__(
         self,
@@ -708,13 +778,22 @@ class DemoExecutionGateway:
         self.bridge_secret = bridge_secret or generate_bridge_secret()
         self.magic_number = int(magic_number)
         self.entries_paused: bool = False
+        self.storage_fail_closed: bool = False
+        self.storage_fail_reason: str | None = None
         self._intents_path = self.storage.resolve_safe_path(self.INTENTS_REL_PATH)
         self._events_path = self.storage.resolve_safe_path(self.EVENTS_REL_PATH)
         self._estop_path = self.storage.resolve_safe_path(self.ESTOP_REL_PATH)
+        self._quarantine_path = self.storage.resolve_safe_path(self.QUARANTINE_REL_PATH)
+        self._inflight_path = self.storage.resolve_safe_path(self.INFLIGHT_REL_PATH)
 
         # Restart-safe fail-closed emergency stop & uncertain-outcome quarantine restoration!
         self.emergency_stop_active, self.emergency_stop_reason = self._load_emergency_stop_fail_closed()
         self.unknown_outcome_quarantined, self.unknown_outcome_intent_id = self._load_uncertain_quarantine_from_disk()
+
+    def _trip_storage_fail_closed(self, reason: str) -> None:
+        self.storage_fail_closed = True
+        self.storage_fail_reason = reason
+        self.unknown_outcome_quarantined = True
 
     def _load_emergency_stop_fail_closed(self) -> tuple[bool, str | None]:
         if not self._estop_path.exists():
@@ -728,19 +807,94 @@ class DemoExecutionGateway:
             return True, "unreadable_emergency_stop_file_fail_closed"
 
     def _persist_emergency_stop(self, *, active: bool, reason: str | None) -> None:
-        self.storage.atomic_write_json(
-            self.ESTOP_REL_PATH,
-            {
-                "protocol_version": BRIDGE_PROTOCOL_VERSION,
-                "emergency_stop_active": bool(active),
-                "reason": reason,
-                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
-            },
-            overwrite=True,
-        )
+        try:
+            self.storage.atomic_write_json(
+                self.ESTOP_REL_PATH,
+                {
+                    "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                    "emergency_stop_active": bool(active),
+                    "reason": reason,
+                    "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+                },
+                overwrite=True,
+            )
+        except Exception as exc:
+            self._trip_storage_fail_closed(f"emergency_stop_persist_failed:{exc}")
+
+    def _persist_uncertain_quarantine(
+        self,
+        *,
+        active: bool,
+        intent_id: str | None,
+        reason: str | None,
+    ) -> None:
+        try:
+            self.storage.atomic_write_json(
+                self.QUARANTINE_REL_PATH,
+                {
+                    "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                    "quarantine_active": bool(active),
+                    "intent_id": intent_id,
+                    "reason": reason,
+                    "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+                },
+                overwrite=True,
+            )
+        except Exception as exc:
+            self._trip_storage_fail_closed(f"uncertain_quarantine_persist_failed:{exc}")
+
+    def _write_inflight_marker(self, payload: dict[str, Any]) -> None:
+        try:
+            self.storage.atomic_write_json(self.INFLIGHT_REL_PATH, payload, overwrite=True)
+        except Exception as exc:
+            self._trip_storage_fail_closed(f"inflight_marker_write_failed:{exc}")
+            raise
+
+    def _clear_inflight_marker(self, *, expected_intent_id: str | None = None) -> None:
+        if not self._inflight_path.exists():
+            return
+        try:
+            if expected_intent_id is not None:
+                cur = json.loads(self._inflight_path.read_text(encoding="utf-8"))
+                if cur.get("intent_id") != expected_intent_id:
+                    return
+            self._inflight_path.unlink(missing_ok=True)
+        except Exception as exc:
+            self._trip_storage_fail_closed(f"inflight_marker_clear_failed:{exc}")
 
     def _load_uncertain_quarantine_from_disk(self) -> tuple[bool, str | None]:
-        data = self._load_intents()
+        # 1. Explicit durable quarantine checkpoint (fail-closed if unreadable/corrupted!)
+        if self._quarantine_path.exists():
+            try:
+                qraw = json.loads(self._quarantine_path.read_text(encoding="utf-8"))
+                if not isinstance(qraw, dict) or "quarantine_active" not in qraw:
+                    self._trip_storage_fail_closed("corrupted_uncertain_quarantine_file")
+                    return True, "corrupted_quarantine_checkpoint"
+                if bool(qraw.get("quarantine_active")):
+                    return True, str(qraw.get("intent_id") or "persisted_quarantine")
+            except Exception as exc:
+                self._trip_storage_fail_closed(f"unreadable_uncertain_quarantine_file:{exc}")
+                return True, "unreadable_quarantine_checkpoint"
+
+        # 2. Unreconciled durable in-flight marker (fail-closed across restarts!)
+        if self._inflight_path.exists():
+            try:
+                iraw = json.loads(self._inflight_path.read_text(encoding="utf-8"))
+                if not isinstance(iraw, dict):
+                    self._trip_storage_fail_closed("corrupted_inflight_marker")
+                    return True, "corrupted_inflight_marker"
+                if iraw.get("status") not in ("accepted", "submitted"):
+                    return True, str(iraw.get("intent_id") or "unreconciled_inflight")
+            except Exception as exc:
+                self._trip_storage_fail_closed(f"unreadable_inflight_marker:{exc}")
+                return True, "unreadable_inflight_marker"
+
+        # 3. Intent ledger check (fail-closed on JSON corruption!)
+        try:
+            data = self._load_intents()
+        except Exception as exc:
+            self._trip_storage_fail_closed(f"unreadable_intents_ledger:{exc}")
+            return True, "unreadable_intents_ledger"
         for intent_id, rec in data["intents"].items():
             if rec.get("status") in ("unknown_outcome_quarantined", "uncertain_outcome", "dispatched"):
                 return True, intent_id
@@ -748,11 +902,18 @@ class DemoExecutionGateway:
 
     def _load_intents(self) -> dict[str, Any]:
         if not self._intents_path.exists():
-            return {"schema_version": 2, "intents": {}, "idempotency_keys": {}}
-        return json.loads(self._intents_path.read_text(encoding="utf-8"))
+            return {"schema_version": 3, "intents": {}, "idempotency_keys": {}}
+        raw = json.loads(self._intents_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("intents"), dict):
+            raise ValueError("Corrupted execution_intents.json structure.")
+        return raw
 
     def _save_intents(self, data: dict[str, Any]) -> None:
-        self.storage.atomic_write_json(self.INTENTS_REL_PATH, data, overwrite=True)
+        try:
+            self.storage.atomic_write_json(self.INTENTS_REL_PATH, data, overwrite=True)
+        except Exception as exc:
+            self._trip_storage_fail_closed(f"intents_persist_failed:{exc}")
+            raise
 
     def _append_event(self, event_type: str, payload: dict[str, Any]) -> None:
         self._events_path.parent.mkdir(parents=True, exist_ok=True)
@@ -766,11 +927,21 @@ class DemoExecutionGateway:
         with self._events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
 
-    def sync_grant_to_bridge(self, grant: DemoSessionGrant) -> SignedGrantEnvelope:
-        """Sign and propagate grant state to the final EA execution boundary."""
+    def sync_grant_to_bridge(
+        self,
+        grant: DemoSessionGrant,
+        *,
+        ea_boot_id: str | None = None,
+    ) -> SignedGrantEnvelope:
+        """Sign and propagate grant state bound to live ea_boot_id to the final EA execution boundary."""
+        hb = self.transport.current_heartbeat()
+        live_boot = (ea_boot_id or (hb.ea_boot_id if hb and hb.ea_boot_id else "") or grant.ea_boot_id or "eaboot-unbound").strip()
+        if grant.status == "active" and live_boot and live_boot != "eaboot-unbound":
+            grant = self.grant_store.bind_ea_boot_id(grant.grant_id, live_boot)
         env = build_signed_grant_envelope(
             grant_id=grant.grant_id,
             session_id=grant.session_id,
+            ea_boot_id=live_boot,
             account_fingerprint=grant.account_fingerprint,
             terminal_identity=grant.terminal_identity,
             authorized_symbol=grant.authorized_symbol,
@@ -865,20 +1036,50 @@ class DemoExecutionGateway:
         intent_id: str,
         broker_confirmed_filled: bool,
         position_ticket: int | None = None,
+        position_identifier: int | None = None,
+        deal_position_id: int | None = None,
         operator_note: str,
     ) -> dict[str, Any]:
-        """Reconcile a previously timed-out or uncertain intent using authoritative broker evidence."""
+        """Reconcile a previously timed-out, accepted-pending, or uncertain intent using broker evidence."""
         data = self._load_intents()
         intent = data["intents"].get(intent_id)
         if not intent:
             raise ValueError(f"Unknown intent_id [{intent_id}].")
+        grant_id = intent.get("grant_id")
+        if grant_id:
+            try:
+                if broker_confirmed_filled:
+                    self.grant_store.confirm_entry_reservation(grant_id, intent_id)
+                else:
+                    self.grant_store.release_entry_reservation(grant_id, intent_id)
+            except DemoGrantError:
+                pass
         intent["status"] = "reconciled_filled" if broker_confirmed_filled else "reconciled_not_filled"
         intent["reconciliation_note"] = operator_note
         intent["reconciled_position_ticket"] = position_ticket
+        intent["reconciled_position_identifier"] = position_identifier
+        intent["reconciled_deal_position_id"] = deal_position_id
         intent["reconciled_at_utc"] = datetime.now(timezone.utc).isoformat()
         self._save_intents(data)
+        self._clear_inflight_marker(expected_intent_id=intent_id)
+        # Clear quarantine checkpoint if no other uncertain/dispatched intents remain
+        still_uncertain = any(
+            rec.get("status") in ("unknown_outcome_quarantined", "uncertain_outcome", "dispatched")
+            for rec in data["intents"].values()
+        )
+        if not still_uncertain:
+            self._persist_uncertain_quarantine(active=False, intent_id=None, reason="reconciled_by_operator")
         self.unknown_outcome_quarantined, self.unknown_outcome_intent_id = self._load_uncertain_quarantine_from_disk()
-        self._append_event("gateway.unknown_outcome_reconciled", {"intent_id": intent_id, "filled": broker_confirmed_filled})
+        self._append_event(
+            "gateway.unknown_outcome_reconciled",
+            {
+                "intent_id": intent_id,
+                "filled": broker_confirmed_filled,
+                "position_ticket": position_ticket,
+                "position_identifier": position_identifier,
+                "deal_position_id": deal_position_id,
+            },
+        )
         return intent
 
     def submit_entry_intent(
@@ -909,11 +1110,20 @@ class DemoExecutionGateway:
         lock.try_reclaim_dead_lock()
         token = lock.acquire(worker_id="demo_gateway")
         try:
-            # Re-check durable fail-closed emergency stop & quarantine before proceeding
+            # Re-check durable fail-closed emergency stop, storage health & quarantine before proceeding
             estop_disk, estop_reason = self._load_emergency_stop_fail_closed()
             if estop_disk:
                 self.emergency_stop_active = True
                 self.emergency_stop_reason = estop_reason
+            q_disk, q_intent = self._load_uncertain_quarantine_from_disk()
+            if q_disk:
+                self.unknown_outcome_quarantined = True
+                self.unknown_outcome_intent_id = q_intent
+            if self.storage_fail_closed:
+                return self._reject_intent(
+                    signal_id, idempotency_key, "BLOCKED_STORAGE_FAIL_CLOSED",
+                    f"Gateway storage fail-closed active ({self.storage_fail_reason}).",
+                )
             if self.emergency_stop_active:
                 return self._reject_intent(
                     signal_id, idempotency_key, "BLOCKED_EMERGENCY_STOP",
@@ -954,6 +1164,14 @@ class DemoExecutionGateway:
             if account is None:
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_DISCONNECTED", "No live MT5 account snapshot.")
 
+            hb = self.transport.current_heartbeat()
+            if hb is not None and hb.storage_fail_closed:
+                return self._reject_intent(
+                    signal_id, idempotency_key, "BLOCKED_EA_STORAGE_FAIL_CLOSED",
+                    "EA reported storage_fail_closed=True; refusing execution.",
+                )
+            live_ea_boot_id = hb.ea_boot_id if (hb is not None and hb.ea_boot_id) else None
+
             action = "market_buy" if side == "BUY" else "market_sell"
             try:
                 grant = self.grant_store.validate_for_mutation(
@@ -966,12 +1184,16 @@ class DemoExecutionGateway:
                     risk_config_fingerprint=risk_config_fingerprint,
                     emergency_stopped=self.emergency_stop_active,
                     is_new_entry=True,
+                    expected_ea_boot_id=live_ea_boot_id,
                 )
             except DemoGrantError as exc:
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_GRANT_VALIDATION", str(exc))
 
-            # Sync signed grant to EA final execution boundary before dispatching!
-            self.sync_grant_to_bridge(grant)
+            # Sync signed grant bound to live ea_boot_id to EA final execution boundary before dispatching!
+            try:
+                self.sync_grant_to_bridge(grant, ea_boot_id=live_ea_boot_id)
+            except DemoGrantError as exc:
+                return self._reject_intent(signal_id, idempotency_key, "BLOCKED_STALE_EA_BOOT_GRANT", str(exc))
 
             if self.ownership_registry.is_signal_consumed(signal_id):
                 return self._reject_intent(
@@ -1052,6 +1274,12 @@ class DemoExecutionGateway:
                 max_deviation_points=max_deviation_points,
             )
 
+            # PRE-DISPATCH ENTRY CAPACITY RESERVATION (covers accepted-but-unfilled & uncertain orders!)
+            try:
+                self.grant_store.reserve_entry_slot(grant_id, intent_id)
+            except DemoGrantError as exc:
+                return self._reject_intent(signal_id, idempotency_key, "BLOCKED_GRANT_CAPACITY_RESERVATION", str(exc))
+
             intents_data["idempotency_keys"][idempotency_key] = intent_id
             intents_data["intents"][intent_id] = {
                 "intent_id": intent_id,
@@ -1059,6 +1287,7 @@ class DemoExecutionGateway:
                 "idempotency_key": idempotency_key,
                 "session_id": session_id,
                 "grant_id": grant_id,
+                "ea_boot_id": live_ea_boot_id,
                 "signal_id": signal_id,
                 "action": action,
                 "symbol": symbol,
@@ -1066,15 +1295,25 @@ class DemoExecutionGateway:
                 "stop_loss": risk_decision.stop_loss,
                 "take_profit": risk_decision.take_profit,
                 "planned_cash_risk": risk_decision.planned_cash_risk,
+                "reservation_state": "reserved",
                 "status": "queued",
                 "record_class": ExecutionRecordClass.NATIVE_DEMO_FILL.value,
                 "created_at_utc": datetime.now(timezone.utc).isoformat(),
             }
-            self._save_intents(intents_data)
+            try:
+                self._save_intents(intents_data)
+            except Exception as exc:
+                return self._reject_intent(
+                    signal_id, idempotency_key, "BLOCKED_STORAGE_FAIL_CLOSED",
+                    f"Failed persisting intent pre-dispatch (fail-closed): {exc}",
+                    intent_id=intent_id,
+                )
 
             preflight = self.transport.preflight_check(env)
             if not preflight.get("ok"):
+                self.grant_store.release_entry_reservation(grant_id, intent_id)
                 intents_data["intents"][intent_id]["status"] = "preflight_rejected"
+                intents_data["intents"][intent_id]["reservation_state"] = "released"
                 intents_data["intents"][intent_id]["preflight"] = preflight
                 self._save_intents(intents_data)
                 return self._reject_intent(
@@ -1086,19 +1325,48 @@ class DemoExecutionGateway:
                     risk_decision=risk_decision.model_dump(),
                 )
 
+            # Persist durable in-flight marker BEFORE dispatch; retain until outcome, reservation, ownership & ACK reconcile!
+            dispatched_at = datetime.now(timezone.utc).isoformat()
             intents_data["intents"][intent_id]["status"] = "dispatched"
-            intents_data["intents"][intent_id]["dispatched_at_utc"] = datetime.now(timezone.utc).isoformat()
-            self._save_intents(intents_data)
+            intents_data["intents"][intent_id]["dispatched_at_utc"] = dispatched_at
+            try:
+                self._write_inflight_marker(
+                    {
+                        "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                        "intent_id": intent_id,
+                        "command_id": command_id,
+                        "grant_id": grant_id,
+                        "ea_boot_id": live_ea_boot_id,
+                        "action": action,
+                        "symbol": symbol,
+                        "status": "dispatched",
+                        "dispatched_at_utc": dispatched_at,
+                    }
+                )
+                self._save_intents(intents_data)
+            except Exception as exc:
+                return self._reject_intent(
+                    signal_id, idempotency_key, "BLOCKED_STORAGE_FAIL_CLOSED",
+                    f"Failed writing durable in-flight marker before dispatch (fail-closed): {exc}",
+                    intent_id=intent_id,
+                )
 
             ack = self.transport.dispatch_and_wait(env, timeout_seconds=timeout_seconds)
 
             if ack is None or ack.status in ("uncertain_outcome", "unknown_outcome"):
+                # KEEP entry slot RESERVED, KEEP inflight marker, AND persist durable uncertain quarantine!
                 self.unknown_outcome_quarantined = True
                 self.unknown_outcome_intent_id = intent_id
                 intents_data["intents"][intent_id]["status"] = "unknown_outcome_quarantined"
+                intents_data["intents"][intent_id]["reservation_state"] = "reserved_pending_reconciliation"
                 intents_data["intents"][intent_id]["quarantined_at_utc"] = datetime.now(timezone.utc).isoformat()
                 if ack is not None:
                     intents_data["intents"][intent_id]["ack"] = ack.model_dump()
+                self._persist_uncertain_quarantine(
+                    active=True,
+                    intent_id=intent_id,
+                    reason="timeout_or_uncertain_broker_outcome",
+                )
                 self._save_intents(intents_data)
                 self._append_event(
                     "gateway.intent_uncertain_quarantined",
@@ -1110,13 +1378,16 @@ class DemoExecutionGateway:
                     "intent_id": intent_id,
                     "command_id": command_id,
                     "ack": ack.model_dump() if ack else None,
-                    "reason": "Broker outcome uncertain or timed out. Further entries suspended until reconciled. Never blind retry.",
+                    "reason": "Broker outcome uncertain or timed out. Entry capacity remains reserved and quarantine persisted until reconciled.",
                     "risk_decision": risk_decision.model_dump(),
                 }
 
             if ack.preflight_only:
+                self.grant_store.release_entry_reservation(grant_id, intent_id)
                 intents_data["intents"][intent_id]["status"] = "rejected_preflight_not_fill"
+                intents_data["intents"][intent_id]["reservation_state"] = "released"
                 self._save_intents(intents_data)
+                self._clear_inflight_marker(expected_intent_id=intent_id)
                 return self._reject_intent(
                     signal_id,
                     idempotency_key,
@@ -1126,14 +1397,17 @@ class DemoExecutionGateway:
                 )
 
             if ack.status == "account_mode_rejected":
+                self.grant_store.release_entry_reservation(grant_id, intent_id)
                 self._revoke_and_sync_grants("ea_caught_non_demo_account")
                 self.mode_machine.fail_closed(
                     reason="ea_caught_non_demo_account",
                     real_account_detected=(ack.account_trade_mode == "REAL"),
                 )
                 intents_data["intents"][intent_id]["status"] = "account_mode_rejected"
+                intents_data["intents"][intent_id]["reservation_state"] = "released"
                 intents_data["intents"][intent_id]["ack"] = ack.model_dump()
                 self._save_intents(intents_data)
+                self._clear_inflight_marker(expected_intent_id=intent_id)
                 self._append_event("gateway.account_mode_rejected_by_ea", {"intent_id": intent_id, "ack": ack.model_dump()})
                 return {
                     "ok": False,
@@ -1144,21 +1418,54 @@ class DemoExecutionGateway:
                     "reason": ack.broker_message,
                 }
 
-            # Explicitly distinguish submitted / accepted (NOT filled yet!)
+            if ack.status == "stale_boot_grant_rejected":
+                self.grant_store.release_entry_reservation(grant_id, intent_id)
+                self._revoke_and_sync_grants("ea_restarted_stale_grant")
+                intents_data["intents"][intent_id]["status"] = "stale_boot_grant_rejected"
+                intents_data["intents"][intent_id]["reservation_state"] = "released"
+                intents_data["intents"][intent_id]["ack"] = ack.model_dump()
+                self._save_intents(intents_data)
+                self._clear_inflight_marker(expected_intent_id=intent_id)
+                return {
+                    "ok": False,
+                    "status": "stale_boot_grant_rejected",
+                    "intent_id": intent_id,
+                    "command_id": command_id,
+                    "ack": ack.model_dump(),
+                    "reason": ack.broker_message,
+                }
+
+            # Explicitly distinguish submitted / accepted (NOT filled yet — KEEP entry slot RESERVED & marker retained!)
             if ack.status in ("submitted", "accepted"):
                 intents_data["intents"][intent_id]["status"] = ack.status
+                intents_data["intents"][intent_id]["reservation_state"] = "reserved_pending_fill"
+                intents_data["intents"][intent_id]["order_ticket"] = ack.order_ticket
                 intents_data["intents"][intent_id]["ack"] = ack.model_dump()
+                self._write_inflight_marker(
+                    {
+                        "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                        "intent_id": intent_id,
+                        "command_id": command_id,
+                        "grant_id": grant_id,
+                        "order_ticket": ack.order_ticket,
+                        "status": ack.status,
+                        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
                 self._save_intents(intents_data)
                 self._append_event("gateway.order_accepted_pending_fill", {"intent_id": intent_id, "ack": ack.model_dump()})
                 return {
                     "ok": True,
                     "status": ack.status,
                     "filled": False,
+                    "entry_capacity_reserved": True,
                     "intent_id": intent_id,
                     "command_id": command_id,
                     "order_ticket": ack.order_ticket,
                     "deal_ticket": ack.deal_ticket,
                     "position_ticket": ack.position_ticket,
+                    "position_identifier": ack.position_identifier,
+                    "deal_position_id": ack.deal_position_id,
                     "ack": ack.model_dump(),
                     "risk_decision": risk_decision.model_dump(),
                 }
@@ -1169,7 +1476,13 @@ class DemoExecutionGateway:
                     self.unknown_outcome_quarantined = True
                     self.unknown_outcome_intent_id = intent_id
                     intents_data["intents"][intent_id]["status"] = "unknown_outcome_quarantined"
+                    intents_data["intents"][intent_id]["reservation_state"] = "reserved_pending_reconciliation"
                     intents_data["intents"][intent_id]["ack"] = ack.model_dump()
+                    self._persist_uncertain_quarantine(
+                        active=True,
+                        intent_id=intent_id,
+                        reason="fill_ack_missing_independent_position_ticket",
+                    )
                     self._save_intents(intents_data)
                     return {
                         "ok": False,
@@ -1178,36 +1491,56 @@ class DemoExecutionGateway:
                         "reason": "Fill ACK omitted independent position_ticket; refusing to equate order_ticket with position_ticket.",
                     }
 
-                self.grant_store.record_entry_used(grant_id)
-                self.ownership_registry.register_ai_position(
-                    OwnedPositionRecord(
-                        position_ticket=ack.position_ticket,
-                        order_ticket=ack.order_ticket,
-                        deal_ticket=ack.deal_ticket,
-                        intent_id=intent_id,
-                        session_id=session_id,
-                        signal_id=signal_id,
-                        symbol=symbol.upper().strip(),
-                        side=side,
-                        magic_number=self.magic_number,
-                        strategy_version=strategy_version,
-                        ownership="AI_OWNED",
-                        management_status="AI_MANAGED",
-                        original_volume=ack.executed_volume or risk_decision.approved_volume,
-                        original_entry_price=ack.executed_price or risk_decision.planned_entry_price,
-                        original_stop_loss=ack.stop_loss or risk_decision.stop_loss,
-                        original_take_profit=ack.take_profit or risk_decision.take_profit,
-                        planned_cash_risk=risk_decision.planned_cash_risk,
-                        current_volume=ack.executed_volume or risk_decision.approved_volume,
-                        current_stop_loss=ack.stop_loss or risk_decision.stop_loss,
-                        current_take_profit=ack.take_profit or (risk_decision.take_profit or 0.0),
-                        current_price=ack.executed_price or risk_decision.planned_entry_price,
-                        opened_at_utc=ack.received_at_utc,
+                # Confirm pre-dispatch reservation -> entries_used, register ownership with all 5 IDs, persist ACK, THEN clear inflight marker!
+                try:
+                    self.grant_store.confirm_entry_reservation(grant_id, intent_id)
+                    self.ownership_registry.register_ai_position(
+                        OwnedPositionRecord(
+                            position_ticket=ack.position_ticket,
+                            position_identifier=ack.position_identifier,
+                            deal_position_id=ack.deal_position_id,
+                            order_ticket=ack.order_ticket,
+                            deal_ticket=ack.deal_ticket,
+                            intent_id=intent_id,
+                            session_id=session_id,
+                            signal_id=signal_id,
+                            symbol=symbol.upper().strip(),
+                            side=side,
+                            magic_number=self.magic_number,
+                            strategy_version=strategy_version,
+                            ownership="AI_OWNED",
+                            management_status="AI_MANAGED",
+                            original_volume=ack.executed_volume or risk_decision.approved_volume,
+                            original_entry_price=ack.executed_price or risk_decision.planned_entry_price,
+                            original_stop_loss=ack.stop_loss or risk_decision.stop_loss,
+                            original_take_profit=ack.take_profit or risk_decision.take_profit,
+                            planned_cash_risk=risk_decision.planned_cash_risk,
+                            current_volume=ack.executed_volume or risk_decision.approved_volume,
+                            current_stop_loss=ack.stop_loss or risk_decision.stop_loss,
+                            current_take_profit=ack.take_profit or (risk_decision.take_profit or 0.0),
+                            current_price=ack.executed_price or risk_decision.planned_entry_price,
+                            opened_at_utc=ack.received_at_utc,
+                        )
                     )
-                )
-                intents_data["intents"][intent_id]["status"] = ack.status
-                intents_data["intents"][intent_id]["ack"] = ack.model_dump()
-                self._save_intents(intents_data)
+                    intents_data["intents"][intent_id]["status"] = ack.status
+                    intents_data["intents"][intent_id]["reservation_state"] = "confirmed_used"
+                    intents_data["intents"][intent_id]["order_ticket"] = ack.order_ticket
+                    intents_data["intents"][intent_id]["deal_ticket"] = ack.deal_ticket
+                    intents_data["intents"][intent_id]["position_ticket"] = ack.position_ticket
+                    intents_data["intents"][intent_id]["position_identifier"] = ack.position_identifier
+                    intents_data["intents"][intent_id]["deal_position_id"] = ack.deal_position_id
+                    intents_data["intents"][intent_id]["ack"] = ack.model_dump()
+                    self._save_intents(intents_data)
+                    self._clear_inflight_marker(expected_intent_id=intent_id)
+                except Exception as exc:
+                    self._trip_storage_fail_closed(f"post_fill_reconciliation_storage_failed:{exc}")
+                    return {
+                        "ok": False,
+                        "status": "storage_fail_closed",
+                        "intent_id": intent_id,
+                        "reason": f"Storage error during post-fill reconciliation; fail-closed active: {exc}",
+                    }
+
                 self._append_event(
                     "gateway.demo_position_opened",
                     {
@@ -1215,6 +1548,8 @@ class DemoExecutionGateway:
                         "order_ticket": ack.order_ticket,
                         "deal_ticket": ack.deal_ticket,
                         "position_ticket": ack.position_ticket,
+                        "position_identifier": ack.position_identifier,
+                        "deal_position_id": ack.deal_position_id,
                         "status": ack.status,
                         "executed_volume": ack.executed_volume,
                         "executed_price": ack.executed_price,
@@ -1231,14 +1566,20 @@ class DemoExecutionGateway:
                     "order_ticket": ack.order_ticket,
                     "deal_ticket": ack.deal_ticket,
                     "position_ticket": ack.position_ticket,
+                    "position_identifier": ack.position_identifier,
+                    "deal_position_id": ack.deal_position_id,
                     "ack": ack.model_dump(),
                     "risk_decision": risk_decision.model_dump(),
                     "record_class": ExecutionRecordClass.NATIVE_DEMO_FILL.value,
                 }
 
+            # Explicit clean non-fill rejection -> release pre-dispatch reservation & clear inflight marker!
+            self.grant_store.release_entry_reservation(grant_id, intent_id)
             intents_data["intents"][intent_id]["status"] = ack.status
+            intents_data["intents"][intent_id]["reservation_state"] = "released"
             intents_data["intents"][intent_id]["ack"] = ack.model_dump()
             self._save_intents(intents_data)
+            self._clear_inflight_marker(expected_intent_id=intent_id)
             self._append_event("gateway.intent_rejected", {"intent_id": intent_id, "ack": ack.model_dump()})
             return {
                 "ok": False,
@@ -1284,6 +1625,8 @@ class DemoExecutionGateway:
         if account is None:
             return {"ok": False, "status": "disconnected", "reason": "No live account snapshot."}
 
+        hb = self.transport.current_heartbeat()
+        live_ea_boot_id = hb.ea_boot_id if (hb is not None and hb.ea_boot_id) else None
         allow_during_estop = (
             action == "close_position"
             and explicit_flatten_confirmation == f"CONFIRM-CLOSE-AI-POSITION-{position_ticket}"
@@ -1299,12 +1642,13 @@ class DemoExecutionGateway:
                 risk_config_fingerprint=risk_config_fingerprint,
                 emergency_stopped=(False if allow_during_estop else self.emergency_stop_active),
                 is_new_entry=False,
+                expected_ea_boot_id=live_ea_boot_id,
             )
+            self.sync_grant_to_bridge(grant, ea_boot_id=live_ea_boot_id)
         except DemoGrantError as exc:
             return {"ok": False, "status": "blocked_grant_validation", "reason": str(exc)}
 
-        self.sync_grant_to_bridge(grant)
-
+        owned_rec = self.ownership_registry.get_position(position_ticket)
         command_id = f"cmd-{uuid.uuid4().hex[:12]}"
         intent_id = f"mut-{uuid.uuid4().hex[:12]}"
         env = build_signed_command(
@@ -1322,11 +1666,17 @@ class DemoExecutionGateway:
             stop_loss=new_stop_loss,
             take_profit=new_take_profit,
             position_ticket=position_ticket,
+            position_identifier=(owned_rec.position_identifier or 0) if owned_rec else 0,
         )
         ack = self.transport.dispatch_and_wait(env)
         if ack is None or ack.status in ("uncertain_outcome", "unknown_outcome"):
             self.unknown_outcome_quarantined = True
             self.unknown_outcome_intent_id = intent_id
+            self._persist_uncertain_quarantine(
+                active=True,
+                intent_id=intent_id,
+                reason="position_mutation_uncertain_outcome",
+            )
             return {"ok": False, "status": "unknown_outcome_quarantined", "intent_id": intent_id}
 
         if ack.status in ("modified", "closed"):

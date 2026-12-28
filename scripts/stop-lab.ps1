@@ -23,8 +23,10 @@ foreach ($pidFile in @('engine_a.pid', 'engine_b.pid', 'laravel_queue.pid', 'lar
     if (Test-Path $full) {
         $procId = (Get-Content $full -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
         if ($procId -match '^\d+$') {
+            # Use taskkill /T /F so child processes (e.g. php -S spawned by artisan serve) are also terminated cleanly
+            & taskkill.exe /PID ([int]$procId) /T /F 2>$null | Out-Null
             Stop-Process -Id ([int]$procId) -Force -ErrorAction SilentlyContinue
-            Write-Output ("[V1.8] Stopped process PID={0} ({1})" -f $procId, $pidFile)
+            Write-Output ("[V1.8] Stopped process tree PID={0} ({1})" -f $procId, $pidFile)
         }
         Remove-Item -Force -ErrorAction SilentlyContinue $full
     }
