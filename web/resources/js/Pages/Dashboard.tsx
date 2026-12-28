@@ -6,6 +6,15 @@ import { BacktestDetailPayload, BacktestVisualizerPanel } from '../Components/Ba
 import { BackgroundResearchControlCenter } from '../Components/BackgroundResearchControlCenter';
 import { ExperimentationLab, LabAndWorkerState } from '../Components/ExperimentationLab';
 import { MarketLibraryPanel, MarketLibraryState } from '../Components/MarketLibraryPanel';
+import {
+    Mt5TradingTerminalView,
+    PositionsAndOrdersView,
+    RiskManagementV18View,
+    TradeJournalAndPerformanceView,
+    V18ReadinessAndSettingsPanel,
+    statusBadgeStyle,
+    useV18Status,
+} from '../Components/Mt5ControlCenter';
 
 interface FlashMessage {
     type: 'success' | 'warning' | 'error';
@@ -196,32 +205,36 @@ interface DashboardProps {
 type TabKey =
     | 'overview'
     | 'paper'
-    | 'adaptive'
-    | 'lab'
-    | 'background'
-    | 'datasets'
-    | 'strategies'
-    | 'experiments'
-    | 'backtests'
+    | 'positions'
     | 'agents'
+    | 'backtests'
+    | 'strategies'
     | 'memory'
+    | 'journal'
+    | 'risk'
+    | 'lab'
+    | 'health'
     | 'audit'
-    | 'health';
+    | 'settings'
+    | 'datasets'
+    | 'experiments'
+    | 'adaptive'
+    | 'background';
 
 const TABS: { key: TabKey; label: string }[] = [
     { key: 'overview', label: 'Overview' },
-    { key: 'paper', label: 'Paper Terminal' },
-    { key: 'adaptive', label: 'Adaptive Research' },
-    { key: 'lab', label: 'AI Experimentation Lab' },
-    { key: 'background', label: 'Background Research' },
-    { key: 'datasets', label: 'Market Datasets' },
-    { key: 'strategies', label: 'Strategies' },
-    { key: 'experiments', label: 'Experiments' },
-    { key: 'backtests', label: 'Backtest Results' },
-    { key: 'agents', label: 'Research Agents' },
+    { key: 'paper', label: 'MT5 Trading Terminal' },
+    { key: 'positions', label: 'Positions & Orders' },
+    { key: 'agents', label: 'AI Research Team' },
+    { key: 'backtests', label: 'Historical Backtesting' },
+    { key: 'strategies', label: 'Strategy Registry' },
     { key: 'memory', label: 'Research Memory' },
-    { key: 'audit', label: 'Audit Activity' },
+    { key: 'journal', label: 'Trade Journal' },
+    { key: 'risk', label: 'Risk Management' },
+    { key: 'lab', label: 'Experimentation Lab' },
     { key: 'health', label: 'System Health' },
+    { key: 'audit', label: 'Audit Logs' },
+    { key: 'settings', label: 'Settings' },
 ];
 
 function formatDate(iso: string | null | undefined): string {
@@ -285,6 +298,7 @@ export default function Dashboard({
     const [inspectedRun, setInspectedRun] = useState<BacktestDetailPayload | null>(null);
     const [inspectLoadingUuid, setInspectLoadingUuid] = useState<string | null>(null);
     const [inspectError, setInspectError] = useState<string | null>(null);
+    const { status: v18Status, refresh: refreshV18Status } = useV18Status();
 
     const handleInspectBacktest = async (uuid: string) => {
         setInspectLoadingUuid(uuid);
@@ -392,8 +406,8 @@ export default function Dashboard({
     return (
         <>
             <Head title="Control Center" />
-            <div className="min-h-screen bg-slate-950 text-slate-100">
-                <header className="border-b border-slate-800 bg-slate-950/95 px-6 py-4 sticky top-0 z-20 backdrop-blur">
+            <div className="min-h-screen overflow-x-hidden bg-slate-950 text-slate-100">
+                <header className="border-b border-slate-800 bg-slate-950/95 px-4 sm:px-6 py-4 sticky top-0 z-20 backdrop-blur">
                     <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4">
                         <div>
                             <div className="text-xl font-bold tracking-wide">
@@ -405,11 +419,15 @@ export default function Dashboard({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
-                            <span className="rounded-full border border-cyan-800 bg-cyan-950 px-3 py-1 text-xs font-medium text-cyan-300">
-                                LOCAL RESEARCH MODE
+                            <span
+                                className={`rounded-full border px-3 py-1 text-xs font-medium ${statusBadgeStyle(
+                                    v18Status?.status_badge ?? 'DISCONNECTED'
+                                )}`}
+                            >
+                                {v18Status?.status_badge ?? 'DISCONNECTED'}
                             </span>
-                            <span className="rounded-full border border-emerald-800 bg-emerald-950 px-3 py-1 text-xs font-medium text-emerald-300">
-                                LIVE ORDERS: DISABLED
+                            <span className="rounded-full border border-rose-800 bg-rose-950 px-3 py-1 text-xs font-medium text-rose-300">
+                                REAL ORDERS: PROHIBITED
                             </span>
                         </div>
                     </div>
@@ -432,7 +450,7 @@ export default function Dashboard({
                     </nav>
                 </header>
 
-                <main className="mx-auto max-w-7xl px-6 py-8">
+                <main className="mx-auto max-w-7xl px-4 sm:px-6 py-6 sm:py-8">
                     {flash && (
                         <div
                             className={`mb-6 rounded-xl border px-4 py-3 text-sm ${
@@ -498,8 +516,8 @@ export default function Dashboard({
 
                             <div className="grid gap-4 sm:grid-cols-3">
                                 {[
-                                    ['Trading mode', systemHealth.research_only ? 'Simulation only (V1)' : 'Unknown'],
-                                    ['Live broker orders', systemHealth.live_trading_enabled ? 'Enabled' : 'Permanently disabled'],
+                                    ['Operating mode (V1.8)', v18Status?.operating_mode ?? 'HISTORICAL_RESEARCH'],
+                                    ['Real-money / Demo orders', v18Status?.demo_execution_currently_active ? 'Real PROHIBITED · Demo AUTHORIZED' : 'Real PROHIBITED · Demo DISABLED'],
                                     ['Storage & Runtime', systemHealth.storage_accessible && systemHealth.python_venv_available ? 'E: Drive + Python .venv Ready' : 'Check System Health'],
                                 ].map(([label, value]) => (
                                     <div key={label} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
@@ -578,16 +596,43 @@ export default function Dashboard({
                         </div>
                     )}
 
-                    {/* AI EXPERIMENTATION LAB TAB (V1.2) */}
-                    {activeTab === 'paper' && <PaperTerminal lab={labState} research={adaptiveOverview} />}
-                    {activeTab === 'lab' && (
-                        <ExperimentationLab
-                            datasets={datasets}
-                            strategies={strategies}
-                            experiments={experiments}
-                            labState={labState}
-                            onInspectBacktest={handleInspectBacktest}
+                    {/* MT5 TRADING TERMINAL TAB (V1.8 + V1.7.3 Paper Archive) */}
+                    {activeTab === 'paper' && (
+                        <Mt5TradingTerminalView
+                            v18={v18Status}
+                            onRefresh={() => void refreshV18Status()}
+                            lab={labState}
+                            research={adaptiveOverview}
                         />
+                    )}
+                    {activeTab === 'positions' && <PositionsAndOrdersView v18={v18Status} />}
+                    {activeTab === 'journal' && <TradeJournalAndPerformanceView v18={v18Status} />}
+                    {activeTab === 'risk' && <RiskManagementV18View v18={v18Status} />}
+                    {activeTab === 'settings' && (
+                        <div className="space-y-6">
+                            <div>
+                                <h1 className="text-2xl font-bold">Settings &amp; Execution Governance</h1>
+                                <p className="text-sm text-slate-400">
+                                    Local-only V1.8 configuration, MQL5 bridge status, NVIDIA NIM secret-safe status, and startup controls (auto-startup disabled by default).
+                                </p>
+                            </div>
+                            <V18ReadinessAndSettingsPanel v18={v18Status} systemHealth={systemHealth} />
+                        </div>
+                    )}
+                    {activeTab === 'lab' && (
+                        <div className="space-y-8">
+                            <ExperimentationLab
+                                datasets={datasets}
+                                strategies={strategies}
+                                experiments={experiments}
+                                labState={labState}
+                                onInspectBacktest={handleInspectBacktest}
+                            />
+                            <BackgroundResearchControlCenter
+                                datasets={datasets}
+                                labState={labState}
+                            />
+                        </div>
                     )}
 
                     {/* BACKGROUND RESEARCH CONTROL CENTER TAB (V1.4) */}
@@ -1007,15 +1052,56 @@ export default function Dashboard({
                         </div>
                     )}
 
-                    {/* RESEARCH AGENTS TAB */}
+                    {/* RESEARCH AGENTS & HONEST AI ACTIVITY TIMELINE TAB */}
                     {activeTab === 'agents' && (
-                        <div className="space-y-4">
+                        <div className="space-y-6">
                             <div>
-                                <h1 className="text-2xl font-bold">Research Agents</h1>
+                                <h1 className="text-2xl font-bold">AI Research Team &amp; Activity Timeline</h1>
                                 <p className="text-sm text-slate-400">
-                                    Modular multi-agent roster with local deterministic fallbacks and optional environment-configured NVIDIA NIM provider.
+                                    Five-agent research workforce strictly separated from deterministic order execution. All statuses below reflect actual backend state — no simulated timers.
                                 </p>
                             </div>
+                            <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+                                <h2 className="text-sm font-semibold text-slate-100">Live Subsystem Activity (Backend-Derived)</h2>
+                                <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                                    <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+                                        <div className="text-slate-400">Engine A (Live / Execution)</div>
+                                        <div className="mt-1 font-mono text-cyan-300">
+                                            {String(v18Status?.dual_engine_health?.engine_a?.status ?? 'waiting_for_authorization')}
+                                        </div>
+                                        <div className="mt-1 text-[11px] text-slate-500">
+                                            Heartbeat: {formatDate(String(v18Status?.dual_engine_health?.engine_a?.last_heartbeat_utc ?? ''))}
+                                        </div>
+                                    </div>
+                                    <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+                                        <div className="text-slate-400">Engine B (Background Worker)</div>
+                                        <div className="mt-1 font-mono text-slate-200">
+                                            {labState.worker.state.enabled ? labState.worker.state.status : 'Paused / Disabled by operator'}
+                                        </div>
+                                        <div className="mt-1 text-[11px] text-slate-500">
+                                            Stage: {labState.worker.state.current_stage ?? 'idle'}
+                                        </div>
+                                    </div>
+                                    <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+                                        <div className="text-slate-400">Market Feed / Clock</div>
+                                        <div className="mt-1 font-mono text-amber-300">
+                                            {v18Status?.clock_integrity?.gate_passed ? 'Verified & Connected' : 'Feed Quarantined / Disconnected'}
+                                        </div>
+                                        <div className="mt-1 text-[11px] text-slate-500">
+                                            Quarantined samples: {v18Status?.clock_integrity?.quarantined_samples_count ?? 0}
+                                        </div>
+                                    </div>
+                                    <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+                                        <div className="text-slate-400">Daily NVIDIA Budget</div>
+                                        <div className="mt-1 font-mono text-slate-200">
+                                            {labState.today_api_usage.requests} req · {labState.today_api_usage.tokens} tok
+                                        </div>
+                                        <div className="mt-1 text-[11px] text-slate-500">
+                                            Broker access by LLMs: PROHIBITED
+                                        </div>
+                                    </div>
+                                </div>
+                            </section>
                             {agents.length === 0 ? (
                                 <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-sm text-slate-400">
                                     No research agents registered yet.
@@ -1156,6 +1242,22 @@ export default function Dashboard({
                         </div>
                     )}
 
+                    {/* ADAPTIVE RESEARCH SUB-SECTION INSIDE MEMORY */}
+                    {activeTab === 'memory' && (
+                        <div className="mt-8">
+                            <AdaptiveResearchCenter initialState={adaptiveOverview} />
+                        </div>
+                    )}
+                    {activeTab === 'backtests' && (
+                        <div className="mt-8">
+                            <MarketLibraryPanel
+                                marketLibrary={marketLibrary}
+                                busyAction={busyAction}
+                                setBusyAction={setBusyAction}
+                            />
+                        </div>
+                    )}
+
                     {/* ADAPTIVE RESEARCH TAB (V1.6) */}
                     {activeTab === 'adaptive' && (
                         <AdaptiveResearchCenter initialState={adaptiveOverview} />
@@ -1240,15 +1342,16 @@ export default function Dashboard({
                                     </div>
                                 ))}
                             </div>
+                            <V18ReadinessAndSettingsPanel v18={v18Status} systemHealth={systemHealth} />
                         </div>
                     )}
 
                     <footer className="mt-12 border-t border-slate-800 pt-6 text-xs text-slate-500 flex flex-wrap justify-between gap-2">
                         <span>
-                            CONFLUENCE AI — Historical Research &amp; Simulation Platform (V1). Live trading is permanently disabled.
+                            CONFLUENCE AI V1.8 — Local Adaptive Trading Research Laboratory. Real-money execution is permanently prohibited.
                         </span>
                         <span>
-                            Past backtested results do not guarantee future market returns.
+                            Historical backtests and demo tests do not guarantee future market returns.
                         </span>
                     </footer>
                 </main>

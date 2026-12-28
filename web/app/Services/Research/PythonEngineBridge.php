@@ -66,6 +66,36 @@ class PythonEngineBridge
     }
 
     /**
+     * V1.8 MT5 Trading Laboratory status snapshot (strictly read-only; never forwards NVIDIA API key).
+     *
+     * @return array<string, mixed>
+     */
+    public function v18Status(?string $bridgeRoot = null): array
+    {
+        $args = ['v18-status'];
+        if ($bridgeRoot !== null && trim($bridgeRoot) !== '') {
+            $args[] = '--bridge-root';
+            $args[] = trim($bridgeRoot);
+        }
+
+        return $this->invokeCli($args, timeoutSeconds: 45, forwardNimEnv: false);
+    }
+
+    /**
+     * V1.8 Dual-Engine lifecycle control (startup_reconcile|shutdown|emergency_stop; never submits broker orders).
+     *
+     * @return array<string, mixed>
+     */
+    public function v18DualEngineControl(string $action, string $reason = 'operator_command'): array
+    {
+        return $this->invokeCli(
+            ['v18-dual-engine-control', '--action', $action, '--reason', $reason],
+            timeoutSeconds: 30,
+            forwardNimEnv: false,
+        );
+    }
+
+    /**
      * Execute read-only diagnostics on the Python engine, E: drive, and MT5 terminal.
      *
      * @return array<string, mixed>

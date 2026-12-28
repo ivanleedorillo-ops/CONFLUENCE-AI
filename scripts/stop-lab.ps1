@@ -1,0 +1,32 @@
+﻿<#
+.SYNOPSIS
+    CONFLUENCE AI V1.8 — Graceful Local Laboratory Shutdown (Phase 14)
+.DESCRIPTION
+    Flushes durable checkpoints, revokes any active demo session grants, and stops local
+    managed Laravel web/queue processes cleanly. Existing broker-hosted stops remain broker-side.
+#>
+[CmdletBinding()]
+param(
+    [string]$DataRoot = 'E:\CONFLUENCE-DATA',
+    [string]$Reason = 'operator_stop_lab'
+)
+$ErrorActionPreference = 'Stop'
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$PythonBin = Join-Path $RepoRoot '.venv\Scripts\python.exe'
+$PidDir = Join-Path $DataRoot 'checkpoints\runtime_pids'
+
+Write-Output '[V1.8] Flushing checkpoints and revoking active demo grants...'
+& $PythonBin -m engine.cli --data-root $DataRoot v18-dual-engine-control --action shutdown --reason $Reason
+
+foreach ($pidFile in @('laravel_queue.pid', 'laravel_web.pid', 'observation.pid')) {
+    $full = Join-Path $PidDir $pidFile
+    if (Test-Path $full) {
+        $procId = (Get-Content $full -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
+        if ($procId -match '^\d+$') {
+            Stop-Process -Id ([int]$procId) -Force -ErrorAction SilentlyContinue
+            Write-Output ("[V1.8] Stopped process PID={0} ({1})" -f $procId, $pidFile)
+        }
+        Remove-Item -Force -ErrorAction SilentlyContinue $full
+    }
+}
+Write-Output '[V1.8] Local laboratory stopped cleanly. Fresh authorization is required on next startup.'

@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Research\DashboardController;
+use App\Http\Controllers\Research\Mt5LaboratoryController;
 use App\Http\Controllers\Research\PaperController;
 use App\Http\Controllers\Research\ResearchActionController;
 use App\Http\Controllers\Research\ResearchLabController;
@@ -40,3 +41,6 @@ Route::prefix('api/research')->name('api.research.')->group(function () {
 
 Route::get('/api/paper', [PaperController::class, 'status']);
 Route::post('/research/paper/{id}/stop', [PaperController::class, 'stop'])->where('id', '[a-f0-9]{32}');
+
+Route::get('/api/v18/status', [Mt5LaboratoryController::class, 'status'])->name('api.v18.status');
+Route::post('/research/v18/session/control', [Mt5LaboratoryController::class, 'controlSession'])->name('research.v18.session.control');

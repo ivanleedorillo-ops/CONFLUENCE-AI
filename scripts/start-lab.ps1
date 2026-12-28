@@ -1,0 +1,52 @@
+﻿<#
+.SYNOPSIS
+    CONFLUENCE AI V1.8 — Start Local Laboratory Services (Localhost Only, Non-Executing Default)
+.DESCRIPTION
+    Performs startup reconciliation (revoking any prior-boot demo grants so restarts NEVER carry
+    execution authorization) and launches the localhost-only Laravel web server (127.0.0.1:8000)
+    and optional database queue worker. Auto-startup remains disabled by default.
+#>
+[CmdletBinding()]
+param(
+    [string]$DataRoot = 'E:\CONFLUENCE-DATA',
+    [int]$Port = 8000,
+    [switch]$WithQueueWorker
+)
+$ErrorActionPreference = 'Stop'
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$WebRoot = Join-Path $RepoRoot 'web'
+$PythonBin = Join-Path $RepoRoot '.venv\Scripts\python.exe'
+$PhpBin = 'C:\xampp\php\php.exe'
+$PidDir = Join-Path $DataRoot 'checkpoints\runtime_pids'
+New-Item -ItemType Directory -Force -Path $PidDir | Out-Null
+
+# Ensure Apache is not exposing the workspace publicly
+if (Get-Process httpd -ErrorAction SilentlyContinue) {
+    Write-Warning 'XAMPP Apache (httpd) is running! Stop Apache before operating CONFLUENCE AI to prevent LAN exposure.'
+}
+
+# Mandatory startup reconciliation: revokes stale prior-boot demo grants & sets mode to non-executing
+Write-Output '[V1.8] Running startup reconciliation (revoking prior-boot execution grants)...'
+& $PythonBin -m engine.cli --data-root $DataRoot v18-dual-engine-control --action startup_reconcile
+
+# Start localhost-only Laravel server if port not already bound
+$listening = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+if (-not $listening) {
+    Write-Output ("[V1.8] Starting Laravel server on http://127.0.0.1:{0} ..." -f $Port)
+    $webProc = Start-Process -FilePath $PhpBin -WorkingDirectory $WebRoot `
+        -ArgumentList ('artisan serve --host=127.0.0.1 --port=' + $Port) -PassThru -WindowStyle Hidden
+    $webProc.Id | Set-Content -Path (Join-Path $PidDir 'laravel_web.pid') -Encoding ASCII
+    Write-Output ("[V1.8] Laravel web PID={0}" -f $webProc.Id)
+} else {
+    Write-Output ("[V1.8] Port 127.0.0.1:{0} is already listening." -f $Port)
+}
+
+if ($WithQueueWorker) {
+    Write-Output '[V1.8] Starting bounded Laravel database queue worker (timeout=780, tries=1)...'
+    $qProc = Start-Process -FilePath $PhpBin -WorkingDirectory $WebRoot `
+        -ArgumentList 'artisan queue:work database --sleep=3 --tries=1 --timeout=780' -PassThru -WindowStyle Hidden
+    $qProc.Id | Set-Content -Path (Join-Path $PidDir 'laravel_queue.pid') -Encoding ASCII
+    Write-Output ("[V1.8] Laravel queue worker PID={0}" -f $qProc.Id)
+}
+
+Write-Output '[V1.8] Startup complete. Operating mode defaults to NON-EXECUTING. Demo orders remain disabled.'
