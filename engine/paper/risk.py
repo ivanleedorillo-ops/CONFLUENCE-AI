@@ -92,7 +92,8 @@ def volume(budget, loss, spec):
 
 def plan(policy, spec, equity, available, side, bid, ask, features):
     if (
-        policy.currency != spec.currency
+        not all(isfinite(x) for x in (equity, available, bid, ask))
+        or policy.currency != spec.currency
         or side not in (1, -1)
         or not 0 < bid < ask
         or ask - bid > policy.max_spread
@@ -113,7 +114,8 @@ def plan(policy, spec, equity, available, side, bid, ask, features):
     )
     reward = side * (target - entry)
     if (
-        min(stop, target, entry) <= 0
+        not all(isfinite(x) for x in (stop, target, entry))
+        or min(stop, target, entry) <= 0
         or distance <= spread + spec.slip
         or distance - spread - spec.slip < spec.stop_distance
         or reward <= 0

@@ -96,6 +96,10 @@ def main():
         if args.command == "probe":
             result = observe(args.root)
             result["frames"] = {k: len(v) for k, v in result["frames"].items()}
+            if "quarantined_frames" in result:
+                result["quarantined_frames"] = {
+                    k: len(v) for k, v in result["quarantined_frames"].items()
+                }
             return result
         from .risk import Policy
 

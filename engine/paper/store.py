@@ -35,7 +35,10 @@ def encode(obj):
 def fingerprint(s):
     return sha256(
         encode(
-            [s[k] for k in ("session", "policy", "spec", "freeze", "source")]
+            [
+                s[k]
+                for k in ("session", "policy", "spec", "freeze", "source", "protocol")
+            ]
         ).encode()
     ).hexdigest()
 
@@ -120,7 +123,9 @@ class Session:
     def spec(self):
         return self._spec
 
-    def record(self, reason, quote=None, received=None, bars=(), review=None):
+    def record(
+        self, reason, quote=None, received=None, bars=(), review=None, context=None
+    ):
         try:
             with self.db:
                 self.db.execute("begin immediate")
@@ -135,7 +140,14 @@ class Session:
                     "select 1 from stops where session=?", (self.id,)
                 ).fetchone():
                     halt(s, "emergency")
-                receipt = dict(reason=reason, received=received)
+                receipt = dict(reason=reason, received=received, context=context)
+                s["observations"] = s.get("observations", 0) + int(quote is not None)
+                if received is not None:
+                    s["last_received"] = received
+                if context:
+                    for code in context["flags"]:
+                        key = "feed:" + code
+                        s["warnings"][key] = s["warnings"].get(key, 0) + 1
                 closed = []
                 if quote:
                     receipt.update(
@@ -143,9 +155,22 @@ class Session:
                         bars=bars,
                         review=review.model_dump() if review else None,
                     )
-                    closed = advance(
-                        s, self.policy, self.spec, quote, received, bars, review
-                    )
+                    if (
+                        s["source"] == "mt5-observation"
+                        and context
+                        and {
+                            "stale_or_clock_skew",
+                            "quarantined_clock",
+                            "out_of_order",
+                            "duplicate",
+                        }
+                        & set(context["flags"])
+                    ):
+                        receipt["quarantined"] = True
+                    else:
+                        closed = advance(
+                            s, self.policy, self.spec, quote, received, bars, review
+                        )
                 else:
                     interrupt(s, reason)
                 receipt.update(
@@ -190,14 +215,55 @@ class Session:
         reviews = self.db.execute(
             "select count(*) from reviews where session=?", (self.id,)
         ).fetchone()[0]
+        last = s.get("last_received", s["freeze"])
+        reports = []
+        dbpath = self.db.execute("pragma database_list").fetchone()[2]
+        if dbpath:
+            for name in (
+                Path(dbpath).parent.parent / "experiments" / "post_trade"
+            ).glob("*/proposal.json"):
+                proposal = json.loads(name.read_text(encoding="utf8"))
+                if proposal["session"] == self.id:
+                    path = name.with_name("finding.json")
+                    reports.append(
+                        dict(
+                            hypothesis="hyp-" + proposal["id"][:16],
+                            status="tested" if path.exists() else "proposed",
+                            result=json.loads(path.read_text(encoding="utf8"))
+                            if path.exists()
+                            else None,
+                        )
+                    )
         return dict(
             s,
             reviews_queued=reviews,
-            risk_limit_events=[s["halt"]] if s["halt"] else [],
-            historical_experiments=[],
-            hypotheses=[],
-            verified_lessons=[],
-            duration_seconds=(s["last"]["ms"] - s["freeze"]) / 1000 if s["last"] else 0,
+            risk_limit_events=[s["halt"]]
+            if s["halt"]
+            in {"daily", "weekly", "drawdown", "aggregate", "cooldown", "emergency"}
+            else [],
+            infrastructure_failures={
+                k: v
+                for k, v in s["warnings"].items()
+                if k
+                in {
+                    "disconnected",
+                    "restart_reconciliation_required",
+                    "feed_interrupted",
+                }
+            },
+            data_quality_limitations=s["warnings"],
+            historical_experiments=[r for r in reports if r["result"]],
+            hypotheses=[r["hypothesis"] for r in reports],
+            verified_lessons=[
+                {
+                    "id": r["hypothesis"],
+                    "scope": "training_proxy_only",
+                    "outcome": r["result"]["outcome"],
+                }
+                for r in reports
+                if r["result"] and r["result"]["outcome"] != "inconclusive"
+            ],
+            duration_seconds=max(0, last - s["freeze"]) / 1000,
             trade_count=n,
             closed=trades,
             rejections=sum(s["rejected"].values()),

@@ -19,6 +19,8 @@ type Position = {
 type Trade = Position & { net: number; realized_r: number; classification: string; reason: string; trade_id: number };
 type Account = {
     session: string;
+    chart?: Bar[];
+    last_received?: number;
     balance: number;
     equity: number;
     realized: number;
@@ -53,7 +55,8 @@ type Data = {
         status: string;
         warnings: string[];
         frames: Record<string, Bar[]>;
-        samples: { bid: number; ask: number; ms: number }[];
+        samples: { bid: number; ask: number; ms: number; received: number; age_ms: number }[];
+        quarantined_frames?: Record<string, Bar[]>;
         spec?: Record<string, number>;
     };
     curve: { equity: number; dd: number }[];
@@ -202,10 +205,13 @@ export function PaperTerminal({
         };
     }, [id]);
     const a = data?.account,
+        session = data?.sessions.find((x) => x.id === a?.session),
+        replay = session?.source === 'replay',
+        replayChart = replay && tf === 'M15' && !!a?.chart?.length,
         m = data?.market,
         q = m?.samples.at(-1),
         spec = m?.spec,
-        bars = m?.frames[tf] ?? [],
+        bars = replayChart ? (a?.chart ?? []) : (m?.quarantined_frames?.[tf] ?? m?.frames[tf] ?? []),
         trades = data?.trades ?? [];
     const stale = !q || Date.now() - q.ms > 10000 || Date.now() < q.ms;
     const spread = q ? q.ask - q.bid : NaN;
@@ -215,6 +221,8 @@ export function PaperTerminal({
         atr += (Math.max(b.high, prev) - Math.min(b.low, prev) - atr) / Math.min(i + 1, 14);
     });
     const perLot =
+        !replayChart &&
+        !m?.quarantined_frames &&
         spec &&
         bars.length >= 14 &&
         spread > 0 &&
@@ -238,8 +246,8 @@ export function PaperTerminal({
     const total = (f: (t: Trade) => number) => trades.reduce((s, t) => s + f(t), 0),
         wins = total((t) => Math.max(t.net, 0)),
         loss = total((t) => Math.max(-t.net, 0));
-    const session = data?.sessions.find((x) => x.id === a?.session);
-    const duration = (start: number) => fmt(((a?.last?.ms ?? start) - start) / 60000, 1) + ' min';
+
+    const duration = (start: number) => fmt(((a?.last_received ?? a?.last?.ms ?? start) - start) / 60000, 1) + ' min';
     async function emergency() {
         if (!a) return;
         try {
@@ -273,6 +281,7 @@ export function PaperTerminal({
             <Panel
                 title={
                     'Session overview · ' +
+                    (replay ? 'REPLAY / ' : '') +
                     (a?.halt ?? a?.policy.version ?? 'Awaiting observation approval') +
                     ' · Virtual ' +
                     (a?.policy.currency ?? 'USD')
@@ -293,7 +302,7 @@ export function PaperTerminal({
                 />
             </Panel>
             <div className="grid gap-4 lg:grid-cols-[1.8fr_1fr]">
-                <Panel title="XAUUSD   /   MT5 read-only">
+                <Panel title={replayChart ? 'XAUUSD / replay levels and bars' : 'XAUUSD / MT5 read-only'}>
                     <div className="mb-4 flex flex-wrap gap-1">
                         {['M1', 'M5', 'M15', 'H1', 'H4'].map((x) => (
                             <button
@@ -305,14 +314,15 @@ export function PaperTerminal({
                             </button>
                         ))}
                     </div>
-                    <Stats items={{ Bid: fmt(q?.bid), Ask: fmt(q?.ask), Spread: fmt(spread) }} />
+                    {!replayChart && <Stats items={{ Bid: fmt(q?.bid), Ask: fmt(q?.ask), Spread: fmt(spread) }} />}
+                    {!replayChart && m?.quarantined_frames && (
+                        <p className="mt-3 text-amber-300">
+                            Quarantined · chart uses unverified terminal time. Excluded from session evidence.
+                        </p>
+                    )}
                     <Chart
                         bars={bars}
-                        positions={
-                            data?.sessions.find((x) => x.id === a?.session)?.source === 'mt5-observation'
-                                ? (a?.positions ?? [])
-                                : []
-                        }
+                        positions={replayChart || session?.source === 'mt5-observation' ? (a?.positions ?? []) : []}
                     />
                     <Stats
                         items={{
@@ -325,10 +335,13 @@ export function PaperTerminal({
                     />
                     <p className="mt-3 text-slate-400">
                         {q
-                            ? new Date(q.ms).toISOString() +
+                            ? 'Received ' +
+                              new Date(q.received).toISOString() +
                               ' · ' +
-                              new Date(q.ms).toLocaleString('en-PH', { timeZone: 'Asia/Manila' }) +
-                              ' PHT'
+                              new Date(q.received).toLocaleString('en-PH', { timeZone: 'Asia/Manila' }) +
+                              ' PHT · clock difference ' +
+                              fmt(-q.age_ms / 1000) +
+                              ' s'
                             : 'Waiting for diagnostic sample'}
                     </p>
                     <p className="mt-2 text-amber-300">{m?.warnings.join(' · ')}</p>
@@ -367,7 +380,7 @@ export function PaperTerminal({
                     <Stats
                         items={{
                             'Draft USD': fmt(budget),
-                            Lots: spec && lots >= spec.minimum ? fmt(lots, 3) : 'Blocked',
+                            Lots: spec && !m?.quarantined_frames && lots >= spec.minimum ? fmt(lots, 3) : 'Blocked',
                             Available: fmt(a?.available),
                             'Daily %': a?.policy.daily ?? 2,
                             'Weekly %': a?.policy.weekly ?? 4,

@@ -1030,19 +1030,17 @@ def run_v161_four_arm_directional_ablation(
     # 8. Scientific Hypothesis Evaluation (Section 15 — Evidence-driven, never cherry-picked!)
     arm1_val_ex = float(arm1["benchmark_relative_validation"]["comparisons"]["vs_primary_benchmark"]["excess_return_pct"])
     arm2_val_ex = float(arm2["benchmark_relative_validation"]["comparisons"]["vs_primary_benchmark"]["excess_return_pct"])
-    arm1_comb_calmar = arm1["combined_metrics"]["calmar_ratio"]
-    arm2_comb_calmar = arm2["combined_metrics"]["calmar_ratio"]
-    arm2_cost_15x = next((r["net_profit"] for r in arm2["cost_sensitivity_combined"] if abs(r["cost_multiplier"] - 1.5) < 1e-6), 0.0)
+    arm2_cost_15x = next((r["net_profit"] for r in arm2["cost_sensitivity_validation"] if abs(r["cost_multiplier"] - 1.5) < 1e-6), 0.0)
     arm2_improves_val_excess = arm2_val_ex > arm1_val_ex
+    v1, v2 = arm1["validation_metrics"], arm2["validation_metrics"]
     arm2_improves_calmar = (
-        arm2_comb_calmar is not None
-        and arm1_comb_calmar is not None
-        and float(arm2_comb_calmar) > float(arm1_comb_calmar)
+        v2["calmar_ratio"] is not None and v1["calmar_ratio"] is not None
+        and v2["calmar_ratio"] > v1["calmar_ratio"]
+        and v2["max_drawdown_pct"] <= v1["max_drawdown_pct"]
     )
-    arm2_lower_dd = arm2["combined_metrics"]["max_drawdown_pct"] < arm1["combined_metrics"]["max_drawdown_pct"]
-    arm2_beats_passive_val = arm2["validation_metrics"]["net_profit_usd"] > arm2["validation_passive_benchmark_net_usd"]
+    arm2_beats_passive_val = v2["net_profit_usd"] > arm2["validation_passive_benchmark_net_usd"]
 
-    if (arm2_improves_val_excess or arm2_improves_calmar) and arm2_cost_15x > 0 and arm2["combined_metrics"]["max_drawdown_pct"] < 20.0:
+    if (arm2_improves_val_excess or arm2_improves_calmar) and arm2_cost_15x > 0 and v2["max_drawdown_pct"] < 20.0:
         primary_outcome = "candidate_for_extended_validation" if arm2_beats_passive_val else "inconclusive"
         primary_classification = (
             "supported_within_exploratory_evidence_requires_independent_validation"
@@ -1069,7 +1067,7 @@ def run_v161_four_arm_directional_ablation(
             f"Arm 2 validation={arm2['validation_metrics']['net_profit_usd']:+.2f} USD vs passive long benchmark "
             f"{arm2['validation_passive_benchmark_net_usd']:+.2f} USD (excess={arm2_val_ex:+.2f}% vs Arm 1 {arm1_val_ex:+.2f}%); "
             f"combined MaxDD={arm2['combined_metrics']['max_drawdown_pct']:.4f}% vs Arm 1 {arm1['combined_metrics']['max_drawdown_pct']:.4f}%; "
-            f"1.5x cost net={arm2_cost_15x:+.2f} USD."
+            f"validation 1.5x cost net={arm2_cost_15x:+.2f} USD."
         ),
         "secondary_hypothesis_uuid": secondary_hyp_uuid,
         "secondary_ledger_status": secondary_outcome,

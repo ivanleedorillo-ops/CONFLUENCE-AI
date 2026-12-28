@@ -224,7 +224,9 @@ def compare(storage, task, snapshot_id, transcripts):
     frozen, train, val = snapshot(storage, task)
     if snapshot_id != digest(frozen) or set(transcripts) != {"B", "C"}:
         raise ValueError("Protocol or memory drift")
+    training_start = perf_counter()
     packet = training_packet(train, task)
+    shared_seconds = perf_counter() - training_start
     selected, runs = {}, []
     for arm, group in zip("ABC", GROUPS):
         start = perf_counter()
@@ -237,7 +239,11 @@ def compare(storage, task, snapshot_id, transcripts):
                 if (
                     tr["packet"] != digest(context)
                     or tr["arm"] != arm
-                    or not 0 <= tr["tokens"] <= 12000
+                    or type(tr["tokens"]) is not int
+                    or not 0 <= tr["tokens"] <= PROTOCOL["tokens"]
+                    or tr.get("model", PROTOCOL["model"]) != PROTOCOL["model"]
+                    or tr.get("thinking", False) is not False
+                    or tr.get("retries", 0) != 0
                 ):
                     raise ValueError("Transcript mismatch")
                 t.confirmed_tokens_used = tr["tokens"]
@@ -250,18 +256,25 @@ def compare(storage, task, snapshot_id, transcripts):
     seal(
         folder, "selection", dict(candidates=selected, transcripts=digest(transcripts))
     )
+    # No second validation pass for an identical training freeze.
+    cached = folder / "outcome.json"
+    if cached.exists():
+        return json.loads(cached.read_bytes())
+    with (folder / "validation.started").open("x") as marker:
+        marker.write(snapshot_id)
     engine = DeterministicBacktester()
     baseline = replace(
         config(task, 0), strategy_name="buy_and_hold", strategy_params={}
     )
     benchmark = engine.run(val, baseline).metrics.net_profit
-    folds, excess = {}, {}
+    folds, excess, risk = {}, {}, {}
     for (arm, i), t in zip(selected.items(), runs):
         if i is None:
             continue
         start = perf_counter()
         cfg = config(task, i)
         m = engine.run(val, cfg).metrics
+        risk[arm] = dict(trades=m.trade_count, max_drawdown=m.max_drawdown_pct)
         t.validation_excess_net_usd = round(m.net_profit - benchmark, 2)
         t.validation_sharpe = m.sharpe_ratio
         t.cost_stress_1_5x_net_usd = run_cost_sensitivity(val, cfg, multipliers=(1.5,))[
@@ -280,6 +293,9 @@ def compare(storage, task, snapshot_id, transcripts):
     delta = round(excess["C"] - excess["B"], 2) if {"B", "C"} <= excess.keys() else None
     result = compute_learning_effectiveness_metrics(runs)
     result.update(
+        validation_risk=risk,
+        shared_training_seconds=shared_seconds,
+        telemetry=[asdict(t) for t in runs],
         positive_folds_of_three=folds,
         selected=selected,
         paired_usd=delta,
@@ -291,6 +307,7 @@ def compare(storage, task, snapshot_id, transcripts):
         else "positive exploratory difference only",
         holdout_evaluated=False,
     )
+    seal(folder, "outcome", result)
     return result
 
 

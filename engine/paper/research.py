@@ -215,6 +215,30 @@ def investigate(storage, sid, trade_id, approved=None):
 
         result = compare_training(train, load(plan["base"]), load(plan["candidate"]))
         seal(directory, "finding", dict(result, plan=plan))
+        # Reviewed findings remain in a separate, ineligible evidence stream.
+        # Never add a forward-derived hypothesis to the historical training corpus.
+        seal(
+            storage.root / "forward" / "reviewed",
+            approved,
+            dict(
+                session=sid,
+                trade=trade_id,
+                scope="exposed_post_trade",
+                evidence=plan["refs"],
+                plan=approved,
+                report_digest=digest(result),
+                outcome=result["outcome"],
+                eligible_for_adaptive_retrieval=False,
+            ),
+        )
+        db = connect(storage.root)
+        try:
+            with db:
+                db.execute(
+                    "delete from reviews where session=? and trade=?", (sid, trade_id)
+                )
+        finally:
+            db.close()
         ledger.transition(uid, new_status="tested", reason=result["outcome"])
         ledger.transition(
             uid,

@@ -57,6 +57,20 @@ def initial(session, policy, spec, freeze, source):
         pending=None,
         features={},
         closes=[],
+        chart=[],
+        protocol=dict(
+            symbol="XAUUSD",
+            timeframe="M15",
+            context=["H1", "H4"],
+            atr=14,
+            signal="completed_ma_cross_20_60"
+            if policy.version != "observe-v1"
+            else "disabled",
+            execution="next_quote_v1_stop_first",
+            ai="evidence_bound_replay" if policy.ai_required else "off",
+            benchmark="cash",
+            metrics=["net", "max_dd", "profit_factor", "average_r", "expectancy"],
+        ),
         last_bar=0,
         losses=0,
         events=0,
@@ -106,12 +120,15 @@ def features(s, bars, now):
         if s["last_bar"] and end - s["last_bar"] != 900000:
             s["warnings"]["bar_gap"] = s["warnings"].get("bar_gap", 0) + 1
             s["closes"] = []
+            s["chart"] = []
             s["features"] = {}
         old = s["features"]
         close = b["close"]
         if not (0 < b["low"] <= close <= b["high"] and isfinite(b["high"])):
             raise ValueError("Bad bar")
         previous = s["closes"][-1] if s["closes"] else close
+        if all(k in b for k in ("open", "spread")):
+            s["chart"] = (s["chart"] + [b])[-80:]
         tr = max(b["high"], previous) - min(b["low"], previous)
         closes = s["closes"] = (s["closes"] + [close])[-60:]
         n = min(14, len(closes))
@@ -300,7 +317,7 @@ def advance(
             ):
                 settle(s, p, spec, q, price, "partial", closed, True)
                 p["unrealized"] = net / 2
-            if policy.trail:
+            if policy.trail and s["features"].get("atr", 0) > 0:
                 distance = max(policy.trail * s["features"]["atr"], spec.stop_distance)
                 p["stop"] = side * max(side * p["stop"], side * price - distance)
     limits(s, policy)
@@ -363,13 +380,23 @@ def advance(
         reject(s, "SPREAD_OR_CAPACITY")
         return closed
     if policy.ai_required:
+        if q.ms - s["ai_last_ms"] < policy.interval * 1000:
+            reject(s, "AI_INTERVAL")
+            return closed
+        s["ai_last_ms"] = q.ms
         expected = "PAPER_LONG_CANDIDATE" if signal == 1 else "PAPER_SHORT_CANDIDATE"
         if not review or review.evidence != evidence or review.decision != expected:
-            if q.ms - s["ai_last_ms"] >= policy.interval * 1000:
-                s.update(ai_queue=evidence, ai_last_ms=q.ms)
+            s.update(
+                ai_queue=dict(
+                    evidence=evidence,
+                    roles=["market", "strategy", "risk", "backtest", "coordinator"],
+                    status="blocked_no_grant",
+                )
+            )
             reject(s, "AI_UNAVAILABLE_OR_VETO")
             return closed
         s["last_ai"] = review.model_dump()
+        s["ai_queue"] = None
     try:
         plan(
             policy,

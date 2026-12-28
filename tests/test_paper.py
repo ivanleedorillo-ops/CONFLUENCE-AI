@@ -331,6 +331,8 @@ def test_training_investigation_is_scoped_and_isolated(tmp_path, monkeypatch):
         and not result["eligible_for_adaptive_retrieval"]
     )
     assert Session(a.db, a.id).policy == a.policy
+    report = Session(a.db, a.id).report()
+    assert report["reviews_queued"] == 0 and len(report["historical_experiments"]) == 1
     with pytest.raises(PermissionError):
         research.investigate(storage, a.id, 1, proposal["id"])
     a.db.close()
@@ -403,3 +405,63 @@ def test_diagnostic_mock(tmp_path, monkeypatch):
     assert r["status"] == "receiving" and len(r["frames"]) == 5
     assert r["frames"]["M15"][0]["spread"] == 12
     assert not (tmp_path / "forward/paper.sqlite").exists()
+
+
+def test_quarantine_never_becomes_evidence(tmp_path, monkeypatch):
+    from engine.paper import feed
+
+    monkeypatch.setattr(feed.time, "time_ns", lambda: (T - 1) * 1000000)
+    db = connect(tmp_path)
+    a = Session.start(db, Policy(entries=0, risk=0), approval="APPROVE-OBSERVATION-4H")
+    a.record("mt5", q(T + 7200000), T, context={"flags": ["stale_or_clock_skew"]})
+    assert not a.s["last"] and a.s["observations"] == 1 and a.s["events"] == 0
+    a.record("mt5", q(T + 1000), T + 1001, context={"flags": []})
+    assert a.s["events"] == 1 and not a.s["positions"]
+    a.record("shutdown")
+    db.close()
+    replay = opened(tmp_path)
+    with pytest.raises(PermissionError):
+        feed.observe(tmp_path, replay)
+    replay.db.close()
+
+
+def test_process_exit_rolls_back_half_transaction(tmp_path):
+    import subprocess
+    import sys
+
+    a = opened(tmp_path)
+    a.db.close()
+    script = """
+import os,sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+db.execute('begin immediate')
+db.execute("update sessions set state='{}'")
+db.execute("insert into trades values('interrupted',1,'{}')")
+os._exit(23)
+"""
+    r = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "forward/paper.sqlite")],
+        timeout=20,
+    )
+    assert r.returncode == 23
+    with writer(tmp_path) as db:
+        assert recover(db) == [a.id]
+        assert db.execute("select count(*) from trades").fetchone() == (0,)
+        assert Session(db, a.id).s["uncertain"]
+
+
+def test_limits_and_bad_structure(tmp_path):
+    a = opened(tmp_path)
+    assert a.s["available"] < a.s["equity"] * 0.01
+    other = Session.start(a.db, pol(entries=0), SPEC, replay_ms=T - 1)
+    send(other, bars=cross())
+    assert other.s["rejected"] == {"SPREAD_OR_CAPACITY": 1}
+    with pytest.raises(ValueError, match="INVALID_STOP_OR_TARGET"):
+        plan(pol(target="structure"), SPEC, 1000, 5, 1, 100, 100.2, {"high": 99.0})
+    with pytest.raises(ValueError):
+        plan(pol(), SPEC, 1000, 5, 1, 100, 101, {})
+    for rr in [1, 1.5, 2, 3]:
+        assert plan(pol(target=rr), SPEC, 1000, 5, -1, 100, 100.2, {})[
+            "gross_rr"
+        ] == pytest.approx(rr)
+    a.db.close()

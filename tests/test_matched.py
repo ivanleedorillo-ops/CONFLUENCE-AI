@@ -61,6 +61,7 @@ def test_matched_freeze_and_isolation(tmp_path, monkeypatch):
     result = study.compare(s, task, study.digest(frozen), tr)
     assert result["comparison_verdict"] == "inconclusive" and result["paired_usd"] == 0
     assert not result["holdout_evaluated"]
+    assert study.compare(s, task, study.digest(frozen), tr) == result
     tr["B"]["votes"][0]["evidence"] = ["memory:secret"]
     with pytest.raises(ValueError, match="Frozen"):
         study.compare(s, task, study.digest(frozen), tr)

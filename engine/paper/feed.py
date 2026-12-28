@@ -127,6 +127,8 @@ def publish(root, result):
 
 def observe(root, session=None, adapter=None):
     """One diagnostic sample, or a separately authorized observation loop."""
+    if session is not None and session.s["source"] != "mt5-observation":
+        raise PermissionError("A terminal cannot feed a replay account")
     adapter = adapter or MT5ReadOnlyAdapter()
     result = dict(
         source="MT5 read-only XAUUSD",
@@ -143,7 +145,13 @@ def observe(root, session=None, adapter=None):
             last_bar_poll = 0
             count = 0
             while True:
-                q = tick(adapter, name)
+                try:
+                    q = tick(adapter, name)
+                except ConnectionError:
+                    if not session:
+                        raise
+                    session.record("disconnected")
+                    break
                 received = now()
                 flags = []
                 if previous and q.ms <= previous.ms:
@@ -154,10 +162,18 @@ def observe(root, session=None, adapter=None):
                     flags.append("abnormal_spread")
                 if previous is None or q.ms > previous.ms:
                     previous = q
-                if received // 60000 != last_bar_poll:
+                refresh = received // 60000 != last_bar_poll
+                if refresh:
                     result["frames"], result["bar_warnings"] = completed(
-                        adapter, name, min(received, q.ms)
+                        adapter, name, q.ms
                     )
+                    # Retain position-1 source bars separately when terminal timestamps
+                    # disagree with UTC. Never silently subtract a broker offset.
+                    if "stale_or_clock_skew" in flags:
+                        result["quarantined_frames"] = result["frames"]
+                        result["frames"] = {key: [] for key in FRAMES}
+                    else:
+                        result.pop("quarantined_frames", None)
                     last_bar_poll = received // 60000
                 result["samples"] = (
                     result["samples"]
@@ -176,8 +192,20 @@ def observe(root, session=None, adapter=None):
                 )
                 result.update(
                     received=received,
-                    warnings=sorted(set(flags + result["bar_warnings"])),
-                    status="receiving" if moving and not flags else "unverified",
+                    warnings=sorted(
+                        set(
+                            flags
+                            + result["bar_warnings"]
+                            + (
+                                ["quarantined_clock"]
+                                if "quarantined_frames" in result
+                                else []
+                            )
+                        )
+                    ),
+                    status="receiving"
+                    if moving and not flags and "quarantined_frames" not in result
+                    else "unverified",
                 )
                 if session:
                     bars = [
@@ -185,7 +213,20 @@ def observe(root, session=None, adapter=None):
                         for b in result["frames"]["M15"]
                         if b["ms"] + 900000 > session.s["last_bar"]
                     ]
-                    session.record("mt5", q, received, bars)
+                    session.record(
+                        "mt5",
+                        q,
+                        received,
+                        bars,
+                        context=dict(
+                            spec=result["spec"],
+                            flags=result["warnings"],
+                            frames=result["frames"] if refresh else {},
+                            quarantined=result.get("quarantined_frames", {})
+                            if refresh
+                            else {},
+                        ),
+                    )
                     if (
                         received - session.s["freeze"] >= session.policy.duration * 1000
                         and not session.s["halt"]
