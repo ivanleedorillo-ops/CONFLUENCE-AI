@@ -259,6 +259,7 @@ def build_v18_laboratory_snapshot(
         "live_spread_points": heartbeat_data.get("spread_points") if heartbeat_data else None,
         "raw_broker_quote_time_msc": heartbeat_data.get("quote_time_msc") if heartbeat_data else None,
         "raw_broker_quote_time_iso": heartbeat_data.get("quote_time_utc") if heartbeat_data else None,
+        "ea_quote_time_utc_is_server_wall_clock_not_utc": bool(heartbeat_data and heartbeat_data.get("quote_time_utc")),
         "normalized_utc_active": False,
     }
     clock_gate["legacy_observation_quarantine"] = {
@@ -376,7 +377,7 @@ def build_v18_laboratory_snapshot(
     )
 
     return {
-        "version": "1.9.0",
+        "version": "1.9.1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,

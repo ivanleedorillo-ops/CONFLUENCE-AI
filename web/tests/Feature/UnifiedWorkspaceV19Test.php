@@ -87,7 +87,7 @@ class UnifiedWorkspaceV19Test extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '1.9.0')
+            ->assertJsonPath('version', '1.9.1')
             ->assertJsonPath('real_money_execution_prohibited', true)
             ->assertJsonPath('demo_execution_currently_active', false);
 
@@ -143,5 +143,25 @@ class UnifiedWorkspaceV19Test extends TestCase
             $this->assertFileExists($asset, "Missing V1.9 local brand/font asset: {$asset}");
             $this->assertGreaterThan(100, filesize($asset), "Asset unexpectedly tiny: {$asset}");
         }
+    }
+
+    public function test_v191_python_subprocess_environment_preserves_linux_shared_library_paths_and_redacts_secrets(): void
+    {
+        $bridge = app(\App\Services\Research\PythonEngineBridge::class);
+        $env = $bridge->buildSubprocessEnvironment(
+            forwardNimEnv: false,
+            hostEnvOverride: [
+                'PATH' => '/usr/bin',
+                'LD_LIBRARY_PATH' => '/opt/hostedtoolcache/Python/3.12.9/x64/lib',
+                'VIRTUAL_ENV' => '/tmp/venv',
+                'APP_KEY' => 'base64:secret-should-be-blocked',
+                'NVIDIA_NIM_API_KEY' => 'nvapi-secret-should-not-forward',
+            ],
+        );
+
+        $this->assertSame('/opt/hostedtoolcache/Python/3.12.9/x64/lib', $env['LD_LIBRARY_PATH'] ?? null);
+        $this->assertSame('/tmp/venv', $env['VIRTUAL_ENV'] ?? null);
+        $this->assertFalse($env['APP_KEY'] ?? null);
+        $this->assertFalse($env['NVIDIA_NIM_API_KEY'] ?? null);
     }
 }

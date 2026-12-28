@@ -373,6 +373,12 @@ def evaluate_phase18_demo_readiness(
     if not strategy_validated_for_demo:
         blockers.append("strategy_validation_pending_for_autonomous_session")
 
+    # Non-circular pre-grant readiness (Phase B5): the 9 non-grant gates (1..8, 10) must pass
+    # BEFORE requesting operator approval to enable EA execution and issue Gate #9!
+    pre_grant_gate_keys = [k for k in checks.keys() if k != "9_valid_session_grant_issuable"]
+    pre_grant_passed_count = sum(1 for k in pre_grant_gate_keys if checks[k])
+    ready_to_request_smoke_test = all(checks[k] for k in pre_grant_gate_keys)
+
     badge = derive_status_badge(
         emergency_stopped=emergency_stop_active,
         connected=bool(account and account.connected),
@@ -386,7 +392,10 @@ def evaluate_phase18_demo_readiness(
 
     return {
         "evaluated_at_utc": eval_iso,
-        "ready_for_controlled_smoke_test_request": all(checks.values()),
+        "ready_for_controlled_smoke_test_request": ready_to_request_smoke_test,
+        "all_ten_gates_passed": all(checks.values()),
+        "pre_grant_gates_passed_count": pre_grant_passed_count,
+        "pre_grant_gates_total": len(pre_grant_gate_keys),
         "passed_count": sum(1 for v in checks.values() if v),
         "total_gates": len(checks),
         "status_badge": badge.value,

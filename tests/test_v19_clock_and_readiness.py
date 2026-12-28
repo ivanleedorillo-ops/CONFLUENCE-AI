@@ -177,17 +177,20 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
     (bridge_root / "state" / "heartbeat.json").write_text(json.dumps(fresh_hb), encoding="utf-8")
 
     snap = build_v18_laboratory_snapshot(storage, bridge_root=bridge_root)
-    assert snap["version"] == "1.9.0"
+    assert snap["version"] == "1.9.1"
     # Gate #1 MUST pass with fresh authoritative DEMO EA heartbeat!
     assert snap["phase18_readiness"]["checks"]["1_account_authoritatively_demo"] is True
     # Gate #3 (Clock) & Gate #9 (Grant Eligible) MUST stay blocked!
     assert snap["phase18_readiness"]["checks"]["3_clock_and_market_data_verified"] is False
     assert snap["phase18_readiness"]["checks"]["9_valid_session_grant_issuable"] is False
     assert snap["phase18_readiness"]["ready_for_controlled_smoke_test_request"] is False
+    assert snap["phase18_readiness"]["pre_grant_gates_total"] == 9
+    assert snap["phase18_readiness"]["pre_grant_gates_passed_count"] == 8
     assert len(snap["phase18_readiness"]["gates_detailed"]) == 10
     assert len(snap["clock_integrity"]["checks_detailed"]) == 10
     assert snap["clock_integrity"]["live_ea_feed"]["connected"] is True
     assert snap["clock_integrity"]["live_ea_feed"]["normalized_utc_active"] is False
+    assert snap["clock_integrity"]["live_ea_feed"]["ea_quote_time_utc_is_server_wall_clock_not_utc"] is True
 
     # Stale heartbeat (>15s old) MUST fail closed on Gate #1!
     stale_hb = dict(fresh_hb, heartbeat_utc=(now - timedelta(seconds=45)).isoformat())
@@ -202,3 +205,70 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
     real_snap = build_v18_laboratory_snapshot(storage, bridge_root=bridge_root)
     assert real_snap["phase18_readiness"]["checks"]["1_account_authoritatively_demo"] is False
     assert real_snap["status_badge"] == "REAL ACCOUNT — READ ONLY"
+
+
+def test_v191_normalizer_guards_double_norm_context_mismatch_stale_and_future():
+    """Phase A3: Enforce double-normalization, account/terminal drift, stale, and future-dated guards."""
+    raw = datetime(2026, 12, 28, 19, 30, 0, tzinfo=timezone.utc).timestamp()
+    receipt = datetime(2026, 12, 28, 17, 30, 0, 500000, tzinfo=timezone.utc)
+
+    # 1. Double normalization rejected
+    dbl = normalize_broker_pseudo_epoch(
+        raw_broker_epoch_seconds=raw,
+        broker_server="MetaQuotes-Demo",
+        local_receipt_utc=receipt,
+        already_normalized=True,
+    )
+    assert dbl["normalization_valid"] is False
+    assert dbl["rejection_reason"] == "double_normalization_rejected"
+
+    # 2. Account or terminal mismatch requires revalidation
+    mismatch = normalize_broker_pseudo_epoch(
+        raw_broker_epoch_seconds=raw,
+        broker_server="MetaQuotes-Demo",
+        local_receipt_utc=receipt,
+        account_fingerprint="a" * 64,
+        expected_account_fingerprint="b" * 64,
+    )
+    assert mismatch["normalization_valid"] is False
+    assert mismatch["rejection_reason"] == "broker_or_account_context_mismatch_revalidation_required"
+
+    # 3. Stale observation rejected (> max_quote_age_seconds)
+    stale = normalize_broker_pseudo_epoch(
+        raw_broker_epoch_seconds=raw,
+        broker_server="MetaQuotes-Demo",
+        local_receipt_utc=receipt + timedelta(seconds=25),
+        max_quote_age_seconds=10.0,
+    )
+    assert stale["normalization_valid"] is False
+    assert stale["is_stale"] is True
+    assert stale["rejection_reason"] == "stale_observation_rejected"
+
+    # 4. Future-dated observation rejected (quote_age < -2.0s)
+    fut = normalize_broker_pseudo_epoch(
+        raw_broker_epoch_seconds=raw,
+        broker_server="MetaQuotes-Demo",
+        local_receipt_utc=receipt - timedelta(seconds=15),
+        max_future_skew_seconds=2.0,
+    )
+    assert fut["normalization_valid"] is False
+    assert fut["is_future_dated"] is True
+    assert fut["rejection_reason"] == "future_dated_observation_rejected"
+
+    # 5. Valid observation records provenance, validity window, monotonic timing & uncertainty
+    ok = normalize_broker_pseudo_epoch(
+        raw_broker_epoch_seconds=raw,
+        broker_server="MetaQuotes-Demo",
+        local_receipt_utc=receipt,
+        receipt_monotonic_ns=123456789,
+        source_field="ea_heartbeat.quote_time_msc",
+        account_fingerprint="e" * 64,
+        expected_account_fingerprint="e" * 64,
+        ntp_uncertainty_seconds=0.27,
+    )
+    assert ok["normalization_valid"] is True
+    assert ok["activated_in_production"] is False
+    assert ok["source_field"] == "ea_heartbeat.quote_time_msc"
+    assert ok["receipt_monotonic_ns"] == 123456789
+    assert ok["normalization_uncertainty_seconds"] == 0.52
+    assert ok["mapping_validity_interval"]["summer_empirically_verified"] is False

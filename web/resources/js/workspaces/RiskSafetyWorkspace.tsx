@@ -92,7 +92,7 @@ export default function RiskSafetyWorkspace({
                     <MetricCard
                         label="Allocated Budget Cap"
                         value={formatMoney(alloc?.allocated_strategy_budget ?? rd?.allocated_strategy_budget_usd ?? 10000)}
-                        sublabel="Independent of $1M demo balance"
+                        sublabel="Independent of broker demo balance"
                         tone="brand"
                     />
                     <MetricCard
