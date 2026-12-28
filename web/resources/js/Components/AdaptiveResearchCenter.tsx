@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { ResearchRiskPanel } from './RiskResearch';
 
 export interface AdaptiveResearchOverviewState {
     ok?: boolean;
@@ -473,7 +474,7 @@ export function AdaptiveResearchCenter({
             <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
                     <div className="flex flex-wrap items-center gap-2">
-                        <h1 className="text-2xl font-bold text-slate-100">Adaptive Research Intelligence (V1.6)</h1>
+                        <h1 className="text-2xl font-bold text-slate-100">Adaptive Research Intelligence (V1.7.3)</h1>
                         <LifecycleBadge status="not_executed_awaiting_authorization" />
                     </div>
                     <p className="mt-1 text-sm text-slate-400">
@@ -511,6 +512,7 @@ export function AdaptiveResearchCenter({
                     )}
                 </div>
             </div>
+            <ResearchRiskPanel />
 
             {/* Top Summary Cards */}
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -620,7 +622,7 @@ export function AdaptiveResearchCenter({
                             {tax && Object.keys(tax.infrastructure_failure_counts).length > 0 ? (
                                 Object.entries(tax.infrastructure_failure_counts).map(([k, v]) => (
                                     <div key={k} className="flex justify-between py-0.5 text-slate-300">
-                                        <span className="font-mono text-[11px]">{k}</span>
+                                        <span className="min-w-0 break-all pr-1 font-mono text-[11px]">{k}</span>
                                         <span className="font-semibold">{v}</span>
                                     </div>
                                 ))
@@ -633,7 +635,7 @@ export function AdaptiveResearchCenter({
                             {tax && Object.keys(tax.quantitative_weakness_counts).length > 0 ? (
                                 Object.entries(tax.quantitative_weakness_counts).map(([k, v]) => (
                                     <div key={k} className="flex justify-between py-0.5 text-slate-300">
-                                        <span className="font-mono text-[11px]">{k}</span>
+                                        <span className="min-w-0 break-all pr-1 font-mono text-[11px]">{k}</span>
                                         <span className="font-semibold">{v}</span>
                                     </div>
                                 ))

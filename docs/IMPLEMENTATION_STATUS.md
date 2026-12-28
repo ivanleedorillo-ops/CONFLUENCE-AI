@@ -1,4 +1,4 @@
-See the [current implementation status](../IMPLEMENTATION_STATUS.md) for V1.6.2 and V1.7.
+See the [current implementation status](../IMPLEMENTATION_STATUS.md) for V1.6.2 through V1.7.3.
 
 # Implementation Status (V1 + V1.1 + V1.2)
 

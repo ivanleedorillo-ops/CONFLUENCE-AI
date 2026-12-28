@@ -46,7 +46,8 @@ def prepare(storage, sid, trade_id, variant="atr"):
             ).fetchone()[0]
         )
         if (
-            not session.s["halt"]
+            session.policy.version != "ma20-60-v1"
+            or not session.s["halt"]
             or session.s["positions"]
             or trade["quality"] != "observed"
             or (variant == "atr" and trade["reason"] != "stop")
@@ -133,6 +134,7 @@ def prepare(storage, sid, trade_id, variant="atr"):
         max_evaluations=5,
         promotion=False,
         criteria=mutation.falsification,
+        classification="pending",
     )
     token = digest(plan)
     plan["id"] = token

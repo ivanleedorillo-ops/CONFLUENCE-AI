@@ -286,6 +286,20 @@ def test_historical_warmup(tmp_path):
     from agents.matched import partitions
     from engine.storage import ResearchStorage
 
+    if os.getenv("CF_ARCHIVED_REGRESSIONS") == "1":
+        # No production bars enter feature computation in archive-only mode.
+        from engine.data.market_library import HistoricalMarketLibrary
+
+        storage = ResearchStorage(os.environ["CF_PRIVATE_FIXTURES"])
+        rows = HistoricalMarketLibrary(storage).scan_processed_datasets()
+        assert any(
+            r["symbol"] == "XAUUSD"
+            and r["timeframe"] == "M15"
+            and r["bar_count"] >= 200
+            and storage.compute_sha256(Path(r["storage_path"])) == r["sha256"]
+            for r in rows
+        )
+        return
     train, _, _ = partitions(
         ResearchStorage(os.environ["CF_PRIVATE_FIXTURES"]), "XAUUSD_M15"
     )

@@ -285,7 +285,25 @@ def test_training_authorization_and_memory(tmp_path, monkeypatch):
     now = ceil(available.timestamp() * 1000)
     evidence = packet(run, available)
     ref = evidence[events.ROLES[0]]["reference"]
-    mock = events.MockProvider.for_study(transcript(ref), run, available)
+    rows = transcript(ref)
+    for response, summary in zip(
+        rows,
+        (
+            "Retrospective training only. Current conditions unknown.",
+            "Test an ATR stop against the fixed parent. Falsify if drawdown does not fall.",
+            "Unstopped parent cannot claim percentage risk. Defer to the deterministic limit.",
+            "Multiple comparisons increase overfit risk. Compare net with passive and check costs.",
+            "Review only. No execution authorization.",
+        ),
+        strict=True,
+    ):
+        response["summary"] = summary
+    mock = events.MockProvider.for_study(rows, run, available)
+    assert len({packet["objective"] for packet in mock.study.values()}) == 5
+    assert all(
+        p["beaten_passive"] == sum(r["excess"] > 0 for r in result["rows"])
+        for p in mock.study.values()
+    )
     db = connect(tmp_path)
     session = Session.start(db, pol(), SPEC, replay_ms=now - 1)
     event = events.Event(

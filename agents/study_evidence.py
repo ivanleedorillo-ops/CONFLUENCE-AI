@@ -73,9 +73,25 @@ def packet(folder, as_of):
         target=config["risk_config"]["take_profit_atr_mult"],
         count=result["counts"]["completed"],
         provisional=True,
+        profitable=sum(r["net"] > 0 for r in result["rows"]),
+        beaten_passive=sum(r["excess"] > 0 for r in result["rows"]),
+        cost_inversions=sum(r["gross"] > 0 >= r["net"] for r in result["rows"]),
+        exposure=selected["exposure"],
     )
+    objectives = {
+        "market_analyst": "Historical training only. No current market observation.",
+        "strategy_researcher": "Specify one mutation and a falsifiable comparison.",
+        "risk_analyst": "Require a protective stop and deterministic risk limits.",
+        "backtest_reviewer": "Check multiple testing, cost sensitivity, exposure and passive excess.",
+        "research_coordinator": "Research review only. Entry and promotion remain disabled.",
+    }
     return {
-        role: dict(evidence, role=role, reference="study:" + digest(result))
+        role: dict(
+            evidence,
+            role=role,
+            objective=objectives[role],
+            reference="study:" + digest(result),
+        )
         for role in ROLES
     }
 

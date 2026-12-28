@@ -46,6 +46,32 @@ final class PaperController
             array_intersect_key($outcome, array_flip(['rows','counts','benchmark','stress_net','outcome','selected'])));
     }
 
+    private function proposals(string $root, ?array $study): array
+    {
+        $rows = [];
+        if (($study['status'] ?? '') !== 'completed') {
+            return $rows;
+        }
+        foreach (glob($root.'/experiments/training_plans/proposals/v173/*.json') ?: [] as $file) {
+            $body = file_get_contents($file);
+            $id = hash('sha256', $body);
+            if (basename($file) !== $id.'.json') {
+                continue;
+            }
+            $plan = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
+            if ($plan['version'] !== '1.7.3' || $plan['lineage']['study'] !== $study['id']
+                || $plan['scope'] !== 'training_only' || $plan['execution_enabled']
+                || $plan['status'] !== 'awaiting_approval' || $plan['promotion'] || $plan['inference']
+                || $plan['holdout_runs'] || $plan['validation_runs'] || $plan['evaluations'] !== count($plan['arms'])) {
+                continue;
+            }
+            $rows[] = ['id' => $id, 'experiment' => $plan['experiment'], 'count' => $plan['evaluations'],
+                'status' => $plan['status'], 'hypothesis' => $plan['hypothesis']];
+        }
+        usort($rows, fn ($a, $b) => $a['experiment'] <=> $b['experiment']);
+        return $rows;
+    }
+
     private function database(): ?PDO
     {
         $path = config('confluence.data_root').'/forward/paper.sqlite';
@@ -69,6 +95,7 @@ final class PaperController
             $result['candidate'] = $audit['candidate_status'];
             $result['study'] = $this->trainingStudy($root, $audit['manifest'] ?? '');
         }
+        $result['proposals'] = $this->proposals($root, $result['study'] ?? null);
         $result['worker'] = 'unavailable';
         $worker = $root.'/checkpoints/worker_state.json';
         if (is_file($worker)) {

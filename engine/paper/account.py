@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from .risk import Contract, Frozen, Policy, barrier, plan
+from .risk import Contract, Frozen, Policy, barrier, plan, PROTECTED
 
 
 class Quote(Frozen):
@@ -66,7 +66,9 @@ def initial(session, policy, spec, freeze, source):
             signal="completed_ma_cross_20_60"
             if policy.version != "observe-v1"
             else "disabled",
-            execution="next_quote_v1_stop_first",
+            execution="protected_bar_v2"
+            if policy.version == PROTECTED
+            else "next_quote_v1_stop_first",
             ai="evidence_bound_replay" if policy.ai_required else "off",
             benchmark="cash",
             metrics=["net", "max_dd", "profit_factor", "average_r", "expectancy"],
@@ -161,6 +163,8 @@ def roll(s, q):
 
     prev = utc(s["last"]["ms"] if s["last"] else s["freeze"])
     today = utc(q.ms)
+    if s["source"] == "mt5-observation":
+        return
     if prev != today:
         s["daily"] = s["equity"]
     if prev.isocalendar()[:2] != today.isocalendar()[:2]:
@@ -221,6 +225,17 @@ def settle(s, p, spec, q, price, reason, closed, partial=False):
             classification=outcome,
         )
     )
+    if s["policy"]["version"] == PROTECTED:
+        from .learning import investigate
+
+        closed[-1]["investigation"] = investigate(closed[-1], spec)
+        modeled_r = None
+        if reason in ("stop", "target"):
+            price_delta = p["side"] * (p[reason] - p["entry"])
+            modeled_r = (price_delta * spec.cash - p["friction_per_lot"]) / p[
+                "loss_per_lot"
+            ]
+        closed[-1]["modeled_r"] = modeled_r
     s["positions"].remove(p)
 
 
@@ -243,10 +258,21 @@ def limits(s, policy):
     if s["losses"] >= policy.cooldown:
         halt(s, "cooldown")
     # Include gains given back on the way from current marks to existing stops.
+    if policy.version == PROTECTED:
+        spec = Contract(**s["spec"])
+        for position in s["positions"]:
+            distance = position["side"] * (position["current"] - position["stop"])
+            position["remaining_risk"] = max(
+                0.0, distance * spec.cash * position["remaining"]
+            )
     reserved = sum(
-        max(0, p["planned"] * p["remaining"] / p["lots"] + p["unrealized"])
+        p.get(
+            "remaining_risk",
+            max(0, p["planned"] * p["remaining"] / p["lots"] + p["unrealized"]),
+        )
         for p in s["positions"]
     )
+    s["open_risk"] = reserved
     s["available"] = max(
         0, min(eq * policy.aggregate / 100, *margins.values()) - reserved
     )
@@ -254,6 +280,7 @@ def limits(s, policy):
         s["available"] = 0.0
     if reserved > eq * policy.aggregate / 100 + 1e-8:
         halt(s, "aggregate")
+        s["available"] = 0.0
 
 
 def advance(
@@ -265,6 +292,8 @@ def advance(
     bars=(),
     review: Review | None = None,
 ):
+    if policy.version == PROTECTED:
+        raise ValueError("Protected replay requires completed bars")
     closed = []
     if q.ms <= s["freeze"] or received <= s["freeze"]:
         return closed
@@ -345,6 +374,9 @@ def advance(
                     q.bid,
                     q.ask,
                     pending["features"],
+                    balance=s["balance"],
+                    open_risk=s["open_risk"],
+                    halted=bool(s["halt"]),
                 )
             except ValueError as exc:
                 reject(s, str(exc))
@@ -409,6 +441,9 @@ def advance(
             q.bid,
             q.ask,
             s["features"],
+            balance=s["balance"],
+            open_risk=s["open_risk"],
+            halted=bool(s["halt"]),
         )
     except ValueError as exc:
         reject(s, str(exc))

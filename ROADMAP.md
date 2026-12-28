@@ -25,6 +25,9 @@
 
 - V1.7.1 provides clock diagnostics, read-only observation reports, scoped offline event review and an approval-bound training proposal. [V1.7.1 scope](docs/V1_7_1_OBSERVATION_AND_RESEARCH.md)
 
+- V1.7.2 completed a falsified training study and retained provisional findings.
+- V1.7.3 adds deterministic stop-based sizing, protected bar replay, synthetic parity checks and three disabled proposals. See the [experiment registry](docs/EXPERIMENT_REGISTRY.md).
+
 ## Outstanding work
 
 1. Resolve clock quality, confirm modeled fees, establish a bounded and independently approved M15 evidence base and verify complete tick coverage.

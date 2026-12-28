@@ -4,6 +4,14 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## V1.7.3
+
+- Added stop-based sizing with decimal flooring, explicit rejections and shared marked-equity limits.
+- Added protected M15 replay with gap handling, fixed targets, causal trailing, timeout, structural exits and journal parity checks.
+- Added three frozen training proposals, deterministic trade investigation, prospective availability filtering and scoped mock study review.
+- Added a read-only Windows clock diagnostic and synthetic risk previews on the two research dashboards.
+- Preserved the legacy simulator and archived regression verification. Production evaluations, inference and forward entries remain disabled.
+
 ## V1.7.2
 
 - Added training-only evaluation checkpoints, candidate metrics, provisional evidence and a sortable local study table.

@@ -8,7 +8,11 @@
 
 **Founder & Maintainer:** Ivan Lee Dorillo  
 **License:** Apache License 2.0  
-**Release classification** V1.7.1 local observation and offline research preview
+**Release classification** V1.7.3 local offline research and protected replay preview
+
+[Protected historical execution](docs/HISTORICAL_EXECUTION_MODEL.md) · [Risk policy](docs/RISK_MANAGEMENT_POLICY.md) · [Strategy parity](docs/STRATEGY_PARITY.md) · [Experiment registry](docs/EXPERIMENT_REGISTRY.md) · [Clock recovery](docs/CLOCK_RECOVERY_RUNBOOK.md)
+
+V1.7.3 supports synthetic protected replay. Both dashboards display the frozen proposals and a local sizing preview. Entry, inference and new evaluations require separate authorization. Run `python -m pytest` for the offline suite. Set `CF_ARCHIVED_REGRESSIONS=1` with local `CF_PRIVATE_FIXTURES` for archive-only verification.
 
 [V1.7.2 historical study and clock recovery](docs/V1_7_2_TRAINING_STUDY.md)
 

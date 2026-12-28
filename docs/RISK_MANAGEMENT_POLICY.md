@@ -20,3 +20,13 @@ A halt cancels pending entries and closes on the eligible liquidation side. A di
 4. Reject zero or subminimum size as `NO_TRADE_INSUFFICIENT_RISK_BUDGET`. Recheck on the subsequent fill quote. Invalid levels, costs consuming the target and impossible partial volumes also block admission.
 
 For example, a synthetic USD 1,000 account has a USD 5 budget. With USD 237 modeled loss per lot and a 0.01 step it permits 0.02 lots, or USD 4.74 planned loss. A USD 100 account under identical assumptions permits none. The observation preset uses a USD 1,000 reference and fixes risk and entries to zero.
+
+## V1.7.3 protected sizing
+
+The shared `engine.paper.risk.size` function uses marked equity, positive virtual balance, available risk headroom, existing open risk, a verified contract, prices and a protective stop. The contract reconciles conversion, tick size and tick value. A rejected decision carries an explicit reason. Zero risk permits observation only. An explicit stress classification is required above 1%. The protected version permits one position and supports any positive initial balance, including USD 100, 500, 1,000, 2,000, 5,000 and 10,000.
+
+Use the actual fill-to-stop distance times cash per price unit plus the friction reserve. The budget is the smallest of the per-trade amount, free headroom and the aggregate limit less open risk. Floor the number of complete volume steps with decimal arithmetic. Cap by the maximum volume and reject any result below the minimum. A fixed protected request must fit in full. Missing stops, invalid specifications, stale evidence or a risk halt block admission. No martingale, recovery sizing, automatic increase, removal of mandatory stops or stop widening is permitted.
+
+A legacy fixed-lot trade has no percentage-risk classification. Volatility sizing without a stop uses ATR to scale a position and cannot bound the loss. Only percentage sizing with an actual stop is classified as planned stop-based percentage risk. The fixed protected control retains fixed volume with a risk ceiling. The conservative budget is an estimate. Gaps, slippage and execution uncertainty can produce larger losses.
+
+The protected replay measures remaining risk from the liquidation mark to the active stop. All positions carry mark-to-market costs. A risk halt is terminal and persists with the loss streak, equity anchors and peak. The UTC day and ISO week reset only for verified replay. A new session needs a new freeze. Unverified observations never trigger calendar resets. The dashboard illustration uses a fresh synthetic account and cannot submit an order.

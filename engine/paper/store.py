@@ -135,6 +135,9 @@ class Session:
         review=None,
         context=None,
         mock_cycle=None,
+        *,
+        bar=None,
+        final=False,
     ):
         if mock_cycle is not None:
             from .events import review_signal
@@ -152,7 +155,10 @@ class Session:
                 self.db.execute("begin immediate")
                 if (
                     fingerprint(self.s) != self.frozen
-                    or self.policy.model_dump() != self.s["policy"]
+                    or any(
+                        self.policy.model_dump().get(k) != v
+                        for k, v in self.s["policy"].items()
+                    )
                     or (self.spec and self.spec.model_dump() != self.s["spec"])
                 ):
                     raise ValueError("Frozen strategy")
@@ -178,7 +184,14 @@ class Session:
                         key = "feed:" + code
                         s["warnings"][key] = s["warnings"].get(key, 0) + 1
                 closed = []
-                if quote:
+                if bar is not None:
+                    from .protected import step
+
+                    if quote or bars or review or context or observation:
+                        raise ValueError("Exclusive protected replay input required")
+                    receipt.update(bar=bar.model_dump(), final=final)
+                    closed = step(s, self.policy, self.spec, bar, received, final=final)
+                elif quote:
                     receipt.update(
                         quote=quote.model_dump(),
                         bars=bars,

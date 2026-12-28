@@ -1,4 +1,5 @@
-import { TrainingResults, type Study } from './TrainingResults';
+import { TrainingResults } from './TrainingResults';
+import { RiskResearch, type ResearchSnapshot } from './RiskResearch';
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import type { LabAndWorkerState } from './ExperimentationLab';
@@ -12,7 +13,12 @@ type Position = {
     entry: number;
     entry_ms: number;
     stop: number;
-    target: number;
+    target: number | null;
+    planned: number;
+    stop_distance: number;
+    loss_per_lot: number;
+    gross_rr: number | null;
+    net_rr: number | null;
     current: number;
     current_r: number;
     unrealized: number;
@@ -37,6 +43,9 @@ type Account = {
     max_dd: number;
     losses: number;
     available: number;
+    open_risk?: number;
+    daily: number;
+    weekly: number;
     positions: Position[];
     freeze: number;
     last?: { ms: number };
@@ -65,8 +74,7 @@ type Sample = {
     age_ms: number;
     clock?: { normalized_utc: string | null; policy: string; uncertainty_ms: number | null };
 };
-type Data = {
-    study?: Study;
+export type Data = ResearchSnapshot & {
     treatment?: Record<string, number>;
     worker?: string;
     candidate?: string;
@@ -133,7 +141,7 @@ function Curve({ xs, color }: { xs: number[]; color: string }) {
 function Chart({ bars, positions }: { bars: Bar[]; positions: Position[] }) {
     if (!bars.length)
         return <div className="grid h-52 place-items-center text-slate-400">No completed bars received</div>;
-    const levels = positions.flatMap((p) => [p.entry, p.stop, p.target]);
+    const levels = positions.flatMap((p) => [p.entry, p.stop, p.target]).filter((n): n is number => n !== null);
     const lo = Math.min(...bars.map((b) => b.low), ...levels),
         hi = Math.max(...bars.map((b) => b.high), ...levels);
     const y = (v: number) => 256 - ((v - lo) * 236) / (hi - lo || 1),
@@ -203,9 +211,7 @@ export function PaperTerminal({
         [tf, frame] = useState('M15'),
         [id, select] = useState(''),
         [error, status] = useState('');
-    const [balance, fund] = useState(10000),
-        [risk, size] = useState(0.5),
-        [requested, stop] = useState('');
+    const [requested, stop] = useState('');
     useEffect(() => {
         let live = true,
             timer: number;
@@ -244,42 +250,17 @@ export function PaperTerminal({
         !!m?.quarantined_frames || (a?.quarantined ?? 0) > 0 || (q != null && (q.age_ms < 0 || q.age_ms > 10000));
     const elapsed = a ? (a.ended_ms ? a.ended_ms - a.freeze : (a.elapsed_ns ?? 0) / 1e6) / 1000 : 0;
     const spread = q ? q.ask - q.bid : NaN;
-    let atr = 0;
-    bars.forEach((b, i) => {
-        const prev = bars[i - 1]?.close ?? b.close;
-        atr += (Math.max(b.high, prev) - Math.min(b.low, prev) - atr) / Math.min(i + 1, 14);
-    });
-    const m15 = m?.quarantined_frames?.M15 ?? m?.frames.M15 ?? [];
-    let draftAtr = 0,
+    let atr = 0,
         count = 0;
-    m15.forEach((bar, i) => {
-        const last = m15[i - 1];
-        if (!last || bar.ms - last.ms !== 900000) {
+    bars.forEach((b, i) => {
+        const previous = bars[i - 1];
+        if (!previous || b.ms - previous.ms !== ({ M15: 900000, H1: 3600000, H4: 14400000 }[tf] ?? 0)) {
             count = 0;
-            draftAtr = 0;
+            atr = 0;
         }
-        const prev = count ? last.close : bar.close;
-        draftAtr += (Math.max(bar.high, prev) - Math.min(bar.low, prev) - draftAtr) / Math.min(++count, 14);
+        const prev = count ? previous.close : b.close;
+        atr += (Math.max(b.high, prev) - Math.min(b.low, prev) - atr) / Math.min(++count, 14);
     });
-    const perLot =
-        !replayChart &&
-        spec &&
-        count >= 14 &&
-        spread > 0 &&
-        spread <= 0.5 &&
-        String(spec.currency) === 'USD' &&
-        spec.value > 0 &&
-        spec.tick > 0 &&
-        spec.value === spec.profit_value &&
-        Math.abs(spec.contract * spec.tick - spec.value) < 1e-5 &&
-        spec.step > 0 &&
-        spec.minimum > 0 &&
-        spec.maximum >= spec.minimum &&
-        2.5 * draftAtr > spec.stop_distance + spread + 5 * spec.point
-            ? ((2.5 * draftAtr + spread + 10 * spec.point) * spec.value) / spec.tick + 7
-            : NaN;
-    const budget = balance > 0 && risk >= 0 && risk <= 1 ? (balance * risk) / 100 : NaN;
-    const lots = spec ? Math.floor(Math.min(spec.maximum, budget / perLot) / spec.step) * spec.step : NaN;
     const tokens = lab.worker.budget?.accounting,
         w = lab.worker,
         mem = research?.memory_summary,
@@ -406,18 +387,9 @@ export function PaperTerminal({
                     />
                     <Stats
                         items={{
-                            'ATR 14':
-                                tf === 'M15' && !replayChart
-                                    ? count >= 14
-                                        ? fmt(draftAtr)
-                                        : '—'
-                                    : bars.length >= 14
-                                      ? fmt(atr)
-                                      : '—',
-                            'SMA 20':
-                                bars.length >= 20 ? fmt(bars.slice(-20).reduce((s, b) => s + b.close, 0) / 20) : '—',
-                            'SMA 60':
-                                bars.length >= 60 ? fmt(bars.slice(-60).reduce((s, b) => s + b.close, 0) / 60) : '—',
+                            'ATR 14': count >= 14 ? fmt(atr) : '�',
+                            'SMA 20': count >= 20 ? fmt(bars.slice(-20).reduce((s, b) => s + b.close, 0) / 20) : '—',
+                            'SMA 60': count >= 60 ? fmt(bars.slice(-60).reduce((s, b) => s + b.close, 0) / 60) : '—',
                         }}
                     />
                     <p className="mt-3 text-slate-400">
@@ -433,74 +405,13 @@ export function PaperTerminal({
                     </p>
                     <p className="mt-2 text-amber-300">{m?.warnings.join(' · ')}</p>
                 </Panel>
-                <Panel title="Risk control · draft only">
-                    <div className="mb-4 grid grid-cols-2 gap-2">
-                        <label>
-                            Virtual USD
-                            <input
-                                className={field + ' mt-1 w-full'}
-                                type="number"
-                                min="1"
-                                list="balances"
-                                value={balance}
-                                onChange={(e) => fund(+e.target.value)}
-                            />
-                        </label>
-                        <datalist id="balances">
-                            {[100, 500, 1000, 2000, 5000, 10000].map((x) => (
-                                <option key={x}>{x}</option>
-                            ))}
-                        </datalist>
-                        <label>
-                            Risk %
-                            <input
-                                className={field + ' mt-1 w-full'}
-                                type="number"
-                                min="0"
-                                max="1"
-                                step=".05"
-                                value={risk}
-                                onChange={(e) => size(+e.target.value)}
-                            />
-                        </label>
-                    </div>
-                    <Stats
-                        items={{
-                            'Draft USD': fmt(budget),
-                            'Modeled lots': spec && lots >= spec.minimum ? fmt(lots, 3) : 'Blocked',
-                            'Minimum loss': fmt(spec ? perLot * spec.minimum : null),
-                            'Modeled risk': fmt(lots >= (spec?.minimum ?? Infinity) ? lots * perLot : null),
-                            'Session available': fmt(observing ? 0 : a?.available),
-                            'Daily %': a?.policy.daily ?? 2,
-                            'Weekly %': a?.policy.weekly ?? 4,
-                            'Session %': a?.policy.drawdown ?? 5,
-                            'Loss streak': a?.losses,
-                            Pending: a?.pending ? 1 : 0,
-                            'Session risk %': a?.policy.risk,
-                        }}
-                    />
-                    <p className="my-3 leading-relaxed text-slate-400">
-                        Illustration only · M15 ATR × 2.5 · 5 points per side · $7 round trip per lot. Costs unverified.
-                        Gaps can exceed planned loss.
-                    </p>
+                <Panel title="Risk control � draft only">
+                    <RiskResearch data={data} />
                     <p className="text-amber-300">
-                        {!Number.isFinite(budget)
-                            ? 'Invalid draft'
-                            : spec && lots < spec.minimum
-                              ? 'INSUFFICIENT_RISK_BUDGET'
-                              : !Number.isFinite(lots)
-                                ? 'Missing verified sizing inputs'
-                                : 'Illustrative size only'}
-                        <br />
-                        {quarantine ? 'FEED_QUARANTINED · ' : ''}
-                        {stale ? 'Stale quote · ' : ''}
-                        STRATEGY_NOT_VALIDATED · AWAITING_OPERATOR_APPROVAL
+                        {quarantine ? 'FEED_QUARANTINED � ' : ''}
+                        {stale ? 'Stale quote � ' : ''}
+                        STRATEGY_NOT_VALIDATED � AWAITING_OPERATOR_APPROVAL
                     </p>
-                    {Object.entries(a?.rejected ?? {}).map(([r, n]) => (
-                        <p key={r}>
-                            {r} × {n}
-                        </p>
-                    ))}
                     <button
                         disabled={!a || !!a.halt}
                         onClick={emergency}
@@ -523,6 +434,11 @@ export function PaperTerminal({
                               items={{
                                   Direction: p.side === 1 ? 'Long' : 'Short',
                                   Lots: p.remaining,
+                                  'Planned USD': fmt(p.planned),
+                                  'Stop distance': fmt(p.stop_distance),
+                                  'Loss per lot': fmt(p.loss_per_lot),
+                                  'Gross R:R': fmt(p.gross_rr),
+                                  'Net R:R': fmt(p.net_rr),
                                   Entry: fmt(p.entry),
                                   Mark: fmt(p.current),
                                   Stop: fmt(p.stop),
