@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://ivanleedorillo-ops.github.io/CONFLUENCE-AI/sitemap.xml
