@@ -7,6 +7,7 @@ NEVER fabricates chart candles, trades, fills, or agent heartbeats.
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from typing import Any
 from agents.strategy_lifecycle import StrategyLifecycleRegistry
 from agents.v162_orchestrator import inspect_v162_production_status
 from agents.v173_runner import summarize_v173_proposals_status
-from engine.execution.account import compute_equity_allocation
+from engine.execution.account import AccountMarginMode, AccountTradeMode, MT5AccountSnapshot, compute_equity_allocation
 from engine.execution.bridge_protocol import BRIDGE_PROTOCOL_VERSION, LocalBridgeFilesystem
 from engine.execution.dual_engine import DualEngineCoordinator, evaluate_phase18_demo_readiness
 from engine.execution.grants import DemoSessionGrantStore
@@ -92,6 +93,95 @@ def _probe_live_mt5_readonly(symbol: str = "XAUUSD") -> dict[str, Any] | None:
         return None
 
 
+def _authoritative_account_from_fresh_heartbeat(
+    heartbeat_data: dict[str, Any] | None,
+    *,
+    heartbeat_fresh: bool,
+) -> MT5AccountSnapshot | None:
+    """Build an authoritative MT5AccountSnapshot ONLY from a fresh, connected, valid EA heartbeat.
+
+    Rejects stale, disconnected, missing-fingerprint, or missing-terminal-identity snapshots (fail-closed).
+    """
+    if not heartbeat_data or not heartbeat_fresh:
+        return None
+    if not bool(heartbeat_data.get("terminal_connected")):
+        return None
+    fp = str(heartbeat_data.get("account_fingerprint") or "").strip()
+    term_id = str(heartbeat_data.get("terminal_identity") or "").strip()
+    server = str(heartbeat_data.get("broker_server") or "").strip()
+    if len(fp) != 64 or not term_id or not server:
+        return None
+    raw_tm = str(heartbeat_data.get("account_trade_mode") or "UNKNOWN")
+    raw_mm = str(heartbeat_data.get("account_margin_mode") or "UNKNOWN")
+    tm = AccountTradeMode(raw_tm) if raw_tm in AccountTradeMode._value2member_map_ else AccountTradeMode.UNKNOWN
+    mm = AccountMarginMode(raw_mm) if raw_mm in AccountMarginMode._value2member_map_ else AccountMarginMode.UNKNOWN
+    cur = str(heartbeat_data.get("currency") or "USD")
+    return MT5AccountSnapshot(
+        masked_login=str(heartbeat_data.get("masked_login") or "****"),
+        account_fingerprint=fp,
+        server=server,
+        terminal_identity=term_id,
+        trade_mode=tm,
+        margin_mode=mm,
+        currency=cur if len(cur) == 3 else "USD",
+        balance=float(heartbeat_data.get("balance") or 0.0),
+        equity=float(heartbeat_data.get("equity") or 0.0),
+        floating_pnl=float(heartbeat_data.get("floating_pnl") or 0.0),
+        credit=float(heartbeat_data.get("credit") or 0.0),
+        margin_used=float(heartbeat_data.get("margin_used") or 0.0),
+        free_margin=float(heartbeat_data.get("free_margin") or 0.0),
+        margin_level=(float(heartbeat_data["margin_level"]) if heartbeat_data.get("margin_level") is not None else None),
+        leverage=max(1, int(heartbeat_data.get("leverage") or 1)),
+        trade_allowed=bool(heartbeat_data.get("trade_allowed", False)),
+        trade_expert_allowed=bool(heartbeat_data.get("expert_trade_allowed", False)),
+        connected=True,
+        snapshot_utc=str(heartbeat_data.get("heartbeat_utc") or datetime.now(timezone.utc).isoformat()),
+        monotonic_ns=time.monotonic_ns(),
+        source="mt5_ea_heartbeat",
+    )
+
+
+def _count_unresolved_gateway_intents(storage: ResearchStorage) -> tuple[int, bool]:
+    """Read unresolved/uncertain gateway intents & emergency-stop state fail-closed."""
+    unresolved = 0
+    intents_path = storage.root / "execution_events" / "execution_intents.json"
+    if intents_path.is_file():
+        try:
+            raw = json.loads(intents_path.read_text(encoding="utf-8"))
+            for rec in (raw.get("intents") or {}).values():
+                if rec.get("status") in ("unknown_outcome_quarantined", "uncertain_outcome", "dispatched"):
+                    unresolved += 1
+        except Exception:
+            unresolved += 1
+    q_path = storage.root / "checkpoints" / "gateway_uncertain_quarantine.json"
+    if q_path.is_file():
+        try:
+            q = json.loads(q_path.read_text(encoding="utf-8"))
+            if bool(q.get("quarantine_active")):
+                unresolved = max(1, unresolved)
+        except Exception:
+            unresolved = max(1, unresolved)
+    estop_active = False
+    es_path = storage.root / "checkpoints" / "gateway_emergency_stop.json"
+    if es_path.is_file():
+        try:
+            es = json.loads(es_path.read_text(encoding="utf-8"))
+            estop_active = bool(es.get("emergency_stop_active", True))
+        except Exception:
+            estop_active = True
+    return unresolved, estop_active
+
+
+def _load_latest_clock_probe_artifact(storage: ResearchStorage) -> dict[str, Any] | None:
+    p = storage.root / "reports" / "broker_clock_probe_v19.json"
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
 def build_v18_laboratory_snapshot(
     storage: ResearchStorage,
     *,
@@ -100,7 +190,7 @@ def build_v18_laboratory_snapshot(
     run_live_clock_query: bool = False,
     probe_mt5_readonly: bool = False,
 ) -> dict[str, Any]:
-    """Assemble the authoritative V1.8 dashboard & readiness state without fabricating live values."""
+    """Assemble the authoritative V1.9/V1.8.2 dashboard & readiness state without fabricating live values."""
     storage.ensure_structure()
     grants = DemoSessionGrantStore(storage)
     ownership = PositionOwnershipRegistry(storage)
@@ -110,35 +200,75 @@ def build_v18_laboratory_snapshot(
 
     obs_info = _load_latest_observation_quarantine(storage)
     market_info = _load_market_frames_readonly(storage)
-    clock_gate = ClockIntegrityGate().evaluate(
-        quarantined_samples_count=obs_info["quarantined_samples_total"],
-        observed_lead_seconds=obs_info["observed_median_lead_seconds"],
-        broker_utc_verified=False,
-        seasonal_dst_verified=False,
-        feed_connected=bool(market_info.get("connected", False)),
-        spread_valid=False,
-        contract_spec_verified=bool(market_info.get("spec")),
-        completed_bars_aligned=False,
-        run_live_windows_query=run_live_clock_query,
-    )
+    latest_probe = _load_latest_clock_probe_artifact(storage)
 
-    # Read EA heartbeat if configured (explicit arg or persisted non-secret checkpoints/mt5_bridge_config.json)
+    # Read EA heartbeat FIRST so clock & readiness checks use real live EA evidence (never hardcoded account=None!)
     effective_bridge_root = bridge_root if bridge_root is not None else _discover_configured_bridge_root(storage)
     heartbeat_data = None
     heartbeat_fresh = False
+    heartbeat_age_sec: float | None = None
     heartbeat_error: str | None = None
     if effective_bridge_root is not None and effective_bridge_root.is_dir():
         try:
             hb = LocalBridgeFilesystem(effective_bridge_root).read_heartbeat()
             if hb is not None:
                 heartbeat_data = hb.model_dump()
-                heartbeat_fresh = -5.0 <= hb.age_seconds() <= 15.0
+                heartbeat_age_sec = round(hb.age_seconds(), 2)
+                heartbeat_fresh = -5.0 <= heartbeat_age_sec <= 15.0
         except Exception as exc:
             heartbeat_data = None
             heartbeat_error = str(exc)
 
-    # Strictly read-only MT5 terminal probe fallback when EA chart heartbeat isn't attached yet (ZERO orders!)
     readonly_probe = _probe_live_mt5_readonly("XAUUSD") if (heartbeat_data is None and probe_mt5_readonly) else None
+
+    # Construct authoritative account snapshot ONLY from fresh, connected, valid EA heartbeat!
+    authoritative_ea_account = _authoritative_account_from_fresh_heartbeat(
+        heartbeat_data,
+        heartbeat_fresh=heartbeat_fresh,
+    )
+    live_spread_valid = bool(
+        heartbeat_data is not None
+        and heartbeat_fresh
+        and heartbeat_data.get("bid") is not None
+        and heartbeat_data.get("ask") is not None
+        and float(heartbeat_data.get("ask", 0)) >= float(heartbeat_data.get("bid", 0)) > 0
+    )
+    live_feed_connected = bool(
+        (heartbeat_data is not None and heartbeat_fresh and heartbeat_data.get("terminal_connected"))
+        or market_info.get("connected", False)
+    )
+    contract_verified = bool(market_info.get("spec") or live_spread_valid)
+
+    # Evaluate 10-point Clock Integrity Gate honestly: live EA connectivity is separated from legacy
+    # quarantine, while broker_utc_verified & seasonal_dst_verified STAY False until operator approves!
+    clock_gate = ClockIntegrityGate().evaluate(
+        quarantined_samples_count=obs_info["quarantined_samples_total"],
+        observed_lead_seconds=obs_info["observed_median_lead_seconds"],
+        broker_utc_verified=False,
+        seasonal_dst_verified=False,
+        feed_connected=live_feed_connected,
+        spread_valid=live_spread_valid,
+        contract_spec_verified=contract_verified,
+        completed_bars_aligned=False,
+        run_live_windows_query=run_live_clock_query,
+    )
+    clock_gate["live_ea_feed"] = {
+        "connected": bool(heartbeat_data is not None and heartbeat_fresh and heartbeat_data.get("terminal_connected")),
+        "heartbeat_fresh": heartbeat_fresh,
+        "heartbeat_age_seconds": heartbeat_age_sec,
+        "live_spread_points": heartbeat_data.get("spread_points") if heartbeat_data else None,
+        "raw_broker_quote_time_msc": heartbeat_data.get("quote_time_msc") if heartbeat_data else None,
+        "raw_broker_quote_time_iso": heartbeat_data.get("quote_time_utc") if heartbeat_data else None,
+        "normalized_utc_active": False,
+    }
+    clock_gate["legacy_observation_quarantine"] = {
+        "legacy_market_json_connected": bool(market_info.get("connected", False)),
+        "legacy_market_json_status": market_info.get("status", "unverified"),
+        "quarantined_samples_total": obs_info["quarantined_samples_total"],
+        "observed_median_lead_seconds": obs_info["observed_median_lead_seconds"],
+        "quarantined_frames_present": bool(market_info.get("quarantined_frames")),
+    }
+    clock_gate["latest_broker_clock_probe"] = latest_probe
 
     # Check compiled MQL5 artifact locally (without mutating anything)
     effective_repo = repo_root or Path(__file__).resolve().parents[2]
@@ -161,6 +291,12 @@ def build_v18_laboratory_snapshot(
         for s in strategies
     )
 
+    unresolved_intents, gateway_estop = _count_unresolved_gateway_intents(storage)
+    ea_storage_fail_closed = bool(heartbeat_data.get("storage_fail_closed")) if heartbeat_data else False
+    ea_uncertain = bool(heartbeat_data.get("uncertain_quarantine_active")) if heartbeat_data else False
+    hb_emergency = bool(heartbeat_data.get("emergency_stop_active")) if heartbeat_data else False
+    effective_emergency = hb_emergency or gateway_estop
+
     hb_trade_mode = (
         heartbeat_data.get("account_trade_mode")
         if heartbeat_data
@@ -171,10 +307,9 @@ def build_v18_laboratory_snapshot(
         if heartbeat_data
         else (bool(readonly_probe.get("connected")) if readonly_probe else bool(market_info.get("connected")))
     )
-    hb_emergency = bool(heartbeat_data.get("emergency_stop_active")) if heartbeat_data else False
 
     badge = derive_status_badge(
-        emergency_stopped=hb_emergency,
+        emergency_stopped=effective_emergency,
         connected=hb_connected,
         account_trade_mode=hb_trade_mode,
         feed_quarantined=not bool(clock_gate["gate_passed"]),
@@ -203,21 +338,45 @@ def build_v18_laboratory_snapshot(
         currency=(acct_src.get("currency") if acct_src else None) or "USD",
     ).model_dump()
 
+    ea_exec_enabled = bool(heartbeat_data.get("expert_trade_allowed")) if heartbeat_data else False
+    grant_issuable = bool(
+        authoritative_ea_account is not None
+        and authoritative_ea_account.is_authoritatively_demo
+        and bool(clock_gate["gate_passed"])
+        and ex5_path.is_file()
+        and heartbeat_fresh
+        and ea_exec_enabled
+        and unresolved_intents == 0
+        and not ea_uncertain
+        and not ea_storage_fail_closed
+        and not effective_emergency
+    )
+
     readiness = evaluate_phase18_demo_readiness(
-        account=None,
+        account=authoritative_ea_account,
         clock_report=clock_gate,
-        contract_verified=bool(market_info.get("spec")),
+        contract_verified=contract_verified,
         risk_checks_passed=True,
         existing_positions_reconciled=True,
-        unresolved_execution_intents=0,
+        unresolved_execution_intents=unresolved_intents + (1 if ea_uncertain else 0),
         emergency_stop_verified_offline=True,
-        grant_issuable=False,
+        grant_issuable=grant_issuable,
         ea_compiled_ex5_exists=ex5_path.is_file(),
         strategy_validated_for_demo=has_validated_demo_strat,
+        heartbeat_fresh=heartbeat_fresh,
+        ea_execution_enabled=ea_exec_enabled,
+        emergency_stop_active=effective_emergency,
+        storage_fail_closed=ea_storage_fail_closed,
+        account_evidence_source=(
+            "mt5_ea_heartbeat"
+            if authoritative_ea_account is not None
+            else ("mt5_ea_heartbeat_stale_or_invalid" if heartbeat_data is not None else "disconnected")
+        ),
+        last_heartbeat_utc=heartbeat_data.get("heartbeat_utc") if heartbeat_data else None,
     )
 
     return {
-        "version": "1.8.2",
+        "version": "1.9.0",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,

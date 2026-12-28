@@ -45,19 +45,48 @@ class DashboardController extends Controller
             ])
             ->values();
 
+        $labState = $this->collectLabAndWorkerState();
+        $workerState = $labState['worker']['state'] ?? [];
+        $workerEnabled = (bool) ($workerState['enabled'] ?? false);
+        $workerRunningJob = $workerState['current_job_id'] ?? null;
+        $workerCurrentAgent = strtolower((string) ($workerState['current_agent'] ?? ''));
+        $workerQueueDepth = (int) ($labState['worker']['queue_depth'] ?? 0);
+
         $agents = ResearchAgent::query()
             ->orderBy('role')
             ->orderBy('name')
             ->get()
-            ->map(fn (ResearchAgent $a) => [
-                'uuid' => $a->uuid,
-                'name' => $a->name,
-                'role' => $a->role,
-                'provider' => $a->provider,
-                'model' => $a->model,
-                'status' => $a->status,
-                'last_active_at' => $a->last_active_at?->toIso8601String(),
-            ])
+            ->map(function (ResearchAgent $a) use ($workerEnabled, $workerRunningJob, $workerCurrentAgent, $workerQueueDepth) {
+                $roleKey = strtolower((string) $a->role);
+                $nameKey = strtolower((string) $a->name);
+                $runtimeState = 'offline';
+                if ($workerRunningJob && ($workerCurrentAgent === $roleKey || $workerCurrentAgent === $nameKey)) {
+                    $runtimeState = str_contains($roleKey, 'review') ? 'reviewing'
+                        : (str_contains($roleKey, 'market') || str_contains($roleKey, 'risk') ? 'analyzing' : 'researching');
+                } elseif ($workerRunningJob) {
+                    $runtimeState = 'waiting_for_evidence';
+                } elseif ($workerQueueDepth > 0) {
+                    $runtimeState = 'queued';
+                } elseif ($workerEnabled) {
+                    $runtimeState = 'standby';
+                } else {
+                    $runtimeState = 'standby';
+                }
+
+                return [
+                    'uuid' => $a->uuid,
+                    'name' => $a->name,
+                    'role' => $a->role,
+                    'provider' => $a->provider,
+                    'model' => $a->model,
+                    'status' => $a->status,
+                    'configured_status' => $a->status,
+                    'runtime_activity_state' => $workerEnabled || $workerRunningJob ? $runtimeState : 'offline',
+                    'worker_enabled' => $workerEnabled,
+                    'current_job_id' => $workerRunningJob,
+                    'last_active_at' => $a->last_active_at?->toIso8601String(),
+                ];
+            })
             ->values();
 
         $strategies = Strategy::query()
@@ -65,17 +94,25 @@ class DashboardController extends Controller
             ->orderBy('name')
             ->orderByDesc('version')
             ->get()
-            ->map(fn (Strategy $s) => [
-                'uuid' => $s->uuid,
-                'name' => $s->name,
-                'version' => $s->version,
-                'description' => $s->description,
-                'status' => $s->status,
-                'implementation_ref' => $s->implementation_ref,
-                'parameters' => $s->parameters ?? [],
-                'experiments_count' => $s->experiments_count,
-                'created_at' => $s->created_at?->toIso8601String(),
-            ])
+            ->map(function (Strategy $s) {
+                $lifecycleLabel = $s->experiments_count > 0
+                    ? 'Historically Evaluated'
+                    : ($s->status === 'active' ? 'Registered Research Template' : ucfirst((string) $s->status));
+
+                return [
+                    'uuid' => $s->uuid,
+                    'name' => $s->name,
+                    'version' => $s->version,
+                    'description' => $s->description,
+                    'status' => $s->status,
+                    'lifecycle_label' => $lifecycleLabel,
+                    'authorized_for_demo' => false,
+                    'implementation_ref' => $s->implementation_ref,
+                    'parameters' => $s->parameters ?? [],
+                    'experiments_count' => $s->experiments_count,
+                    'created_at' => $s->created_at?->toIso8601String(),
+                ];
+            })
             ->values();
 
         $experiments = Experiment::query()
@@ -150,7 +187,7 @@ class DashboardController extends Controller
             ->with('researchAgent')
             ->orderByDesc('occurred_at')
             ->orderByDesc('id')
-            ->limit(50)
+            ->limit(150)
             ->get()
             ->map(fn (AuditEvent $ev) => [
                 'uuid' => $ev->uuid,
@@ -165,9 +202,8 @@ class DashboardController extends Controller
             ])
             ->values();
 
-        $researchMemory = $this->readResearchMemoryEntries(40);
+        $researchMemory = $this->readResearchMemoryEntries(500);
         $systemHealth = $this->collectSystemHealth();
-        $labState = $this->collectLabAndWorkerState();
         $marketLibrary = $this->collectMarketLibraryState($labState['worker']['budget']['storage'] ?? null);
         $adaptiveOverview = null;
         if (! app()->runningUnitTests() && $this->engineBridge->isPythonAvailable()) {
@@ -178,9 +214,19 @@ class DashboardController extends Controller
             }
         }
 
+        $trueMemoryTotal = (int) ($labState['worker']['memory_growth']['total_memory_entries'] ?? count($researchMemory));
+        $correctionsFile = $this->pathValidator->dataRoot()
+            .DIRECTORY_SEPARATOR.'research_memory'
+            .DIRECTORY_SEPARATOR.'memory_corrections.jsonl';
+        $correctionOverlaysTotal = 0;
+        if (is_file($correctionsFile) && is_readable($correctionsFile)) {
+            $corrLines = @file($correctionsFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            $correctionOverlaysTotal = is_array($corrLines) ? count($corrLines) : 0;
+        }
         $overview = [
             'datasets_total' => MarketDataset::count(),
             'datasets_validated' => MarketDataset::where('status', MarketDataset::STATUS_VALIDATED)->count(),
+            'total_historical_bars' => (int) MarketDataset::sum('bar_count'),
             'strategies_total' => Strategy::count(),
             'agents_total' => ResearchAgent::count(),
             'experiments_total' => Experiment::count(),
@@ -188,7 +234,9 @@ class DashboardController extends Controller
             'experiments_failed' => Experiment::where('status', Experiment::STATUS_FAILED)->count(),
             'backtests_completed' => BacktestRun::where('status', BacktestRun::STATUS_COMPLETED)->count(),
             'audit_events_total' => AuditEvent::count(),
-            'memory_entries_total' => count($researchMemory),
+            'memory_entries_total' => max($trueMemoryTotal, count($researchMemory)),
+            'memory_entries_loaded' => count($researchMemory),
+            'correction_overlays_total' => $correctionOverlaysTotal,
         ];
 
         return Inertia::render('Dashboard', [

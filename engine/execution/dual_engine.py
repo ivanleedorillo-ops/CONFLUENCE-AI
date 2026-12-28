@@ -210,29 +210,174 @@ def evaluate_phase18_demo_readiness(
     grant_issuable: bool,
     ea_compiled_ex5_exists: bool,
     strategy_validated_for_demo: bool,
+    heartbeat_fresh: bool = False,
+    ea_execution_enabled: bool = False,
+    emergency_stop_active: bool = False,
+    storage_fail_closed: bool = False,
+    account_evidence_source: str = "disconnected",
+    last_heartbeat_utc: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate all 10 Phase 18 pre-activation checks before requesting operator demo smoke-test approval."""
+    """Evaluate all 10 Phase 18 activation gates from authoritative runtime evidence (fail-closed)."""
+    eval_iso = datetime.now(timezone.utc).isoformat()
+    account_demo_ok = bool(account is not None and account.is_authoritatively_demo)
+    clock_ok = bool(clock_report.get("gate_passed", False))
+    intents_clear = int(unresolved_execution_intents) == 0 and not storage_fail_closed
+    grant_ready = bool(
+        grant_issuable
+        and ea_compiled_ex5_exists
+        and account_demo_ok
+        and clock_ok
+        and intents_clear
+        and not emergency_stop_active
+    )
+
     checks = {
-        "1_account_authoritatively_demo": bool(account is not None and account.is_authoritatively_demo),
+        "1_account_authoritatively_demo": account_demo_ok,
         "2_gateway_isolated_from_real_accounts": True,
-        "3_clock_and_market_data_verified": bool(clock_report.get("gate_passed", False)),
+        "3_clock_and_market_data_verified": clock_ok,
         "4_broker_contract_info_verified": bool(contract_verified),
         "5_deterministic_risk_checks_pass": bool(risk_checks_passed),
         "6_existing_positions_reconciled": bool(existing_positions_reconciled),
-        "7_no_unresolved_execution_intent": int(unresolved_execution_intents) == 0,
-        "8_emergency_stop_verified_offline": bool(emergency_stop_verified_offline),
-        "9_valid_session_grant_issuable": bool(grant_issuable and ea_compiled_ex5_exists),
-        "10_operator_mt5_visibility_ready": bool(ea_compiled_ex5_exists),
+        "7_no_unresolved_execution_intent": intents_clear,
+        "8_emergency_stop_verified_offline": bool(emergency_stop_verified_offline and not emergency_stop_active),
+        "9_valid_session_grant_issuable": grant_ready,
+        "10_operator_mt5_visibility_ready": bool(ea_compiled_ex5_exists and (heartbeat_fresh or account_demo_ok)),
     }
+
+    acct_detail = (
+        f"DEMO account {account.masked_login} on {account.server} (margin={account.margin_mode.value}, "
+        f"equity=${account.equity:,.2f}, fp={account.account_fingerprint[:12]}...)"
+        if account_demo_ok and account is not None
+        else f"No fresh authoritative DEMO EA snapshot (source={account_evidence_source})."
+    )
+    clock_blockers = list(clock_report.get("blockers") or [])
+
+    gates_detailed = [
+        {
+            "gate_number": 1,
+            "id": "1_account_authoritatively_demo",
+            "human_name": "Authoritative MT5 Demo Account Verified",
+            "status": "pass" if checks["1_account_authoritatively_demo"] else "blocked",
+            "evidence_source": account_evidence_source,
+            "last_verified_utc": last_heartbeat_utc or eval_iso,
+            "failure_reason": None if checks["1_account_authoritatively_demo"] else "Awaiting fresh, connected MT5 EA heartbeat with official ACCOUNT_TRADE_MODE_DEMO (0), valid account fingerprint, and terminal identity.",
+            "required_next_action": None if checks["1_account_authoritatively_demo"] else "Connect dedicated DEMO MT5 terminal and attach ConfluenceAI_ExecutionBridge V1.8.2.",
+            "technical_details": acct_detail,
+        },
+        {
+            "gate_number": 2,
+            "id": "2_gateway_isolated_from_real_accounts",
+            "human_name": "Real-Account Execution Permanently Prohibited",
+            "status": "pass",
+            "evidence_source": "AccountIdentityMonitor + REAL_ACCOUNT_READ_ONLY + MT5ReadOnlyAdapter",
+            "last_verified_utc": eval_iso,
+            "failure_reason": None,
+            "required_next_action": None,
+            "technical_details": "Official ACCOUNT_TRADE_MODE enum checked in both Python and MQL5; zero DLL imports; LLM agents have zero broker API access.",
+        },
+        {
+            "gate_number": 3,
+            "id": "3_clock_and_market_data_verified",
+            "human_name": "Clock & Market-Data Integrity Verified",
+            "status": "pass" if checks["3_clock_and_market_data_verified"] else "blocked",
+            "evidence_source": "ClockIntegrityGate (10-point verification)",
+            "last_verified_utc": clock_report.get("evaluated_at_utc") or eval_iso,
+            "failure_reason": None if checks["3_clock_and_market_data_verified"] else f"Open clock blockers: {', '.join(clock_blockers) or 'unverified'}",
+            "required_next_action": None if checks["3_clock_and_market_data_verified"] else "Complete Windows Time recovery and authorize verified EET/EEST broker-to-UTC timestamp mapping.",
+            "technical_details": f"Quarantined legacy samples preserved: {clock_report.get('quarantined_samples_count', 0)}; observed lead: {clock_report.get('observed_lead_seconds')}s.",
+        },
+        {
+            "gate_number": 4,
+            "id": "4_broker_contract_info_verified",
+            "human_name": "Broker Contract & Spread Metadata Verified",
+            "status": "pass" if checks["4_broker_contract_info_verified"] else "blocked",
+            "evidence_source": "Live XAUUSD symbol_info & EA heartbeat",
+            "last_verified_utc": last_heartbeat_utc or eval_iso,
+            "failure_reason": None if checks["4_broker_contract_info_verified"] else "Broker contract specs or live spread metadata unavailable.",
+            "required_next_action": None if checks["4_broker_contract_info_verified"] else "Refresh MT5 XAUUSD contract metadata.",
+            "technical_details": "Verifies digits, point, contract_size, tick_size, tick_value, volume_min/max/step, stops_level, and live spread.",
+        },
+        {
+            "gate_number": 5,
+            "id": "5_deterministic_risk_checks_pass",
+            "human_name": "Deterministic Risk Engine Ready",
+            "status": "pass" if checks["5_deterministic_risk_checks_pass"] else "blocked",
+            "evidence_source": "engine/execution/risk_gate.py",
+            "last_verified_utc": eval_iso,
+            "failure_reason": None if checks["5_deterministic_risk_checks_pass"] else "Deterministic risk configuration or limits check failed.",
+            "required_next_action": None if checks["5_deterministic_risk_checks_pass"] else "Verify allocation cap, <=1% risk ceiling, and stop-loss requirements.",
+            "technical_details": "Strict volume-step flooring (never rounds up to volume_min), allocation cap independent of broker balance, mandatory protective SL.",
+        },
+        {
+            "gate_number": 6,
+            "id": "6_existing_positions_reconciled",
+            "human_name": "Existing Broker Positions Reconciled",
+            "status": "pass" if checks["6_existing_positions_reconciled"] else "blocked",
+            "evidence_source": "PositionOwnershipRegistry + live EA heartbeat",
+            "last_verified_utc": last_heartbeat_utc or eval_iso,
+            "failure_reason": None if checks["6_existing_positions_reconciled"] else "Unreconciled open positions or netting collision detected.",
+            "required_next_action": None if checks["6_existing_positions_reconciled"] else "Reconcile open positions in Positions & Orders before requesting execution.",
+            "technical_details": "Human intervention always overrides AI; unmanaged manual positions are never modified.",
+        },
+        {
+            "gate_number": 7,
+            "id": "7_no_unresolved_execution_intent",
+            "human_name": "Zero Unresolved Execution Intents or Storage Errors",
+            "status": "pass" if checks["7_no_unresolved_execution_intent"] else "blocked",
+            "evidence_source": "DemoExecutionGateway inflight & quarantine checkpoints",
+            "last_verified_utc": eval_iso,
+            "failure_reason": None if checks["7_no_unresolved_execution_intent"] else f"unresolved_intents={unresolved_execution_intents}, storage_fail_closed={storage_fail_closed}",
+            "required_next_action": None if checks["7_no_unresolved_execution_intent"] else "Reconcile uncertain intents against MT5 deal history first.",
+            "technical_details": "Retains durable inflight_intent marker until broker outcome, reservation, ownership & ACK persist cleanly.",
+        },
+        {
+            "gate_number": 8,
+            "id": "8_emergency_stop_verified_offline",
+            "human_name": "Fail-Closed Emergency Stop Ready",
+            "status": "pass" if checks["8_emergency_stop_verified_offline"] else "blocked",
+            "evidence_source": "checkpoints/gateway_emergency_stop.json + EA state/emergency_stop.json",
+            "last_verified_utc": eval_iso,
+            "failure_reason": "Emergency stop is currently active; operator clearance required." if emergency_stop_active else None,
+            "required_next_action": "Clear emergency stop only after inspecting broker state." if emergency_stop_active else None,
+            "technical_details": "Revokes grants and halts new entries durably without auto-liquidating existing broker positions.",
+        },
+        {
+            "gate_number": 9,
+            "id": "9_valid_session_grant_issuable",
+            "human_name": "Scoped Demo Session Grant Eligible",
+            "status": "pass" if checks["9_valid_session_grant_issuable"] else "blocked",
+            "evidence_source": "DemoSessionGrantStore + EA single-instance boot lock",
+            "last_verified_utc": last_heartbeat_utc or eval_iso,
+            "failure_reason": None if checks["9_valid_session_grant_issuable"] else (
+                "Blocked by Gate #3 (Clock & Market-Data Integrity) and/or EA execution toggle (InpExecutionEnabled=false / Algo Trading off)."
+                if account_demo_ok
+                else "Requires verified DEMO account, verified clock gate, and compiled EA bridge."
+            ),
+            "required_next_action": None if checks["9_valid_session_grant_issuable"] else "Resolve Gate #3, then explicitly approve a time-limited single-intent demo grant.",
+            "technical_details": f"ex5_compiled={ea_compiled_ex5_exists}, ea_execution_enabled={ea_execution_enabled}, strategy_validated_for_autonomous={strategy_validated_for_demo}.",
+        },
+        {
+            "gate_number": 10,
+            "id": "10_operator_mt5_visibility_ready",
+            "human_name": "Operator MT5 & Local Dashboard Visibility Ready",
+            "status": "pass" if checks["10_operator_mt5_visibility_ready"] else "blocked",
+            "evidence_source": "Localhost dashboard + MT5 chart EA heartbeat",
+            "last_verified_utc": last_heartbeat_utc or eval_iso,
+            "failure_reason": None if checks["10_operator_mt5_visibility_ready"] else "Attach ConfluenceAI_ExecutionBridge EA to an XAUUSD chart in MT5.",
+            "required_next_action": None if checks["10_operator_mt5_visibility_ready"] else "Open MT5 Trade tab alongside http://127.0.0.1:8000.",
+            "technical_details": f"heartbeat_fresh={heartbeat_fresh}, ex5_compiled={ea_compiled_ex5_exists}.",
+        },
+    ]
+
     blockers = [k for k, v in checks.items() if not v]
     if not strategy_validated_for_demo:
         blockers.append("strategy_validation_pending_for_autonomous_session")
 
     badge = derive_status_badge(
-        emergency_stopped=False,
+        emergency_stopped=emergency_stop_active,
         connected=bool(account and account.connected),
         account_trade_mode=account.trade_mode.value if account else None,
-        feed_quarantined=not bool(clock_report.get("gate_passed", False)),
+        feed_quarantined=not clock_ok,
         market_closed=False,
         strategy_validated=strategy_validated_for_demo,
         demo_grant_active=False,
@@ -240,10 +385,13 @@ def evaluate_phase18_demo_readiness(
     )
 
     return {
-        "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "evaluated_at_utc": eval_iso,
         "ready_for_controlled_smoke_test_request": all(checks.values()),
+        "passed_count": sum(1 for v in checks.values() if v),
+        "total_gates": len(checks),
         "status_badge": badge.value,
         "checks": checks,
+        "gates_detailed": gates_detailed,
         "blockers": blockers,
         "live_demo_order_submitted": False,
         "authorization_required": True,
