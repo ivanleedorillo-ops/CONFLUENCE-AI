@@ -156,6 +156,33 @@ def _extract_daily_returns(result: BacktestResult) -> list[float]:
     return [float(x) for x in rets if math.isfinite(x)]
 
 
+def atr_verdict(parent, candidate):
+    """Validation veto is unconditional, including when pooled Calmar improves."""
+    base, test = (arm["validation_metrics"] for arm in (parent, candidate))
+    if (test["max_drawdown_pct"] >= base["max_drawdown_pct"]
+            or test["net_profit_usd"] < base["net_profit_usd"]
+            or (test["profit_factor"] or 0) <= 1):
+        return "inconclusive", "mixed_or_failed_standalone_validation_no_promotion"
+    old, new = (arm["combined_metrics"] for arm in (parent, candidate))
+    if ((new["profit_factor"] or 0) > 1 and old["calmar_ratio"] is not None
+            and new["calmar_ratio"] is not None and new["calmar_ratio"] > old["calmar_ratio"]):
+        return "candidate_for_extended_validation", "exploratory_only_validation_gate_passed"
+    return "inconclusive", "mixed_combined_evidence"
+
+
+def calendar_returns(result):
+    ends = {}
+    for point in result.equity_curve:
+        ends[pd.Timestamp(point.timestamp_utc).tz_convert("UTC").year] = point.equity
+    previous = result.metrics.initial_equity
+    rows = []
+    for year, equity in ends.items():
+        rows.append({"year": year, "ending_equity": equity,
+                     "mtm_return_pct": round(100 * (equity / previous - 1), 6) if previous > 0 else None})
+        previous = equity
+    return rows
+
+
 def _compute_annual_breakdown(trades: list[TradeRecord]) -> list[dict[str, Any]]:
     """Group completed trades by exit calendar year (UTC)."""
     by_year: dict[int, list[TradeRecord]] = {}
@@ -643,7 +670,7 @@ def run_v161_four_arm_directional_ablation(
             "Arm 2 must remain net positive under 1.5x transaction-cost stress and avoid catastrophic drawdown (>= 20%).",
         ],
         "secondary_criteria": [
-            "Arm 4 (long_only + training-selected causal ATR stop-loss) reduces combined and/or validation maximum drawdown relative to Arm 2 (long_only without stop-loss) without collapsing net profitability or profit factor below 1.0.",
+            "Arm 4 (long_only + training-selected causal ATR stop-loss) must reduce standalone validation maximum drawdown and preserve validation net relative to Arm 2 (long_only without stop-loss) without collapsing net profitability or profit factor below 1.0.",
         ],
         "epistemic_classification": "exploratory_post_hoc_not_independent_confirmation",
         "promotion_bar": "Positive net profit alone NEVER promotes a strategy; protected holdout remains locked.",
@@ -888,6 +915,8 @@ def run_v161_four_arm_directional_ablation(
             "financing_sensitivity_validation": val_fin,
             "walk_forward": wf_res,
             "annual_breakdown": annual_rows,
+            "annual_basis": "realized_trade_pnl_by_exit_year_utc",
+            "calendar_mark_to_market": calendar_returns(comb_res),
             "causal_regime_breakdown": regime_rows,
             "execution_verification": exec_verify,
             "equity_curve_compact": _downsample_equity_curve(comb_res, max_points=220),
@@ -1025,24 +1054,7 @@ def run_v161_four_arm_directional_ablation(
         primary_classification = "falsified_within_exploratory_evidence"
 
     # Secondary hypothesis: Arm 4 causal ATR stop vs Arm 2 unstopped long-only
-    arm4_lower_comb_dd = arm4["combined_metrics"]["max_drawdown_pct"] < arm2["combined_metrics"]["max_drawdown_pct"]
-    arm4_lower_val_dd = arm4["validation_metrics"]["max_drawdown_pct"] < arm2["validation_metrics"]["max_drawdown_pct"]
-    arm4_pf_ok = arm4["combined_metrics"]["profit_factor"] is not None and float(arm4["combined_metrics"]["profit_factor"]) > 1.0
-    arm4_calmar_better = (
-        arm4["combined_metrics"]["calmar_ratio"] is not None
-        and arm2["combined_metrics"]["calmar_ratio"] is not None
-        and float(arm4["combined_metrics"]["calmar_ratio"]) > float(arm2["combined_metrics"]["calmar_ratio"])
-    )
-    if (arm4_lower_comb_dd or arm4_lower_val_dd) and arm4_pf_ok:
-        secondary_outcome = "candidate_for_extended_validation" if arm4_calmar_better else "inconclusive"
-        secondary_classification = (
-            "supported_within_exploratory_evidence_risk_adjusted_improvement"
-            if arm4_calmar_better
-            else "mixed_drawdown_vs_return_tradeoff_inconclusive"
-        )
-    else:
-        secondary_outcome = "falsified"
-        secondary_classification = "falsified_no_risk_control_advantage_over_arm_2"
+    secondary_outcome, secondary_classification = atr_verdict(arm2, arm4)
 
     scientific_verdict = {
         "epistemic_classification": "exploratory_only_not_independent_confirmation",

@@ -844,7 +844,7 @@ export function AdaptiveResearchCenter({
                     {/* Annual Breakdown + Cost & Hypothetical Financing Sensitivity */}
                     <div className="grid gap-4 lg:grid-cols-3">
                         <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs space-y-2">
-                            <div className="font-semibold text-slate-200">Annual Net P&amp;L Breakdown (USD)</div>
+                            <div className="font-semibold text-slate-200">Realized trade P&amp;L by UTC exit year (USD)</div>
                             <table className="w-full text-left text-[11px] font-mono">
                                 <thead className="border-b border-slate-800 text-slate-400">
                                     <tr>

@@ -105,6 +105,13 @@ def build_adaptive_research_overview(storage: ResearchStorage) -> dict[str, Any]
             loaded_v161 = json.loads(v161_path.read_text(encoding="utf-8"))
             if isinstance(loaded_v161, dict) and loaded_v161.get("ok") is True and isinstance(loaded_v161.get("arms"), list):
                 v161_results = loaded_v161
+                if len(loaded_v161["arms"]) == 4 and "scientific_verdict" in loaded_v161:
+                    from agents.directional_ablation import atr_verdict
+                    arms = loaded_v161["arms"]
+                    status, verdict = atr_verdict(arms[1], arms[3])
+                    original = loaded_v161["scientific_verdict"]
+                    v161_results = dict(loaded_v161, original_verdict=original,
+                        scientific_verdict=dict(original, secondary_ledger_status=status, secondary_verdict=verdict))
                 four_arm_plan["execution_status"] = "completed_deterministic_exploratory"
                 four_arm_plan["executed_in_production"] = True
                 by_id = {a["arm_id"]: a for a in loaded_v161["arms"] if isinstance(a, dict) and "arm_id" in a}

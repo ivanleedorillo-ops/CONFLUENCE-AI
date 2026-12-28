@@ -294,8 +294,18 @@ def run_cost_sensitivity(
         )
         cfg = replace(base_config, cost_model=scaled_cost, split_label=f"cost_sensitivity_{mult}x")
         res = engine.run(df, cfg)
+        # ATR stops move with entry fills. Reconcile each rerun independently.
+        gross = sum(t.gross_pnl_usd for t in res.trades)
+        costs = sum(t.spread_cost_usd + t.slippage_cost_usd + t.commission_usd for t in res.trades)
+        net = sum(t.net_pnl_usd for t in res.trades)
+        tolerance = 0.01 + len(res.trades) * 0.00025
+        if max(abs(gross - costs - net), abs(net - res.metrics.net_profit)) > tolerance:
+            raise ArithmeticError("Trade fills and cost sensitivity totals disagree")
         rows.append(
             {
+                "gross_bid_reference_usd": round(gross, 4),
+                "fill_net_usd": round(net, 4),
+                "stop_exits": sum(t.exit_reason == "stop_loss" for t in res.trades),
                 "cost_multiplier": mult,
                 "net_profit": res.metrics.net_profit,
                 "total_return_pct": res.metrics.total_return_pct,

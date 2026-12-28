@@ -378,7 +378,7 @@ def build_three_group_learning_comparison_blueprint() -> dict[str, Any]:
                 "label": "Group C — Five-Agent AI With Verified Adaptive Memory",
                 "external_ai_calls": "Identical budget cap to Group B",
                 "memory_retrieval_enabled": True,
-                "candidate_generation": "Five-agent workflow + verified adaptive memory, failure taxonomy, lineage, prioritizer.",
+                "candidate_generation": "Identical five-agent workflow and safeguards with a frozen eligible memory packet.",
             },
         ],
         "parity_guarantees": [

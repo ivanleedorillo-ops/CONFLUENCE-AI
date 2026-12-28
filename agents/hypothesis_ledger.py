@@ -49,7 +49,7 @@ ALLOWED_HYPOTHESIS_TRANSITIONS: dict[HypothesisStatus, set[HypothesisStatus]] = 
     "tested": {"falsified", "inconclusive", "candidate_for_extended_validation", "infrastructure_inconclusive", "superseded"},
     "falsified": {"superseded"},
     "inconclusive": {"superseded", "approved"},
-    "candidate_for_extended_validation": {"superseded", "falsified"},
+    "candidate_for_extended_validation": {"superseded", "falsified", "inconclusive"},
     "rejected": {"superseded"},
     "superseded": set(),
     "cancelled": set(),
