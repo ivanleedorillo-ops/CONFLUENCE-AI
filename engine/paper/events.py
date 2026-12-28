@@ -68,13 +68,34 @@ class MockGrant:
 class MockProvider:
     """Only a fixed transcript is available. No HTTP or credential handling."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, study=None):
         self.rows = tuple(rows)
         self.calls = 0
+        self.study = study
+        self.consumed = []
 
     def respond(self, role, event, previous):
+        if self.study is not None:
+            evidence = self.study[role]
+            if (
+                evidence["role"] != role
+                or evidence["reference"] != event.evidence
+                or evidence["scope"] != "retrospective_training_only"
+                or not evidence["provisional"]
+                or event.category == SIGNAL
+            ):
+                raise PermissionError(
+                    "Study evidence is restricted to retrospective review"
+                )
+            self.consumed.append(evidence)
         self.calls += 1
         return Response.model_validate(self.rows[self.calls - 1])
+
+    @classmethod
+    def for_study(cls, rows, folder, as_of):
+        from agents.study_evidence import packet
+
+        return cls(rows, study=packet(folder, as_of))
 
 
 def review_event(session, event, grant, provider, now_ms):
@@ -96,6 +117,12 @@ def review_event(session, event, grant, provider, now_ms):
         raise PermissionError("Unverified event or invalid offline scope")
     if len(provider.rows) != len(ROLES) or provider.calls:
         raise ValueError("Expected a fresh five-response transcript")
+    if provider.study is not None:
+        from datetime import datetime
+
+        available = datetime.fromisoformat(provider.study[ROLES[0]]["available_utc"])
+        if event.time_ms < available.timestamp() * 1000 or event.category == SIGNAL:
+            raise PermissionError("Retrospective study cannot authorize a signal")
     db = session.db
     with db:
         db.execute("begin immediate")

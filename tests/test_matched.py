@@ -1,4 +1,5 @@
 import os
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -82,6 +83,61 @@ def test_matched_freeze_and_isolation(tmp_path, monkeypatch):
 )
 def test_legacy_replay():
     storage = ResearchStorage(Path(os.environ["CF_PRIVATE_FIXTURES"]))
+    if os.getenv("CF_ARCHIVED_REGRESSIONS") == "1":
+        # Read-only verification for milestones that prohibit new production simulations.
+        reports = [
+            json.loads(p.read_bytes())
+            for p in storage.root.glob("backtest_results/*/report.json")
+        ]
+        for symbol, expected in (
+            ("EURUSD", (-323.60, 48, 0.579303, 4.2187)),
+            ("XAUUSD", (1541.98, 406, 1.185082, 10.8545)),
+        ):
+            matches = [
+                r
+                for r in reports
+                if r["symbol"] == symbol
+                and r["timeframe"] == "H1"
+                and r["metrics"]["bars_processed"]
+                == (1537 if symbol == "EURUSD" else 22388)
+                and r["strategy_name"]
+                == ("breakout" if symbol == "EURUSD" else "ma_crossover")
+                and r["strategy_params"]
+                == (
+                    {"entry_window": 20, "exit_window": 10, "allow_short": True}
+                    if symbol == "EURUSD"
+                    else {"fast_window": 20, "slow_window": 60, "allow_short": True}
+                )
+            ]
+            assert matches
+            for report in matches:
+                metrics = report["metrics"]
+                assert (
+                    tuple(
+                        metrics[k]
+                        for k in (
+                            "net_profit",
+                            "trade_count",
+                            "profit_factor",
+                            "max_drawdown_pct",
+                        )
+                    )
+                    == expected
+                )
+                trades = json.loads(
+                    Path(report["artifacts"]["trades_path"]).read_bytes()
+                )
+                assert len(trades) == expected[1]
+                assert sum(t["net_pnl_usd"] for t in trades) == pytest.approx(
+                    expected[0], abs=0.01
+                )
+        ablation = json.loads(
+            (
+                storage.root / "experiments/v161_four_arm_gold_ablation_report.json"
+            ).read_bytes()
+        )
+        assert ablation["protected_holdout_evaluated"] is False
+        return
     (eur,) = [
         p
         for p in storage.root.glob("market_data/processed/EURUSD_H1_*.parquet")

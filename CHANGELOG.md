@@ -4,6 +4,12 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## V1.7.2
+
+- Added training-only evaluation checkpoints, candidate metrics, provisional evidence and a sortable local study table.
+- Added retrospective mock review, bounded sizing and exit proposals, and clock investigation instructions.
+- Added archived regression verification for restricted production scopes.
+
 ## V1.7.1 experimental preview
 
 - Added explicit terminal selection, source and receipt-clock evidence, bounded tick diagnostics, quarantine reporting and session-level reliability metrics.

@@ -243,6 +243,7 @@ def test_training_authorization_and_memory(tmp_path, monkeypatch):
     details = dict(
         task="XAUUSD_M15",
         locked=True,
+        source_clock="unverified",
         sha256="a" * 64,
         dataset="synthetic",
         training_hash="b" * 64,
@@ -263,11 +264,55 @@ def test_training_authorization_and_memory(tmp_path, monkeypatch):
     folder = tmp_path / "experiments" / "training_plans"
     seal(folder, token, plan)
     result = study.execute(storage, token)
+    assert result["counts"]["total"] in (64, 65)
+    assert result["counts"]["completed"] == 63
+    assert result["counts"]["failed"] == 0
+    assert (folder / token / "provisional.json").is_file()
+    assert all(abs(r["gross"] - r["costs"] - r["net"]) < 0.01 for r in result["rows"])
     assert not result["holdout_evaluated"] and not result["validation_evaluated"]
     with pytest.raises(FileExistsError):
         study.execute(storage, token)
     with pytest.raises(PermissionError):
         study.finalize(storage, token, None)
+    from agents.study_evidence import packet, proposals
+    from datetime import timedelta
+    from math import ceil
+
+    run = folder / token
+    available = datetime.fromisoformat(result["available_utc"])
+    with pytest.raises(PermissionError):
+        packet(run, available - timedelta(seconds=1))
+    now = ceil(available.timestamp() * 1000)
+    evidence = packet(run, available)
+    ref = evidence[events.ROLES[0]]["reference"]
+    mock = events.MockProvider.for_study(transcript(ref), run, available)
+    db = connect(tmp_path)
+    session = Session.start(db, pol(), SPEC, replay_ms=now - 1)
+    event = events.Event(
+        category="hypothesis_review",
+        session=session.id,
+        version=session.policy.version,
+        evidence=ref,
+        time_ms=now,
+        verified=True,
+        facts={},
+    )
+    reply = events.review_event(
+        session, event, events.MockGrant(event.fingerprint, now + 1), mock, now
+    )
+    assert reply.decision == "REQUEST_RESEARCH_REVIEW" and len(mock.consumed) == 5
+    assert all(
+        "validation" not in str(item) and "holdout" not in str(item)
+        for item in mock.consumed
+    )
+    assert not session.s["entries"]
+    db.close()
+    if (
+        result["selected"]
+        and result["selected"]["config"]["risk_config"]["stop_loss_atr_mult"] is None
+    ):
+        sizing, exits = proposals(run)
+        assert len(sizing["arms"]) == 12 and len(exits["arms"]) == 7
     proof = dict(
         dataset_sha256=details["sha256"],
         training_hash=details["training_hash"],
@@ -384,3 +429,84 @@ def test_feed_failure_and_expiry(tmp_path, monkeypatch):
     result = feed.observe(tmp_path, session, MT5ReadOnlyAdapter(fake))
     assert not result["connected"] and session.s["halt"] == "disconnected"
     db.close()
+
+
+def test_warmup_and_gap_reset(tmp_path):
+    from engine.paper.account import features
+
+    db = connect(tmp_path)
+    session = Session.start(db, pol(), SPEC, replay_ms=T - 1)
+    bars = cross()
+    assert features(session.s, bars[:50], T) == 0
+    assert not session.s["features"]["ready"]
+    assert features(session.s, bars[50:60], T) == 0
+    assert session.s["features"]["ready"]
+    assert features(session.s, bars[60:], T) == 1
+    next_bar = dict(bars[-1], ms=bars[-1]["ms"] + 1800000)
+    assert features(session.s, [next_bar], T + 1800000) == 0
+    assert not session.s["features"]["ready"]
+    db.close()
+
+
+def test_unregistered_training_grid_rejected_before_execution(tmp_path, monkeypatch):
+    details = dict(task="XAUUSD_M15", locked=True)
+    plan = proposal(details)
+    plan["grid"][0]["risk_config"]["fixed_lots"] = 0.03
+    token = digest(plan)
+    folder = tmp_path / "experiments" / "training_plans"
+    seal(folder, token, plan)
+    monkeypatch.setattr(study, "training_data", lambda *_: (None, details))
+    monkeypatch.setattr(study, "score", lambda *_: pytest.fail("Unexpected simulation"))
+    with pytest.raises(PermissionError):
+        study.execute(ResearchStorage(tmp_path), token)
+    assert not (folder / token).exists()
+
+
+def test_cost_accounting_and_qualification(tmp_path, monkeypatch):
+
+    def mock_run(self, frame, config):
+        count = 1 if config.strategy_name == "buy_and_hold" else 29
+        if config.strategy_name == "breakout":
+            count = 30
+        metrics = SimpleNamespace(
+            total_spread_cost_usd=1,
+            total_slippage_cost_usd=1,
+            total_commission_usd=1,
+            net_profit=10,
+            final_equity=10010,
+            initial_equity=10000,
+            max_drawdown_pct=20,
+            trade_count=count,
+            win_rate_pct=50,
+            profit_factor=1,
+            sharpe_ratio=None,
+            sortino_ratio=None,
+            exposure_pct=10,
+        )
+        trade = SimpleNamespace(
+            gross_pnl_usd=13,
+            net_pnl_usd=10,
+            bars_held=1,
+            direction="long",
+            exit_reason="signal",
+        )
+        return SimpleNamespace(
+            metrics=metrics,
+            trades=[trade],
+            risk_halted=False,
+            period_start_utc="2024-01-01T00:00:00Z",
+            period_end_utc="2024-01-02T00:00:00Z",
+        )
+
+    monkeypatch.setattr(study.DeterministicBacktester, "run", mock_run)
+    monkeypatch.setattr(
+        study, "run_cost_sensitivity", lambda *a, **kw: pytest.fail("Unexpected stress")
+    )
+    details = dict(protocol="chronological_pre_exposure_60_20_20", sha256="a" * 64)
+    data = study.score(None, ResearchStorage(tmp_path), details, "synthetic")
+    assert data["counts"]["total"] == 64 and data["counts"]["qualifying"] == 0
+    assert data["outcome"] == "inconclusive" and data["selected"] is None
+    assert data["classifications"] == {
+        "insufficient_sample": 42,
+        "excessive_drawdown": 21,
+    }

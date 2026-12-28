@@ -10,6 +10,8 @@
 **License:** Apache License 2.0  
 **Release classification** V1.7.1 local observation and offline research preview
 
+[V1.7.2 historical study and clock recovery](docs/V1_7_2_TRAINING_STUDY.md)
+
 **INTERNAL PAPER TRADING ONLY**
 **REAL AND DEMO BROKER ORDERS DISABLED**
 

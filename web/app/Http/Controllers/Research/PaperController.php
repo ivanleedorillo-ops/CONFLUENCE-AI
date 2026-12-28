@@ -8,6 +8,44 @@ use PDO;
 
 final class PaperController
 {
+    private function trainingStudy(string $root, string $id): ?array
+    {
+        if (!preg_match('/^[a-f0-9]{64}$/D', $id)) {
+            return null;
+        }
+        $path = $root.'/experiments/training_plans/'.$id;
+        if (!is_file($path.'.json') || hash_file('sha256', $path.'.json') !== $id) {
+            return null;
+        }
+        $plan = json_decode(file_get_contents($path.'.json'), true, 32, JSON_THROW_ON_ERROR);
+        if ($plan['scope'] !== 'training_only' || $plan['validation_runs'] || $plan['holdout_runs']) {
+            return null;
+        }
+        $study = ['id' => $id, 'planned' => count($plan['grid']), 'limit' => $plan['max_evaluations'],
+            'clock' => $plan['source']['source_clock'], 'rows' => [], 'status' => 'awaiting_approval'];
+        if (!is_file($path.'/started')) {
+            return $study;
+        }
+        if (!is_file($path.'/completion.json')) {
+            $study['status'] = 'started';
+            $study['completed'] = count(glob($path.'/evaluations/candidate-*.json') ?: []);
+            $study['failed'] = count(glob($path.'/evaluations/failed-*.json') ?: []);
+            return $study;
+        }
+        $proof = json_decode(file_get_contents($path.'/completion.json'), true, 32, JSON_THROW_ON_ERROR);
+        $body = file_get_contents($path.'/outcome.json');
+        if ($proof['plan'] !== $id || $proof['result'] !== hash('sha256', $body)) {
+            return null;
+        }
+        $outcome = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
+        if ($outcome['plan'] !== $id || $outcome['scope'] !== 'training_only' ||
+            $outcome['validation_evaluated'] || $outcome['holdout_evaluated'] || $outcome['promotion']) {
+            return null;
+        }
+        return array_merge($study, ['status' => 'completed', 'memory' => 'provisional'],
+            array_intersect_key($outcome, array_flip(['rows','counts','benchmark','stress_net','outcome','selected'])));
+    }
+
     private function database(): ?PDO
     {
         $path = config('confluence.data_root').'/forward/paper.sqlite';
@@ -29,6 +67,7 @@ final class PaperController
             $audit = json_decode(file_get_contents($audits[0]), true, 32, JSON_THROW_ON_ERROR);
             $result['treatment'] = array_map(fn ($task) => $task['count'], $audit['treatment']);
             $result['candidate'] = $audit['candidate_status'];
+            $result['study'] = $this->trainingStudy($root, $audit['manifest'] ?? '');
         }
         $result['worker'] = 'unavailable';
         $worker = $root.'/checkpoints/worker_state.json';

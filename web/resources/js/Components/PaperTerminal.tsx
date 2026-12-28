@@ -1,3 +1,4 @@
+import { TrainingResults, type Study } from './TrainingResults';
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import type { LabAndWorkerState } from './ExperimentationLab';
@@ -65,6 +66,7 @@ type Sample = {
     clock?: { normalized_utc: string | null; policy: string; uncertainty_ms: number | null };
 };
 type Data = {
+    study?: Study;
     treatment?: Record<string, number>;
     worker?: string;
     candidate?: string;
@@ -312,6 +314,7 @@ export function PaperTerminal({
                     ))}
                 </select>
             </div>
+            {data?.study && <TrainingResults study={data.study} />}
             {error && (
                 <p role="alert" className="text-rose-300">
                     {error}

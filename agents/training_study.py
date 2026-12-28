@@ -3,6 +3,9 @@
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 import json
+import time
+from statistics import fmean
+from collections import Counter
 from pathlib import Path
 
 from agents.matched import CUTOFF, digest, seal
@@ -15,13 +18,71 @@ from backtesting.validation import run_cost_sensitivity
 from engine.storage import ResearchStorage
 
 
+def metrics_from_fills(result):
+    """Derive descriptive measures from a single simulation, including rejected candidates."""
+    m = result.metrics
+    trades = result.trades
+    gross = sum(t.gross_pnl_usd for t in trades)
+    costs = m.total_spread_cost_usd + m.total_slippage_cost_usd + m.total_commission_usd
+    net = sum(t.net_pnl_usd for t in trades)
+    if (
+        max(abs(gross - costs - net), abs(net - m.net_profit))
+        > 0.01 + len(trades) * 0.00025
+    ):
+        raise ArithmeticError("Fill reconciliation failed")
+    days = (
+        datetime.fromisoformat(result.period_end_utc)
+        - datetime.fromisoformat(result.period_start_utc)
+    ).total_seconds() / 86400
+    calmar = None
+    if days >= 180 and m.final_equity > 0 and m.max_drawdown_pct > 0:
+        cagr = 100 * ((m.final_equity / m.initial_equity) ** (365.25 / days) - 1)
+        calmar = round(cagr / m.max_drawdown_pct, 6)
+    return dict(
+        gross=round(gross, 4),
+        costs=round(costs, 4),
+        net=m.net_profit,
+        trades=m.trade_count,
+        win_rate=m.win_rate_pct,
+        profit_factor=m.profit_factor,
+        dd=m.max_drawdown_pct,
+        sharpe=m.sharpe_ratio,
+        sortino=m.sortino_ratio,
+        calmar=calmar,
+        exposure=m.exposure_pct,
+        average_bars=fmean(t.bars_held for t in trades) if trades else None,
+        long_net=round(sum(t.net_pnl_usd for t in trades if t.direction == "long"), 4),
+        short_net=round(
+            sum(t.net_pnl_usd for t in trades if t.direction == "short"), 4
+        ),
+        stops=sum(t.exit_reason == "stop_loss" for t in trades),
+        targets=sum(t.exit_reason == "take_profit" for t in trades),
+        risk_halted=result.risk_halted,
+        spread=m.total_spread_cost_usd,
+        slippage=m.total_slippage_cost_usd,
+        commission=m.total_commission_usd,
+    )
+
+
 def score(train, storage, details, plan_id):
     """All prices come from the checked training slice. Reuse each baseline result."""
     engine = DeterministicBacktester()
     trials = TrialRegistryStore(storage)
     candidates = list(grid())
+    run = storage.root / "experiments" / "training_plans" / plan_id
+    checkpoints = run / "evaluations"
+    start = time.perf_counter()
+    attempted = 0
+    if len(candidates) != 63 or len({digest(asdict(cfg)) for cfg in candidates}) != 63:
+        raise ValueError("Grid mismatch")
+    if any(t.experiment_id == plan_id for t in trials.read_all()):
+        raise PermissionError("Existing trial history")
 
     def account(config, label):
+        nonlocal attempted
+        if attempted >= 65:
+            raise PermissionError("Trial budget exhausted")
+        attempted += 1
         trials.record_event(
             event_type="actual_strategy_evaluation",
             symbol="XAUUSD",
@@ -37,37 +98,78 @@ def score(train, storage, details, plan_id):
 
     passive = replace(candidates[0], strategy_name="buy_and_hold", strategy_params={})
     account(passive, "passive_long")
-    benchmark = engine.run(train, passive).metrics.net_profit
+    benchmark_metrics = metrics_from_fills(engine.run(train, passive))
+    benchmark = benchmark_metrics["net"]
+    seal(checkpoints, "passive", benchmark_metrics)
     rows = []
+    failures = []
     for index, config in enumerate(candidates):
         account(config, f"training:{index}")
-        metrics = engine.run(train, config).metrics
+        try:
+            measures = metrics_from_fills(engine.run(train, config))
+        except (ValueError, ArithmeticError, RuntimeError) as error:
+            failure = dict(candidate=index, error=type(error).__name__)
+            seal(checkpoints, f"failed-{index:02}", failure)
+            failures.append(failure)
+            continue
         reason = None
-        if metrics.trade_count < 30:
+        if measures["trades"] < 30:
             reason = "insufficient_sample"
-        elif metrics.max_drawdown_pct >= 20:
+        elif measures["dd"] >= 20:
             reason = "excessive_drawdown"
-        elif metrics.net_profit <= benchmark:
+        elif measures["net"] <= benchmark:
             reason = "benchmark_underperformance"
-        rows.append(
-            dict(
-                candidate=index,
-                trades=metrics.trade_count,
-                net=metrics.net_profit,
-                excess=metrics.net_profit - benchmark,
-                dd=metrics.max_drawdown_pct,
-                failure=reason,
-            )
+        row = dict(
+            candidate=index,
+            config=asdict(config),
+            **measures,
+            excess=round(measures["net"] - benchmark, 4),
+            failure=reason,
         )
+        rows.append(row)
+        seal(checkpoints, f"candidate-{index:02}", row)
     eligible = [r for r in rows if r["trades"] >= 30 and r["dd"] < 20]
-    best = max(eligible, key=lambda row: row["excess"], default=None)
-    stress = None
+    ranked = sorted(eligible, key=lambda row: (-row["excess"], row["candidate"]))
+    best = ranked[0] if ranked and not failures else None
+    seal(
+        run,
+        "selection",
+        dict(
+            selected=best,
+            ranked=[x["candidate"] for x in ranked],
+            failures=failures,
+            rule="30 trades, DD <20%, excess descending, grid order",
+        ),
+    )
+    stress = stress_result = None
     if best:
         selected = candidates[best["candidate"]]
         account(selected, "selected_cost_stress")
-        stress = run_cost_sensitivity(train, selected, multipliers=(1.5,))[0][
-            "net_profit"
-        ]
+        stress_result = run_cost_sensitivity(train, selected, multipliers=(1.5,))[0]
+        stress = stress_result["net_profit"]
+        seal(checkpoints, "stress", stress_result)
+    from engine.paper.observation import resources
+
+    elapsed = time.perf_counter() - start
+    usage = resources()
+    usage.update(
+        elapsed_seconds=elapsed,
+        evaluations_per_second=attempted / elapsed,
+        checkpoint_bytes=sum(
+            path.stat().st_size for path in checkpoints.glob("*.json")
+        ),
+    )
+    counts = dict(
+        proposed=63,
+        attempted=63,
+        completed=len(rows),
+        failed=len(failures),
+        distinct=63,
+        qualifying=len(eligible),
+        benchmark=1,
+        stress=int(stress is not None),
+        total=attempted,
+    )
     if not best:
         outcome = "inconclusive"
     elif best["excess"] <= 0 or stress <= 0:
@@ -78,6 +180,13 @@ def score(train, storage, details, plan_id):
         plan=plan_id,
         scope="training_only",
         benchmark=benchmark,
+        benchmark_metrics=benchmark_metrics,
+        counts=counts,
+        failures=failures,
+        classifications=dict(Counter(r["failure"] or "positive_excess" for r in rows)),
+        stress_result=stress_result,
+        resources=usage,
+        available_utc=datetime.now(UTC).isoformat(),
         rows=rows,
         selected=best,
         stress_net=stress,
@@ -113,6 +222,37 @@ def execute(storage, approved):
             marker.write(datetime.now(UTC).isoformat())
         result = score(train, storage, source, approved)
         seal(run, "outcome", result)
+        seal(
+            run,
+            "provisional",
+            dict(
+                scope="training_only",
+                historical_decision_available=False,
+                eligible_for_adaptive_retrieval=False,
+                timestamp_integrity=source["source_clock"],
+                available_utc=result["available_utc"],
+                hypothesis=plan["hypothesis"],
+                outcome=result["outcome"],
+                result_digest=digest(result),
+                selected=result["selected"],
+                failures=result["failures"],
+                classifications=result["classifications"],
+                directional_net={
+                    mode: [
+                        r["net"]
+                        for r in result["rows"]
+                        if r["config"]["strategy_params"]["direction_mode"] == mode
+                    ]
+                    for mode in ("long_only", "short_only", "bidirectional")
+                },
+                costs_exceed_gross=[
+                    r["candidate"]
+                    for r in result["rows"]
+                    if r["gross"] > 0 and r["net"] <= 0
+                ],
+                stress=result["stress_result"],
+            ),
+        )
         seal(
             run,
             "completion",
@@ -239,4 +379,21 @@ if __name__ == "__main__":
     if not args.root.is_absolute() or not args.root.is_dir():
         parser.error("Mounted absolute data root required")
     constrain(1, 2048)
-    print(json.dumps(execute(ResearchStorage(args.root), args.approve), indent=2))
+    result = execute(ResearchStorage(args.root), args.approve)
+    print(
+        json.dumps(
+            {
+                k: result[k]
+                for k in (
+                    "plan",
+                    "counts",
+                    "outcome",
+                    "benchmark",
+                    "selected",
+                    "stress_result",
+                    "resources",
+                )
+            },
+            indent=2,
+        )
+    )
