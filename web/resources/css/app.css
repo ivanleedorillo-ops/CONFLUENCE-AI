@@ -1,13 +1,492 @@
 @import 'tailwindcss';
 
 @source '../../vendor/laravel/framework/src/Illuminate/Pagination/resources/views/*.blade.php';
-@source '../../storage/framework/views/*.php';
+@source '../../storage/framework/views/*.blade.php';
 @source '../**/*.blade.php';
 @source '../**/*.js';
 @source '../**/*.ts';
 @source '../**/*.tsx';
 
+/* ============================================================================
+   CONFLUENCE AI V1.9 — Dorillo Portfolio Harmonized Design System
+   Local-first OFL typography (DM Sans + Newsreader) & semantic surface tokens.
+   Primary default appearance: Warm Editorial Ivory Paper & Forest Ink (#FAF9F3).
+   Secondary dark appearance: Deep Pine Forest Night & Cream Parchment (#141F1A).
+   ============================================================================ */
+
+@font-face {
+    font-family: 'DM';
+    src: url('/fonts/dm-sans-latin-wght-normal.woff2') format('woff2');
+    font-weight: 100 900;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'News';
+    src: url('/fonts/newsreader-latin-500-normal.woff2') format('woff2');
+    font-weight: 500;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'News';
+    src: url('/fonts/newsreader-latin-500-italic.woff2') format('woff2');
+    font-weight: 500;
+    font-style: italic;
+    font-display: swap;
+}
+
 @theme {
-    --font-sans: 'Instrument Sans', ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji',
-        'Segoe UI Symbol', 'Noto Color Emoji';
+    --font-sans: 'DM', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Arial, sans-serif;
+    --font-serif: 'News', Georgia, 'Times New Roman', serif;
+    --font-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+}
+
+:root {
+    /* Portfolio-extracted core palette (Light default) */
+    --bg-app: #faf9f3;
+    --bg-surface: #fffefa;
+    --bg-surface-2: #efefe5;
+    --bg-elevated: #ffffff;
+    --bg-insight: #124936;
+    --bg-insight-text: #e1eedf;
+    --bg-insight-heading: #fffdf5;
+
+    --text-primary: #1e2923;
+    --text-secondary: #37453d;
+    --text-muted: #515d55;
+    --text-inverse: #fffef4;
+
+    --border-subtle: #d7dbcf;
+    --border-strong: #abb6a9;
+
+    --accent: #146043;
+    --accent-strong: #124c37;
+    --accent-hover: #0b3929;
+    --accent-soft: #dfecdd;
+    --accent-gold: #eac27c;
+    --accent-gold-ink: #7a5210;
+
+    /* Semantic operational status tokens (WCAG 2.2 AA verified on light paper) */
+    --success: #146043;
+    --success-bg: #e3f1e5;
+    --success-border: #a5ccb2;
+
+    --warning: #8a5607;
+    --warning-bg: #fbf3de;
+    --warning-border: #e5c681;
+
+    --error: #9e2a2b;
+    --error-bg: #fcebeb;
+    --error-border: #e5a9a9;
+
+    --info: #1f5473;
+    --info-bg: #e6f0f6;
+    --info-border: #a8cadf;
+
+    --disabled-bg: #e7e8df;
+    --disabled-text: #6f7a72;
+
+    /* Financial & chart tokens */
+    --pnl-pos: #146043;
+    --pnl-neg: #a62b2b;
+    --chart-grid: #dfe3d8;
+    --chart-axis: #515d55;
+    --chart-bull: #146043;
+    --chart-bear: #b83b3b;
+    --chart-line: #124c37;
+    --chart-bench: #7a6a4b;
+    --chart-sl: #b83b3b;
+    --chart-tp: #146043;
+    --chart-be: #8a5607;
+
+    /* Geometry, elevation & motion */
+    --radius-sm: 0.45rem;
+    --radius-md: 0.7rem;
+    --radius-lg: 0.95rem;
+    --radius-xl: 1.25rem;
+    --shadow-card: 0 12px 32px -22px rgba(32, 56, 41, 0.22), 0 2px 8px rgba(35, 45, 36, 0.04);
+    --shadow-elevated: 0 20px 48px -20px rgba(24, 44, 32, 0.30), 0 4px 14px rgba(35, 45, 36, 0.06);
+    --ease-editorial: cubic-bezier(0.22, 1, 0.36, 1);
+
+    color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+    /* Portfolio-extracted dark pine palette */
+    --bg-app: #141f1a;
+    --bg-surface: #22322a;
+    --bg-surface-2: #1c2a23;
+    --bg-elevated: #283b32;
+    --bg-insight: #0f3829;
+    --bg-insight-text: #d7e8d5;
+    --bg-insight-heading: #fcf8ed;
+
+    --text-primary: #fcf8ed;
+    --text-secondary: #dce4da;
+    --text-muted: #b5c3b6;
+    --text-inverse: #10251b;
+
+    --border-subtle: #33463c;
+    --border-strong: #5c7366;
+
+    --accent: #a9dfb9;
+    --accent-strong: #a9dfb9;
+    --accent-hover: #c5ebd0;
+    --accent-soft: #264234;
+    --accent-gold: #eac27c;
+    --accent-gold-ink: #f3d296;
+
+    --success: #94dfb0;
+    --success-bg: #1c3a2b;
+    --success-border: #3a6b52;
+
+    --warning: #f1c875;
+    --warning-bg: #3b3019;
+    --warning-border: #7a602a;
+
+    --error: #f49797;
+    --error-bg: #3e1f21;
+    --error-border: #7f3d40;
+
+    --info: #8ecae6;
+    --info-bg: #1b3140;
+    --info-border: #39627c;
+
+    --disabled-bg: #26352e;
+    --disabled-text: #839589;
+
+    --pnl-pos: #94dfb0;
+    --pnl-neg: #f49797;
+    --chart-grid: #2d4036;
+    --chart-axis: #b5c3b6;
+    --chart-bull: #7cd49c;
+    --chart-bear: #ee7d7d;
+    --chart-line: #a9dfb9;
+    --chart-bench: #eac27c;
+    --chart-sl: #f08080;
+    --chart-tp: #7cd49c;
+    --chart-be: #eac27c;
+
+    --shadow-card: 0 15px 36px -18px rgba(0, 0, 0, 0.55);
+    --shadow-elevated: 0 24px 52px -18px rgba(0, 0, 0, 0.72);
+
+    color-scheme: dark;
+}
+
+/* Base typography & accessibility */
+html {
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+}
+
+body {
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    margin: 0;
+    min-height: 100vh;
+    overflow-x: hidden;
+}
+
+::selection {
+    background: #bddcbb;
+    color: #12271d;
+}
+
+:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.tabular-nums {
+    font-variant-numeric: tabular-nums;
+}
+
+.font-editorial {
+    font-family: var(--font-serif);
+    font-weight: 500;
+    letter-spacing: -0.03em;
+    line-height: 1.12;
+}
+
+.eyebrow-rule {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.65rem;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+}
+
+.eyebrow-rule::before {
+    content: '';
+    width: 1.5rem;
+    height: 2px;
+    background: currentColor;
+    border-radius: 1px;
+}
+
+/* Core surface & button primitives (layered so Tailwind responsive utilities like lg:hidden always win) */
+@layer components {
+.cf-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-card);
+}
+
+.cf-card-soft {
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+}
+
+.cf-insight-banner {
+    background: var(--bg-insight);
+    color: var(--bg-insight-text);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-card);
+}
+
+.cf-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    border-radius: var(--radius-md);
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1.25;
+    padding: 0.55rem 1rem;
+    min-height: 2.4rem;
+    cursor: pointer;
+    transition: background-color 180ms var(--ease-editorial), border-color 180ms var(--ease-editorial),
+        color 180ms var(--ease-editorial), transform 180ms var(--ease-editorial);
+}
+
+.cf-btn:disabled {
+    background: var(--disabled-bg) !important;
+    color: var(--disabled-text) !important;
+    border-color: var(--border-subtle) !important;
+    cursor: not-allowed;
+    transform: none !important;
+}
+
+.cf-btn-primary {
+    background: var(--accent-strong);
+    color: var(--text-inverse);
+    border: 1px solid transparent;
+}
+
+.cf-btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    transform: translateY(-1px);
+}
+
+.cf-btn-outline {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+}
+
+.cf-btn-outline:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+}
+
+.cf-btn-ghost {
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid transparent;
+}
+
+.cf-btn-ghost:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+}
+
+.cf-btn-danger {
+    background: var(--error);
+    color: #fffef4;
+    border: 1px solid transparent;
+}
+
+:root[data-theme='dark'] .cf-btn-danger {
+    background: #c53b3d;
+    color: #fffef4;
+}
+
+.cf-btn-danger:hover:not(:disabled) {
+    filter: brightness(0.92);
+    transform: translateY(-1px);
+}
+
+.cf-input,
+.cf-select {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.35;
+    width: 100%;
+    transition: border-color 160ms var(--ease-editorial), box-shadow 160ms var(--ease-editorial);
+}
+
+.cf-input:focus,
+.cf-select:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.cf-segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.25rem;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+}
+
+.cf-segmented-btn {
+    border-radius: calc(var(--radius-md) - 0.15rem);
+    padding: 0.4rem 0.8rem;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background-color 150ms var(--ease-editorial), color 150ms var(--ease-editorial), box-shadow 150ms var(--ease-editorial);
+}
+
+.cf-segmented-btn:hover {
+    color: var(--accent);
+}
+
+.cf-segmented-btn[aria-pressed='true'] {
+    background: var(--bg-surface);
+    color: var(--accent);
+    box-shadow: 0 1px 4px rgba(27, 56, 38, 0.14);
+}
+}
+
+/* Brand mark theme visibility (mirrors Dorillo Portfolio) */
+.brand-mark-dark {
+    display: none;
+}
+:root[data-theme='dark'] .brand-mark-light {
+    display: none;
+}
+:root[data-theme='dark'] .brand-mark-dark {
+    display: block;
+}
+
+/* Harmonization wrapper for legacy dark-tailwind subpanels inside V1.9 workspaces
+   so both Light Paper and Dark Pine modes stay legible, high-contrast, and cohesive! */
+.cf-legacy-adapt {
+    --tw-prose-body: var(--text-primary);
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-950,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-950\/90,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-950\/80,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-950\/70,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-950\/60,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-950\/50 {
+    background-color: var(--bg-surface-2) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-900,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-900\/90,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-900\/80,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-900\/70,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-900\/60,
+:root[data-theme='light'] .cf-legacy-adapt .bg-slate-800 {
+    background-color: var(--bg-surface) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .border-slate-800,
+:root[data-theme='light'] .cf-legacy-adapt .border-slate-700 {
+    border-color: var(--border-subtle) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .text-white,
+:root[data-theme='light'] .cf-legacy-adapt .text-slate-100,
+:root[data-theme='light'] .cf-legacy-adapt .text-slate-200 {
+    color: var(--text-primary) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .text-slate-300,
+:root[data-theme='light'] .cf-legacy-adapt .text-slate-400,
+:root[data-theme='light'] .cf-legacy-adapt .text-slate-500 {
+    color: var(--text-muted) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .text-emerald-300,
+:root[data-theme='light'] .cf-legacy-adapt .text-emerald-400,
+:root[data-theme='light'] .cf-legacy-adapt .text-cyan-300,
+:root[data-theme='light'] .cf-legacy-adapt .text-cyan-400 {
+    color: var(--accent) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .text-amber-200,
+:root[data-theme='light'] .cf-legacy-adapt .text-amber-300 {
+    color: var(--warning) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .text-rose-200,
+:root[data-theme='light'] .cf-legacy-adapt .text-rose-300,
+:root[data-theme='light'] .cf-legacy-adapt .text-rose-400 {
+    color: var(--error) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .bg-emerald-950\/40,
+:root[data-theme='light'] .cf-legacy-adapt .bg-emerald-950\/30,
+:root[data-theme='light'] .cf-legacy-adapt .bg-cyan-950\/40 {
+    background-color: var(--accent-soft) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .bg-amber-950\/40,
+:root[data-theme='light'] .cf-legacy-adapt .bg-amber-950\/30 {
+    background-color: var(--warning-bg) !important;
+}
+
+:root[data-theme='light'] .cf-legacy-adapt .bg-rose-950\/40,
+:root[data-theme='light'] .cf-legacy-adapt .bg-rose-950\/30 {
+    background-color: var(--error-bg) !important;
+}
+
+:root[data-theme='dark'] .cf-legacy-adapt .bg-slate-950,
+:root[data-theme='dark'] .cf-legacy-adapt .bg-slate-950\/80,
+:root[data-theme='dark'] .cf-legacy-adapt .bg-slate-950\/60 {
+    background-color: var(--bg-surface-2) !important;
+}
+
+:root[data-theme='dark'] .cf-legacy-adapt .bg-slate-900,
+:root[data-theme='dark'] .cf-legacy-adapt .bg-slate-900\/80,
+:root[data-theme='dark'] .cf-legacy-adapt .bg-slate-900\/70 {
+    background-color: var(--bg-surface) !important;
+}
+
+:root[data-theme='dark'] .cf-legacy-adapt .border-slate-800,
+:root[data-theme='dark'] .cf-legacy-adapt .border-slate-700 {
+    border-color: var(--border-subtle) !important;
+}
+
+/* Respect reduced motion preferences cleanly */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.001ms !important;
+        scroll-behavior: auto !important;
+    }
 }

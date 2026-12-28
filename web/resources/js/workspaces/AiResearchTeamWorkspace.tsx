@@ -1,0 +1,286 @@
+import React, { useMemo } from 'react';
+import {
+    IconBrain,
+    IconCandles,
+    IconCheck,
+    IconCompass,
+    IconLineChart,
+    IconShield,
+    IconUsers,
+} from '../design-system/icons';
+import {
+    MetricCard,
+    PageHeader,
+    SectionHeader,
+    StatusBadge,
+    TechnicalDetails,
+    TimelineList,
+    type StatusTone,
+} from '../design-system/primitives';
+import { formatUtcDate, type DashboardProps, type V19StatusPayload, type WorkspaceKey } from '../design-system/types';
+
+const WORKFLOW_STAGES = [
+    { key: 'market_analyst', label: 'Market Analyst', desc: 'Regime & falsifiable hypothesis' },
+    { key: 'strategy_researcher', label: 'Strategy Researcher', desc: 'Approved template & parameters' },
+    { key: 'risk_analyst', label: 'Risk Analyst', desc: 'Execution cost & exposure audit' },
+    { key: 'deterministic_backtest', label: 'Deterministic Backtest', desc: 'Authoritative Python simulator' },
+    { key: 'backtest_reviewer', label: 'Backtest Reviewer', desc: 'OOS & overfitting critique' },
+    { key: 'research_coordinator', label: 'Research Coordinator', desc: 'Evidence-based conclusion' },
+    { key: 'memory_proposal', label: 'Memory / Proposal', desc: 'Appended JSONL & proposal' },
+];
+
+function agentVisual(role: string) {
+    const r = role.toLowerCase();
+    if (r.includes('market')) return { icon: <IconCandles size={18} />, accent: 'var(--accent)', label: 'Market Regime & Hypothesis' };
+    if (r.includes('strategy')) return { icon: <IconCompass size={18} />, accent: 'var(--info)', label: 'Template & Parameter Design' };
+    if (r.includes('risk')) return { icon: <IconShield size={18} />, accent: 'var(--warning)', label: 'Exposure & Cost Challenge' };
+    if (r.includes('review')) return { icon: <IconLineChart size={18} />, accent: 'var(--error)', label: 'Out-of-Sample Critique' };
+    return { icon: <IconBrain size={18} />, accent: 'var(--accent-strong)', label: 'Synthesis & Governance' };
+}
+
+function runtimeStateBadge(state: string): { label: string; tone: StatusTone } {
+    const s = (state || 'offline').toLowerCase();
+    if (s === 'analyzing' || s === 'researching' || s === 'reviewing') return { label: s[0].toUpperCase() + s.slice(1), tone: 'success' };
+    if (s === 'queued' || s === 'waiting_for_evidence' || s === 'waiting_for_authorization') return { label: s.replace(/_/g, ' '), tone: 'info' };
+    if (s === 'standby') return { label: 'Standby', tone: 'brand' };
+    if (s === 'degraded') return { label: 'Degraded', tone: 'warning' };
+    if (s === 'failed') return { label: 'Failed', tone: 'error' };
+    return { label: 'Offline (Worker Idle)', tone: 'neutral' };
+}
+
+export default function AiResearchTeamWorkspace({
+    props,
+    v19,
+    onNavigate,
+}: {
+    props: DashboardProps;
+    v19: V19StatusPayload | null;
+    onNavigate: (page: WorkspaceKey) => void;
+}) {
+    const worker = props.labState.worker;
+    const workerEnabled = Boolean(worker.state.enabled);
+    const currentJobId = worker.state.current_job_id;
+    const currentStage = String(worker.state.current_stage ?? '');
+    const completedAgents = new Set((worker.state.completed_agents ?? []).map((x) => x.toLowerCase()));
+
+    const memoryByAgent = useMemo(() => {
+        const map = new Map<string, typeof props.researchMemory>();
+        for (const m of props.researchMemory) {
+            if (m.is_holdout_result || m.derived_from_holdout) continue;
+            const k = (m.agent || 'Unknown').toLowerCase();
+            const arr = map.get(k) ?? [];
+            arr.push(m);
+            map.set(k, arr);
+        }
+        return map;
+    }, [props.researchMemory]);
+
+    // Real chronological activity timeline from actual research memory & experiments (zero fabricated dialogue!)
+    const activityTimeline = useMemo(() => {
+        const items: Array<{ id: string; timestamp: string; title: string; detail: string; tone: StatusTone; meta?: string }> = [];
+        for (const exp of props.experiments.slice(0, 6)) {
+            items.push({
+                id: `exp-${exp.uuid}`,
+                timestamp: formatUtcDate(exp.finished_at ?? exp.created_at),
+                title: `Experiment ${exp.status}: ${exp.name}`,
+                detail: `${exp.dataset?.symbol ?? ''} ${exp.dataset?.timeframe ?? ''} · Provider: ${exp.ai_provider ?? 'local_deterministic'} (${exp.ai_model ?? 'local'})${exp.degraded ? ` · Degraded: ${exp.degraded_reason ?? 'fallback'}` : ''}`,
+                tone: exp.status === 'failed' ? 'error' : exp.degraded ? 'warning' : 'success',
+                meta: exp.latest_run ? `Trades: ${exp.latest_run.trade_count} · Net: ${exp.latest_run.net_profit ?? 'N/A'}` : undefined,
+            });
+        }
+        for (const mem of props.researchMemory.filter((m) => !m.is_holdout_result && !m.derived_from_holdout).slice(0, 8)) {
+            items.push({
+                id: `mem-${mem.entry_id ?? Math.random()}`,
+                timestamp: formatUtcDate(mem.timestamp_utc),
+                title: `${mem.agent ?? 'Research Agent'} — ${(mem.category ?? 'finding').replace(/_/g, ' ')}`,
+                detail: (mem.summary ?? '').slice(0, 220),
+                tone: mem.used_fallback ? 'warning' : 'info',
+                meta: `${mem.provider_mode ?? 'local'}${mem.model_used ? ` · ${mem.model_used}` : ''}${mem.tokens_used ? ` · ${mem.tokens_used} tok` : ''}`,
+            });
+        }
+        return items.sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 14);
+    }, [props.experiments, props.researchMemory]);
+
+    const engineB = v19?.dual_engine_health.engine_b as Record<string, unknown> | undefined;
+
+    return (
+        <div className="space-y-6">
+            <PageHeader
+                eyebrow="Multi-Agent Workforce"
+                title="AI Research"
+                italicAccent="Team"
+                subtitle="Monitors all five specialized research roles with honest runtime state separation (Configured vs Executing), real workflow progression, and evidence-backed activity timelines."
+                actions={
+                    <button type="button" onClick={() => onNavigate('lab')} className="cf-btn cf-btn-primary text-xs">
+                        Launch Controlled Experiment →
+                    </button>
+                }
+            />
+
+            {/* Top Workforce Status Metrics */}
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <MetricCard
+                    label="Configured Roles"
+                    value={props.agents.length}
+                    sublabel="Registered in MariaDB (never auto-executes)"
+                    icon={<IconUsers size={16} />}
+                />
+                <MetricCard
+                    label="Runtime Workforce State"
+                    value={currentJobId ? 'Executing' : workerEnabled ? 'Standby' : 'Offline (Idle)'}
+                    sublabel={currentJobId ? `Active Job: ${currentJobId}` : `Engine B: ${String(engineB?.status ?? 'idle')}`}
+                    tone={currentJobId ? 'success' : workerEnabled ? 'brand' : 'neutral'}
+                />
+                <MetricCard
+                    label="External Provider Policy"
+                    value={props.labState.nvidia_nim.enabled ? 'NVIDIA NIM Ready' : 'Local Deterministic'}
+                    sublabel={`Model: ${props.labState.nvidia_nim.default_model} · Broker API access: PROHIBITED`}
+                    tone="info"
+                />
+                <MetricCard
+                    label="Verified Memory Entries"
+                    value={props.overview.memory_entries_total}
+                    sublabel="Append-only evidence (0 hidden chain-of-thought exposed)"
+                    tone="brand"
+                />
+            </div>
+
+            {/* 7-Stage Research Pipeline Visualization */}
+            <section className="cf-card p-5 space-y-4">
+                <SectionHeader
+                    title="Evidence-Driven Research Pipeline"
+                    subtitle="Deterministic backtesting remains the authoritative source of all performance metrics. Agents never place broker orders."
+                />
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-7">
+                    {WORKFLOW_STAGES.map((stage, idx) => {
+                        const isDone = completedAgents.has(stage.key) || (!currentJobId && props.overview.experiments_completed > 0);
+                        const isActive = currentJobId && currentStage.toLowerCase().includes(stage.key.split('_')[0]);
+                        return (
+                            <div
+                                key={stage.key}
+                                className="cf-card-soft p-3 flex flex-col justify-between"
+                                style={{
+                                    borderColor: isActive ? 'var(--accent)' : undefined,
+                                    background: isActive ? 'var(--accent-soft)' : undefined,
+                                }}
+                            >
+                                <div className="flex items-center justify-between gap-1">
+                                    <span className="font-mono text-[10px] font-bold" style={{ color: 'var(--text-muted)' }}>
+                                        0{idx + 1}
+                                    </span>
+                                    {isActive ? (
+                                        <StatusBadge label="Running" tone="success" compact />
+                                    ) : isDone && currentJobId ? (
+                                        <IconCheck size={14} className="text-[var(--success)]" />
+                                    ) : (
+                                        <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                            {currentJobId ? 'Pending' : 'Ready'}
+                                        </span>
+                                    )}
+                                </div>
+                                <div className="mt-2 text-xs font-bold leading-snug" style={{ color: 'var(--text-primary)' }}>
+                                    {stage.label}
+                                </div>
+                                <div className="mt-0.5 text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                                    {stage.desc}
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            </section>
+
+            {/* Five Specialized Agent Cards */}
+            <section>
+                <SectionHeader
+                    title="Five Research Agent Profiles"
+                    subtitle="Distinguishes database configuration ('Configured') from real runtime execution ('Offline', 'Standby', 'Analyzing', 'Researching', 'Reviewing')."
+                />
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {props.agents.map((agent) => {
+                        const vis = agentVisual(agent.role || agent.name);
+                        const rt = runtimeStateBadge(agent.runtime_activity_state ?? 'offline');
+                        const entries = memoryByAgent.get(agent.name.toLowerCase()) ?? [];
+                        const latest = entries[0];
+                        return (
+                            <article key={agent.uuid} className="cf-card p-5 flex flex-col justify-between space-y-4">
+                                <div className="space-y-3">
+                                    <div className="flex items-start justify-between gap-3">
+                                        <div className="flex items-center gap-2.5">
+                                            <div
+                                                className="flex h-10 w-10 items-center justify-center rounded-xl"
+                                                style={{ background: 'var(--accent-soft)', color: vis.accent }}
+                                            >
+                                                {vis.icon}
+                                            </div>
+                                            <div>
+                                                <h3 className="text-sm font-bold" style={{ color: 'var(--text-primary)' }}>
+                                                    {agent.name}
+                                                </h3>
+                                                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                                                    {vis.label}
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <StatusBadge label={rt.label} tone={rt.tone} compact />
+                                    </div>
+
+                                    <dl className="grid grid-cols-2 gap-2 rounded-lg p-3 text-xs" style={{ background: 'var(--bg-surface-2)' }}>
+                                        <div>
+                                            <dt className="text-[11px]" style={{ color: 'var(--text-muted)' }}>DB Config</dt>
+                                            <dd className="font-semibold capitalize">{agent.configured_status ?? agent.status}</dd>
+                                        </div>
+                                        <div>
+                                            <dt className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Logged Outputs</dt>
+                                            <dd className="font-mono font-bold tabular-nums">{entries.length}</dd>
+                                        </div>
+                                        <div>
+                                            <dt className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Provider</dt>
+                                            <dd className="truncate font-mono text-[11px]">{agent.provider ?? 'local_deterministic'}</dd>
+                                        </div>
+                                        <div>
+                                            <dt className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Model</dt>
+                                            <dd className="truncate font-mono text-[11px]">{agent.model ?? 'local-v1'}</dd>
+                                        </div>
+                                    </dl>
+
+                                    {latest && (
+                                        <div className="text-xs">
+                                            <div className="text-[11px] font-semibold uppercase tracking-wider mb-1" style={{ color: 'var(--text-muted)' }}>
+                                                Latest Structured Finding ({latest.timestamp_utc?.slice(0, 10)})
+                                            </div>
+                                            <p className="leading-relaxed line-clamp-3" style={{ color: 'var(--text-secondary)' }}>
+                                                {latest.summary}
+                                            </p>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div className="border-t pt-2.5 flex items-center justify-between text-[11px]" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                                    <span>Last active: {formatUtcDate(agent.last_active_at)}</span>
+                                    <span className="font-semibold" style={{ color: 'var(--accent)' }}>No broker API access</span>
+                                </div>
+                            </article>
+                        );
+                    })}
+                </div>
+            </section>
+
+            {/* Real Chronological Research Activity Timeline */}
+            <section className="cf-card p-5 space-y-4">
+                <SectionHeader
+                    title="Chronological Workforce Activity Timeline"
+                    subtitle="Actual persisted experiment events and agent outputs (never fabricated chat transcripts or private reasoning traces)."
+                />
+                <TimelineList items={activityTimeline} />
+                <TechnicalDetails summary="Agent Safety & Evidence Guardrails">
+                    <ul className="list-disc pl-4 space-y-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                        <li>All five agents pass outputs through strict Pydantic schema validation and Deterministic Evidence Guard before archival.</li>
+                        <li>Hidden model chain-of-thought is never stored or displayed (`enable_thinking=false` for Qwen 4 research calls).</li>
+                        <li>LLM agents never receive a reference to `DemoExecutionGateway` or MT5 broker order APIs.</li>
+                    </ul>
+                </TechnicalDetails>
+            </section>
+        </div>
+    );
+}
