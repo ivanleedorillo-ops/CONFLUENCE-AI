@@ -30,7 +30,7 @@ Set-Location C:\xampp\htdocs\CONFLUENCE-AI
 .\scripts\start-lab.ps1
 ```
 
-Then open `http://127.0.0.1:8000` in your local browser. The dashboard tab does **not** need to stay open once local services are running while the PC stays powered on.
+Then open `http://127.0.0.1:8000` in your local browser (14 modular workspaces organized under Workspace, Research & Intelligence, and System & Governance). Closing the browser tab does **not** stop Engine A or Engine B once started via `-WithEngineA -WithEngineB` — verified headlessly in V1.9.1 across a continuous 30-minute live non-executing MT5 observation session.
 
 ---
 

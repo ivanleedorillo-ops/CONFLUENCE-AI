@@ -58,3 +58,10 @@
 4. **Account/Terminal/Strategy/Risk/Boot Grant Binding:** `DemoSessionGrant` binds every demo session to account fingerprint, terminal identity, strategy fingerprint, risk config fingerprint, symbol, permitted actions, TTL, and `process_boot_id`. Restarts, account switches, and emergency stops permanently revoke active grants.
 5. **Zero LLM Broker Access & Prompt Sanitization:** LLM agents have no reference to `DemoExecutionGateway` or MT5 order APIs. `assert_prompt_payload_sanitized()` rejects passwords, API keys, tokens, logins, or raw trade dumps from external prompts.
 6. **Non-Liquidating Emergency Stop:** `emergency_stop` halts new entries and revokes grants without automatically liquidating existing or manually controlled positions.
+
+## V1.9.1 Public Website & CI Isolation Invariants
+
+1. **Zero Local-Workstation Coupling:** The static public website (`website/`) is built independently with Vite + React + TypeScript, requires zero Laravel/Python/MariaDB/MT5/NVIDIA credentials, and makes zero requests to `127.0.0.1:8000` or any local broker service.
+2. **Sanitized Public Visual Assets:** Public screenshots in `docs/assets/screenshots/` and `website/public/screenshots/` are captured strictly from an isolated temporary SQLite + synthetic data sandbox (`Synthetic-Demo-Sandbox`, `****0000`) with automated DOM leak assertions blocking private account identifiers, real broker names, and local filesystem paths.
+3. **Automated Static Artifact Audit:** `.github/workflows/deploy-website.yml` audits every file in `website/dist/` prior to Pages upload, blocking `.env`, `.key`, `.pem`, `.parquet`, `.sqlite`, `.jsonl`, `.ex5`, secret patterns, `127.0.0.1:8000` URLs, and private Windows paths while running under minimal workflow permissions (`contents: read`, `pages: write`, `id-token: write`).
+4. **Linux CI Subprocess Safety:** `PythonEngineBridge::buildSubprocessEnvironment()` preserves `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `PYTHONHOME`, and `VIRTUAL_ENV` for dynamically linked Linux/macOS Python toolchains while continuing to strip `APP_KEY`, `DB_PASSWORD`, and unauthorized `NVIDIA_NIM_API_KEY`.

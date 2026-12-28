@@ -1,52 +1,59 @@
-# CONFLUENCE AI V1.8 — Controlled Native Demo Execution Runbook (Phase 18)
+# CONFLUENCE AI — Controlled Native Demo Execution Runbook (Phase 18)
 
-**Status:** Infrastructure implemented and offline/integration verified. **Zero live demo orders have been submitted.** Separate operator authorization and resolution of clock/feed blockers are required before executing the first controlled native demo smoke test.
-
----
-
-## 1. Mandatory 10-Point Pre-Activation Gate
-
-All 10 items MUST pass before requesting or activating a `DemoSessionGrant`:
-
-1. **Authoritative Demo Account:** Connected MT5 terminal reports `ACCOUNT_TRADE_MODE == ACCOUNT_TRADE_MODE_DEMO (0)` with matching `account_fingerprint` and `terminal_identity`.
-2. **Real-Account Isolation:** Dedicated demo terminal/session confirmed; `REAL_ACCOUNT_READ_ONLY` guard active and verified offline.
-3. **Clock & Market-Data Integrity:** Windows Time (`W32Time`) synchronized, independent NTP comparison within tolerance, broker UTC/DST convention independently documented, and quote freshness verified (see `docs/CLOCK_RECOVERY_RUNBOOK.md`). Currently **BLOCKED** until clock recovery completes.
-4. **Broker Contract Specifications:** Live `symbol_info("XAUUSD")` contract size, tick size, tick value, `volume_min`, `volume_max`, `volume_step`, `stops_level`, `freeze_level`, and commission confirmed.
-5. **Deterministic Risk Checks:** `evaluate_demo_entry_risk()` passes with operator equity allocation cap and `<= 1.0%` ordinary risk ceiling.
-6. **Existing Positions Reconciled:** Open broker positions reconciled in `PositionOwnershipRegistry`; zero unmanaged netting collisions on `XAUUSD`.
-7. **Zero Unresolved Execution Intents:** No `unknown_outcome_quarantined` intent awaiting reconciliation.
-8. **Emergency Stop Verified Offline:** `emergency_stop()` revokes grants and halts new entries without auto-liquidating existing positions.
-9. **Valid Session Grant Issuable:** Compiled `ConfluenceAI_ExecutionBridge.ex5` attached, valid `bridge.key` present, fresh heartbeat received.
-10. **Operator Visibility Ready:** Operator has the native MT5 Trade tab and XAUUSD chart open alongside `http://127.0.0.1:8000` (MT5 Trading Terminal tab).
+**Status:** Execution bridge (`v1.8.2`) attached and live non-executing verified on `XAUUSD M1` (`InpExecutionEnabled = false`). **Zero live demo orders and zero real-money orders have been submitted.** Native demo execution remains **BLOCKED on Gate #3 (Clock & Market-Data Integrity)** and requires separate explicit operator authorization before Gate #9 can be activated.
 
 ---
 
-## 2. Controlled Single-Intent Native Demo Smoke-Test Plan (Awaiting Approval)
+## 1. Non-Circular 10-Point Activation Gate Structure
 
-*Purpose: Verify execution infrastructure, native MT5 trade visibility, manual intervention detection, and reconciliation — NOT strategy profitability.*
+CONFLUENCE AI strictly avoids circular authorization requirements: **Gate #9 does NOT need to pass before requesting operator authorization for Gate #9.**
 
-| Field | Controlled Smoke-Test Specification |
+Instead:
+- **Stage 1 — Pre-Grant Gates (9 gates: #1, #2, #3, #4, #5, #6, #7, #8, #10):** ALL nine operational and safety preconditions MUST pass first (`ready_for_controlled_smoke_test_request = true`).
+- **Stage 2 — Explicit Operator Authorization (Gate #9):** Only AFTER all nine pre-grant gates pass may the operator review the smoke-test approval summary below, toggle `InpExecutionEnabled = true` + MT5 Algo Trading inside the dedicated demo terminal, and issue one time-limited, single-intent `DemoSessionGrant`.
+
+| Gate | Name | Required Pre-Grant Evidence |
+|---|---|---|
+| **1** | Authoritative MT5 Demo Account | Fresh connected EA heartbeat reporting `ACCOUNT_TRADE_MODE_DEMO (0)`, valid 64-hex `account_fingerprint`, and matching `terminal_identity`. |
+| **2** | Real-Account Isolation | `REAL_ACCOUNT_READ_ONLY` enforced in both Python and MQL5; zero DLLs; zero LLM broker access. |
+| **3** | Clock & Market-Data Integrity | Windows Time (`W32Time`) synchronized (non-CMOS, leap ≠ 3), independent NTP within `<= 1.0s`, verified broker UTC/DST convention, normalized quote freshness, completed-bar alignment, and `2,721` quarantined samples preserved untouched. **Currently BLOCKED.** |
+| **4** | Broker Contract & Spread Metadata | Live `XAUUSD` contract size, digits, point, tick size/value, volume min/max/step, stops level, and live spread confirmed. |
+| **5** | Deterministic Risk Engine Ready | `evaluate_demo_entry_risk()` passes with allocation cap, `<= 1.0%` risk ceiling, strict `0.01`-lot flooring, and mandatory SL. |
+| **6** | Existing Positions Reconciled | Open broker positions reconciled in `PositionOwnershipRegistry`; zero unmanaged netting collisions. |
+| **7** | Zero Unresolved Execution Intents | Zero `unknown_outcome_quarantined` or in-flight intents; `storage_fail_closed = false`. |
+| **8** | Fail-Closed Emergency Stop Ready | Restart-safe emergency stop tested offline and currently inactive. |
+| **10** | Operator MT5 & Dashboard Visibility | Compiled `ConfluenceAI_ExecutionBridge.ex5` attached on `XAUUSD` chart, streaming fresh heartbeats alongside `http://127.0.0.1:8000`. |
+| **9** | *Scoped Demo Session Grant (Post-Approval)* | Issued ONLY after Gates 1–8 & 10 pass AND the operator explicitly approves the summary below + enables EA execution. |
+
+---
+
+## 2. Controlled Single-Intent Native Demo Smoke-Test Approval Summary (Prepared — Blocked on Gate #3)
+
+*Purpose: Validate native MT5 demo execution plumbing, 5-ID broker reconciliation, chart visibility, manual human override precedence, and trade journaling — **NOT** strategy profitability.*
+
+| Approval Field | Bounded Smoke-Test Specification |
 |---|---|
-| Account | Operator's verified MT5 **DEMO** account (`ACCOUNT_TRADE_MODE_DEMO = 0`) |
-| Instrument | `XAUUSD` |
-| Equity Allocation Cap | Explicit operator cap (e.g., `$1,000`–`$10,000`, independent of large demo balance) |
-| Risk / Exposure | Single educational test intent: `0.01` lots (or `<= 0.25%` allocated equity, strictly floored) |
-| Mandatory Protective Stop | Validated broker-compliant SL (`distance >= max(stops_level, freeze_level) + spread + slippage`) |
-| Max Positions / Entries | `max_positions = 1`, `max_entries = 1` |
-| Max Session Duration | `900` seconds (15 minutes) |
-| Expected MT5 Visibility | Native position appears in MT5 Trade tab, chart entry/SL/TP lines, floating P&L, and Deal History |
-| Manual Intervention Test | Operator manually edits SL to breakeven (or partially closes / closes) inside MT5; dashboard reflects `HUMAN OVERRIDE` and blocks subsequent AI modification |
-| Shutdown & Cleanup | Run `scripts/emergency-stop.ps1` or `scripts/stop-lab.ps1`; confirm grant revoked, zero open intents, journal & post-trade review recorded |
+| **Masked Demo Account** | `******8663` (`MetaQuotes-Demo`, `ACCOUNT_TRADE_MODE_DEMO = 0`, `RETAIL_HEDGING`) |
+| **Instrument** | `XAUUSD` |
+| **Intent Classification** | Infrastructure validation test (not an autonomous alpha signal; never pick an arbitrary unapproved trade) |
+| **Proposed Direction & Rationale** | Operator-confirmed deterministic completed-bar direction aligned with live Risk Gate clearance at approval time |
+| **Proposed Volume** | `0.01` lots (minimum broker lot step, strictly floored; rejected if `0.01` exceeds cash risk budget) |
+| **Allocated Strategy Capital** | Explicit operator cap (e.g., `$1,000`–`$10,000`, completely independent of `$1,000,000` demo balance) |
+| **Protective Stop-Loss** | Mandatory broker-compliant protective SL (`distance >= max(stops_level, freeze_level) + spread + slippage`) |
+| **Estimated Planned Risk** | `<= 0.25%–0.50%` of allocated capital (e.g., `~$15–$25` at `0.01` lots including spread + `$0.07` RT commission) |
+| **Max Permitted Entries** | `1` (pre-dispatch reserved in both Python and MQL5) |
+| **Max Permitted Open Positions** | `1` |
+| **Grant Duration** | `900` seconds (15 minutes), single-boot locked to current `ea_boot_id` |
+| **Manual Intervention Verification** | Operator manually moves SL to breakeven or closes the position inside MT5; confirm `HUMAN OVERRIDE` is recorded and further AI mutations are rejected |
+| **Cleanup Procedure** | Run `.\scripts\emergency-stop.ps1` or `.\scripts\stop-lab.ps1`; set `InpExecutionEnabled = false` in MT5; verify grant revoked, `0` unresolved intents, journal + post-trade review recorded |
+| **Emergency-Stop Behavior** | Immediately revokes active grant and halts new entries durably across restarts; **never auto-liquidates existing broker positions** |
 
 ---
 
-## 3. Observing the First Authorized Demo Session
+## 3. Observing an Authorized Demo Session
 
-1. Start localhost services via `.\scripts\start-lab.ps1`.
-2. Open `http://127.0.0.1:8000` and select **MT5 Trading Terminal**.
-3. Confirm the header badge transitions from `DISCONNECTED` / `FEED QUARANTINED` to `DEMO — EXECUTION DISABLED` once the EA heartbeat arrives and clock verification passes.
-4. Confirm masked login, broker server, actual demo equity, and your configured **Allocation Cap (USD)**.
-5. Issue one time-limited `DemoSessionGrant` only after explicit operator approval.
-6. Observe the position simultaneously in the native MT5 Trade tab and the CONFLUENCE AI **Positions & Orders** tab.
-7. Intervene directly inside MT5 whenever desired; CONFLUENCE AI immediately yields authority and logs the intervention.
-8. When complete, stop the session via **Stop Session** / **Emergency Stop** and inspect **Trade Journal** and **AI Research Team** for the post-trade review.
+1. Confirm all 9 pre-grant gates (`#1–#8, #10`) show **Pass** in the **Risk & Safety Center** (`http://127.0.0.1:8000/#risk`).
+2. Review and explicitly authorize the single-intent smoke test above, then enable MT5 Algo Trading and `InpExecutionEnabled = true` on the single `XAUUSD` chart instance.
+3. Observe the live position simultaneously in the MT5 Trade tab and CONFLUENCE AI **Trading Terminal** / **Positions & Orders** (`#positions`), verifying all 5 distinct broker IDs (`order_ticket`, `deal_ticket`, `position_ticket`, `position_identifier`, `deal_position_id`).
+4. Perform a manual MT5 edit/close to confirm immediate human precedence.
+5. Trigger **Emergency Stop** or **Stop Session**, restore `InpExecutionEnabled = false`, and inspect **Trade Journal** (`#journal`) and **AI Research Team** (`#agents`) for the deterministic post-trade review.

@@ -47,17 +47,18 @@
 
 ---
 
-## V1.8 Integrated Dual-Engine & Native MT5 Architecture
+## V1.8 – V1.9.1 Integrated Dual-Engine, Unified Workspace & Static Website Architecture
 
 ```text
                  OWNER / OPERATOR (Localhost 127.0.0.1:8000)
                                     |
-                     CONFLUENCE AI CONTROL CENTER (13 Tabs)
+          CONFLUENCE AI UNIFIED WORKSPACE (3-Group / 14 Modular Pages)
+          (Light Editorial + Deep Pine Dark · React.lazy Code Splitting)
                                     |
         +---------------------------+---------------------------+
         |                                                       |
    ENGINE A — Live Market & Execution                    ENGINE B — Historical Research
-   (Higher Priority, Frozen Strategy)                    (Bounded Background Worker)
+   (Separate OS Process · Frozen Strategy)               (Separate OS Process)
         |                                                       |
    MT5ReadOnlyAdapter (Read-Only Quotes/Bars)            Historical Parquet Library
         |                                                       |
@@ -71,12 +72,14 @@
         |                                                       |
    Isolated DemoExecutionGateway (HMAC-SHA256 IPC)              |
         |                                                       |
-   ConfluenceAI_ExecutionBridge.mq5 (Zero-DLL EA)               |
+   ConfluenceAI_ExecutionBridge.mq5 (Zero-DLL EA v1.8.2)        |
         |                                                       |
    MT5 Demo Positions & OnTradeTransaction                      |
         |                                                       |
    Human Intervention Precedence & Trade Journal -------> Post-Trade Review & Memory
 ```
+
+- **Public Website Isolation (`website/`):** The official GitHub Pages site (`https://ivanleedorillo-ops.github.io/CONFLUENCE-AI/`) is built independently from static files with zero Laravel, Python, MariaDB, MT5, or localhost dependencies. See [WEBSITE_GUIDE.md](WEBSITE_GUIDE.md).
 
 - **Strict Isolation:** `MT5ReadOnlyAdapter` remains read-only (`READ_ONLY_ONLY = True`). `DemoExecutionGateway` (`engine/execution/gateway.py`) is the sole demo-order authority, never exposed to LLMs, and permanently rejects real-money accounts (`REAL_ACCOUNT_READ_ONLY`).
 - **Frozen Strategy Immutability:** Engine B (`agents/worker.py`) can propose future candidates through `StrategyLifecycleRegistry` (`agents/strategy_lifecycle.py`), but raises `FrozenStrategyAssignmentError` if any research agent attempts to mutate Engine A's active frozen strategy.

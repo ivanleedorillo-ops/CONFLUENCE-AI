@@ -33,7 +33,7 @@ CONFLUENCE AI enforces a strict two-layer separation between read-only market ob
   - `state/grant_reservations_<grant_id>.log` — Pre-dispatch durable entry capacity reservation ledger (`RESERVED` written BEFORE broker send; `accepted`/`submitted`/`uncertain_outcome` orders keep capacity reserved; only explicit clean rejections release slots).
   - `state/processed_intents.log`, `state/inflight_intent.txt`, `state/uncertain_quarantine.json`, `state/ea_positions.tsv`, `state/ea_ai_orders.log`, `state/consumed_signals.log` — Durable restart-safe EA ledgers enforcing duplicate `command_id`/`intent_id` rejection, retention of `inflight_intent.txt` until broker outcome + reservation + ownership + processed log + ACK all persist cleanly, persisted uncertain-outcome quarantine across restarts, fail-closed storage error halting (`g_storageFailClosed` / `storage_fail_closed_rejected`), durable AI position ownership, broker-evidence transaction correlation (replacing `g_inAiMutation`), netting collision rejection (`netting_collision_rejected`), and manual-takeover blocking (`manual_takeover_rejected`).
   - `outbox/<command_id>.ack.json` — EA → Python independently distinguishing ALL FIVE MT5 identifiers: `order_ticket`, `deal_ticket`, `position_ticket` (`POSITION_TICKET`), `position_identifier` (`POSITION_IDENTIFIER`), and `deal_position_id` (`DEAL_POSITION_ID`), explicit `submitted`/`accepted`/`partial_fill`/`filled`/`rejected`/`uncertain_outcome` states, and actual deal `commission`/`swap`/`fee` (or `null` when unknown — never fabricated `0.0`).
-  - `state/heartbeat.json` — EA → Python periodic snapshot carrying `ea_boot_id`, `ea_chart_id`, `single_instance_locked`, `storage_fail_closed`, monotonic `heartbeat_seq`, `session_id`, `active_grant_id`, original raw `quote_time_msc`/`quote_time_utc`, `open_positions` (both `position_ticket` and `position_identifier`), `pending_orders`, last 20 `recent_deals` (distinct `deal_ticket`, `order_ticket`, `deal_position_id`, `position_identifier`, live `position_ticket`), `emergency_stop_active`, and `uncertain_quarantine_active`.
+  - `state/heartbeat.json` — EA → Python periodic snapshot carrying `ea_boot_id`, `ea_chart_id`, `single_instance_locked`, `storage_fail_closed`, monotonic `heartbeat_seq`, `session_id`, `active_grant_id`, `heartbeat_utc` (from `TimeGMT()`, true OS UTC), raw `quote_time_msc` / `quote_time_utc` (**note V1.9.1 timestamp finding:** `latestTick.time` / `time_msc` encode broker server wall-clock time as a pseudo-Unix epoch; the legacy JSON key `quote_time_utc` appends `+00:00` onto server time and is explicitly treated as raw server wall-clock time in Python rather than true UTC), `open_positions` (both `position_ticket` and `position_identifier`), `pending_orders`, last 20 `recent_deals`, `emergency_stop_active`, and `uncertain_quarantine_active`.
   - `transactions/tx_<epoch>_<seq>.json` — Broker-evidence `OnTradeTransaction` stream (`deal_reason`, `deal_entry`, `correlated_ai_order`, `classification`, all 5 distinct IDs) and `account_switched` events.
   - `state/emergency_stop.json` — Fail-closed, restart-safe halt signal (unreadable/corrupted file fails closed to halted).
 - **Known Security Limitations (Disclosed Honestly):**
@@ -76,21 +76,16 @@ Blanket account liquidation, arbitrary order types, and unmanaged position modif
   /log:"E:\CONFLUENCE-DATA\logs\mql5_compile.log"
 ```
 
-### Attach to dedicated DEMO MT5 terminal (Non-Executing Readiness — V1.8.2 Pre-Deployed)
+### Live Non-Executing Demo Terminal Attachment Status (Verified V1.8.2 – V1.9.1)
 Verified local DEMO terminal data directory (`MetaQuotes-Demo`, Build `6416`, `ACCOUNT_TRADE_MODE_DEMO`, `RETAIL_HEDGING`, `dlls_allowed = false`):
-- Data path: `C:\Users\Admin1\AppData\Roaming\MetaQuotes\Terminal\D0E8209F77C8CF37AD8BF550E51FF075`
-- Pre-deployed EA: `...\MQL5\Experts\ConfluenceAI\ConfluenceAI_ExecutionBridge.ex5` (`161,552` bytes, `v1.82`, `InpExecutionEnabled = false`)
-- Pre-deployed local IPC directory & key: `...\MQL5\Files\ConfluenceAI\` (`inbox\`, `outbox\`, `state\`, `transactions\`, local-only 64-hex `bridge.key` — never printed or committed)
+- Data path: `<MT5_DATA_PATH>` (dedicated local MetaQuotes-Demo profile)
+- Deployed & attached EA: `MQL5\Experts\ConfluenceAI\ConfluenceAI_ExecutionBridge.ex5` (`161,552` bytes, `v1.8.2`, attached on `XAUUSD M1`, **`InpExecutionEnabled = false`**, `single_instance_locked = true`)
+- Local IPC directory & key: `MQL5\Files\ConfluenceAI\` (`inbox\`, `outbox\`, `state\`, `transactions\`, local-only 64-hex `bridge.key` — never printed or committed)
 
-Operator attachment steps:
-1. Open the running MetaTrader 5 terminal (`MetaQuotes-Demo`, masked `****8663`).
+Attachment / re-attachment procedure for operators:
+1. Open the dedicated MetaTrader 5 **DEMO** terminal (`ACCOUNT_TRADE_MODE_DEMO = 0`).
 2. Confirm **Tools → Options → Expert Advisors → Allow DLL imports** remains **UNCHECKED**.
-3. In the **Navigator** panel, right-click **Expert Advisors → Refresh** so `ConfluenceAI\ConfluenceAI_ExecutionBridge` appears.
-4. Open one `XAUUSD` chart (single instance only; duplicate attachments are rejected with `INIT_FAILED`) and drag `ConfluenceAI\ConfluenceAI_ExecutionBridge` onto the chart.
-5. In the **Inputs** tab, verify `InpBridgeSubdir = "ConfluenceAI"`, `InpAuthorizedSymbol = "XAUUSD"`, `InpStrategyMagic = 180001`, and **`InpExecutionEnabled = false`**, then click **OK**.
-6. Verify live non-executing heartbeats and masked account synchronization via:
-   ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\prepare-mt5-bridge.ps1 -BridgeRoot "C:\Users\Admin1\AppData\Roaming\MetaQuotes\Terminal\D0E8209F77C8CF37AD8BF550E51FF075\MQL5\Files\ConfluenceAI"
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\lab-status.ps1
-   ```
-7. Do NOT set `InpExecutionEnabled = true` until clock recovery completes and a separate controlled Phase 18 demo smoke-test authorization is granted.
+3. In **Navigator → Expert Advisors → Refresh**, drag `ConfluenceAI\ConfluenceAI_ExecutionBridge` onto a single `XAUUSD` chart (duplicate instances are rejected with `INIT_FAILED`).
+4. Verify `InpBridgeSubdir = "ConfluenceAI"`, `InpAuthorizedSymbol = "XAUUSD"`, `InpStrategyMagic = 180001`, and **`InpExecutionEnabled = false`**.
+5. Verify live non-executing heartbeats and masked account synchronization via `.\scripts\lab-status.ps1` and `http://127.0.0.1:8000/#terminal`.
+6. Do **not** set `InpExecutionEnabled = true` until all 9 pre-grant activation gates (including Gate #3 Clock & Market-Data Integrity) pass and a separate controlled Phase 18 demo smoke-test authorization is granted.

@@ -4,6 +4,22 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V1.9.1] — Operational Validation, Public Identity & GitHub Pages (2026-12-29)
+
+### Verified (Live Non-Executing Market Integration & Clock Forensics)
+- Completed a genuine headless **30-minute (`1,801.47s`) live read-only MT5 observation session** (`MT5_OBSERVATION`) on `XAUUSD` (`MetaQuotes-Demo`, `******8663`, `InpExecutionEnabled = false`) with Engine A (`PID 3188`) and Engine B (`PID 12960`) running as separate OS processes: `897/897` OK EA heartbeats (`seq 1902 → 2800`), `871` unique quotes (`$3,585.05–$3,592.09`, `15`-pt spread), `31` M1 / `7` M5 / `3` M15 completed bar rollovers, `30/30` HTTP `200` dashboard checks (`8/10` gates, `FEED QUARANTINED`), `1` real transient `terminal_disconnected` event handled fail-closed, concurrent isolated synthetic Engine B verification (`exit_code = 0`, `0` production memory contamination), and **`0` broker orders**.
+- Independently verified `100.0%` exact M1–H4 completed-bar boundaries and cross-timeframe OHLC & tick-volume aggregation (`M1→M5 299/299`, `M5→M15 198/198`, `M15→H1 98/98`, `H1→H4 35/35`), audited Windows Time (`W32Time` non-elevated read-only; NTP `+0.26s–+0.28s`), and identified the MQL5 `quote_time_utc` server-wall-clock labeling artifact vs. `TimeGMT()`.
+- Hardened `engine/execution/clock_normalizer.py` (`v1.9.1-offline`, `activated_in_production = False`) with double-normalization blocking, account/terminal drift rejection, stale/future skew rejection, monotonic receipt tracking, and validity metadata; resolved circular Gate #9 readiness logic in `engine/execution/dual_engine.py` (`pre_grant_gates_passed_count` vs. Gate #9) and `docs/DEMO_EXECUTION_RUNBOOK.md`.
+- Fixed GitHub Actions Linux Laravel test failure by preserving `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `PYTHONHOME`, and `VIRTUAL_ENV` in `web/app/Services/Research/PythonEngineBridge.php` (added regression test in `UnifiedWorkspaceV19Test.php`).
+
+### Added (Public Brand Identity, Modernized README & Official GitHub Pages Website)
+- Replaced outdated V1.6 README banner with editorial `1600×420` `docs/assets/confluence-ai-banner.svg` + `1200×630` `docs/assets/confluence-ai-social-preview.svg` (`website/public/og-preview.png`) harmonized with the V1.9 Dorillo design language.
+- Captured 8 sanitized real-application screenshots from an isolated Synthetic Demo Sandbox (`docs/assets/screenshots/` & `website/public/screenshots/`) with zero real identifiers or private filesystem paths.
+- Modernized root `README.md`, synchronized all core operational/architecture/security/clock documentation, and added `docs/WEBSITE_GUIDE.md` and `docs/V1_9_1_OPERATIONAL_VALIDATION_AND_PUBLIC_IDENTITY_REPORT.md`.
+- Built standalone static GitHub Pages website in `website/` (`base: '/CONFLUENCE-AI/'`, self-hosted OFL fonts, Light Editorial & Deep Pine Dark themes, interactive risk sizing & candlestick demos, lightbox gallery, SEO/OG/sitemap/robots) and added `.github/workflows/deploy-website.yml` with automated static artifact auditing.
+
+---
+
 ## [V1.9.0] — Unified Intelligence Workspace & V1.8.2 Functional Recovery (2026-12-29)
 
 ### Added (Dorillo Portfolio Design System & 14-Page Unified Workspace)

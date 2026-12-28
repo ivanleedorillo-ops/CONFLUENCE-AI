@@ -63,4 +63,28 @@ While any blocker remains open, the dashboard displays `FEED QUARANTINED` or `DI
   - `residual_vs_nearest_hour_seconds`: **`-0.193s`** (`matches_documented_winter_offset: true`)
   - `auto_offset_applied: false`, `windows_clock_modified: false`, `quarantined_samples_modified: 0`, `broker_orders_submitted: 0`.
 - **Windows Time Status (Read-Only):** `python -m engine.paper.clock --compare` measured NTP offsets `+0.1801s`, `+0.1844s`, `+0.1827s` against `time.windows.com`, while `sc.exe qc w32time` confirmed `START_TYPE: 3 DEMAND_START` (`Status: Stopped`).
-- **Offline Seasonal Normalizer (`engine/execution/clock_normalizer.py`, `v1.9.0-offline`):** Implemented and unit-tested (`tests/test_v19_clock_and_readiness.py`) supporting winter `UTC+2` (`+7,200s`), summer `UTC+3` (`+10,800s`), March EU spring-forward nonexistent gap rejection, October fall-back ambiguous hour receipt disambiguation, unknown-broker fail-closed rejection, quote freshness, and completed bar boundaries. **`activated_in_production` remains `False` by default** until explicit operator approval is granted alongside Windows Time service recovery. All `2,721` historical quarantined samples remain permanently untouched.
+- **Offline Seasonal Normalizer (`engine/execution/clock_normalizer.py`, `v1.9.1-offline`):** Implemented and unit-tested (`tests/test_v19_clock_and_readiness.py`) supporting winter `UTC+2` (`+7,200s`), summer `UTC+3` (`+10,800s`), March EU spring-forward nonexistent gap rejection, October fall-back ambiguous hour receipt disambiguation, unknown-broker fail-closed rejection, double-normalization blocking, account/terminal context drift blocking, stale/future observation rejection, monotonic receipt tracking, and completed bar boundaries. **`activated_in_production` remains `False` by default** until explicit operator approval is granted alongside Windows Time service recovery and seasonal DST verification. All `2,721` historical quarantined samples remain permanently untouched.
+
+## V1.9.1 Operational Clock Audit, Timestamp Semantics & Completed-Bar Verification (29 Dec 2026)
+
+1. **Windows Time (`W32Time`) Service State (Read-Only Audit — Non-Elevated Shell):**
+   - Original configuration preserved untouched: Timezone `Singapore Standard Time` (`UTC+08:00`), `W32Time` `START_TYPE: 3 DEMAND_START` (`Manual`, Trigger Start), status `Running`.
+   - `w32tm /query /status` still reports `Source: Local CMOS Clock`, `Leap Indicator: 3(not synchronized)`, `Stratum: 0 (unspecified)`, `Last Successful Sync Time: unspecified`.
+   - `w32tm /query /configuration` returned `Access is denied (0x80070005)` because the agent shell is non-elevated (`Administrator = False`); per safety policy, permissions were NOT bypassed.
+   - Independent NTP stripchart (`python -m engine.paper.clock --compare` against `time.windows.com [20.189.79.72:123]`): **`+0.2628s`, `+0.2675s`, `+0.2828s`** (Check #2 passes empirically `<= 1.0s`).
+   - Exact elevated operator recovery commands (run in an Administrator PowerShell window):
+     ```powershell
+     Start-Service W32Time
+     w32tm /resync /force
+     sc.exe config w32time start= auto
+     w32tm /query /status
+     ```
+2. **Independent Broker Timestamp Semantics Proof (`E:\CONFLUENCE-DATA\reports\v191_clock_and_bar_consistency_audit.json`):**
+   - Simultaneous capture at `2026-12-28T17:55:47.706Z`:
+     - MQL5 `TimeGMT()` (`ea_heartbeat.heartbeat_utc`): `2026-12-28T17:55:46+00:00` (`-1.706s` vs local UTC — **true OS UTC**).
+     - MT5 Python `symbol_info_tick().time_msc`: `1798487747754` (`+7,200.048s` vs local UTC — **broker server wall-clock pseudo-epoch**).
+     - EA `heartbeat.json` `"quote_time_utc"`: `"2026-12-28T19:55:45+00:00"` — **confirmed integration-layer labeling artifact**: `ConfluenceAI_ExecutionBridge.mq5` formats `latestTick.time` (broker server wall time) via `IsoUtcFromEpoch()` which appends `+00:00`. Python (`status_snapshot.py`) explicitly flags `ea_quote_time_utc_is_server_wall_clock_not_utc: true` and never treats it as UTC.
+   - **Epistemic distinction:** Winter `UTC+2` (`+7,200s`) on `MetaQuotes-Demo` is **empirically verified** on live December ticks; summer `UTC+3` is **documented/inferred** (consistent with `00:00` server rollover in pre-2025 Jan & Jul H1 training data) and **offline-tested**, but **not directly live-tick verified** in summer. Gate #3 therefore remains **honestly BLOCKED** rather than weakened.
+3. **Completed-Bar Consistency Across M1 / M5 / M15 / H1 / H4 (100.0% Exact):**
+   - `0` duplicate timestamps and `100.0%` server-time boundary alignment across `1,500` M1, `600` M5, `400` M15, `200` H1, and `120` H4 bars (`H4` hours `[0, 4, 8, 12, 16, 20]`).
+   - Exact cross-timeframe OHLC and tick-volume aggregation: **M1→M5 (`299/299`)**, **M5→M15 (`198/198`)**, **M15→H1 (`98/98`)**, **H1→H4 (`35/35`)**, with `0` mismatches and forming candles strictly excluded.
