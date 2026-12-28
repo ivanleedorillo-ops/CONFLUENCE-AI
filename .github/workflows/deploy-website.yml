@@ -1,0 +1,107 @@
+name: Deploy CONFLUENCE AI Public Website
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "website/**"
+      - ".github/workflows/deploy-website.yml"
+  workflow_dispatch:
+
+# Minimal permissions required for official GitHub Pages deployment
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-website"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Audit Static Website
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install website dependencies reproducibly
+        working-directory: website
+        run: npm ci
+
+      - name: TypeScript strict verification
+        working-directory: website
+        run: npm run typecheck
+
+      - name: Build static production artifact (/CONFLUENCE-AI/ base path)
+        working-directory: website
+        run: npm run build
+
+      - name: Audit static artifact for secret patterns, localhost calls, and forbidden files
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          dist = pathlib.Path("website/dist")
+          assert dist.is_dir(), "Missing website/dist artifact directory"
+          assert (dist / "index.html").is_file(), "Missing index.html"
+
+          forbidden_ext = (".env", ".key", ".pem", ".parquet", ".sqlite", ".sqlite3", ".jsonl", ".ex5")
+          secret_patterns = [
+              ("NVIDIA_KEY", re.compile(r"nvapi-[A-Za-z0-9_\-]{10,}")),
+              ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+              ("LOCALHOST_API", re.compile(r"http://127\.0\.0\.1:8000|http://localhost:8000")),
+              ("PRIVATE_WIN_PATH", re.compile(r"E:\\\\CONFLUENCE-DATA|C:\\\\Users\\\\Admin1", re.I)),
+          ]
+
+          files = [p for p in dist.rglob("*") if p.is_file()]
+          hits = []
+          for p in files:
+              low = p.name.lower()
+              if low == ".env" or low.endswith(forbidden_ext):
+                  hits.append(f"FORBIDDEN_FILE: {p}")
+                  continue
+              if p.suffix.lower() in (".html", ".js", ".css", ".txt", ".xml", ".json", ".svg"):
+                  text = p.read_text(encoding="utf-8", errors="ignore")
+                  for label, pat in secret_patterns:
+                      if pat.search(text):
+                          hits.append(f"{label} in {p}")
+
+          index_html = (dist / "index.html").read_text(encoding="utf-8")
+          if "/CONFLUENCE-AI/" not in index_html:
+              hits.append("MISSING_BASE_PATH: /CONFLUENCE-AI/ not found in dist/index.html")
+
+          print(f"Audited {len(files)} static website artifact files.")
+          if hits:
+              print("ARTIFACT AUDIT FAILED:", hits)
+              sys.exit(1)
+          print("ARTIFACT AUDIT PASSED: Zero secrets, zero localhost URLs, zero private artifacts.")
+          PY
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload static website artifact only
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy static artifact to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
