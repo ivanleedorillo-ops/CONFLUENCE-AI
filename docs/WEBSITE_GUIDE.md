@@ -71,12 +71,10 @@ The production static artifact is emitted to `website/dist/` (gitignored; built 
 3. Runs an automated Python artifact audit blocking any `.env`, `.key`, `.parquet`, `.sqlite`, `.jsonl`, `.ex5`, secret patterns, `127.0.0.1:8000` calls, or private Windows paths, and verifying `/CONFLUENCE-AI/` base-path links.
 4. Uploads ONLY `website/dist/` via `actions/upload-pages-artifact@v3` and deploys via `actions/deploy-pages@v4`.
 
-### One-Time GitHub Repository Setting Required
-If GitHub Pages is currently configured as **Deploy from a branch (`main / root`)**:
-1. Open **Repository → Settings → Pages**.
-2. Under **Build and deployment → Source**, change from **Deploy from a branch** to **GitHub Actions**.
-3. Trigger or verify the **Deploy CONFLUENCE AI Public Website** workflow under the **Actions** tab.
-4. Confirm `https://ivanleedorillo-ops.github.io/CONFLUENCE-AI/` renders the built React site with all screenshots, fonts, and Open Graph metadata intact.
+### Verified Live GitHub Pages Configuration (Confirmed V1.9.2)
+GitHub Pages is now live on **GitHub Actions** via `.github/workflows/deploy-website.yml`:
+- Active deployment `#8911248612` (`workflow_dispatch` run `#52360646964`, `state = success`, `sha = 5fe28a2`).
+- Live URL `https://ivanleedorillo-ops.github.io/CONFLUENCE-AI/` verified HTTP `200`, `is_jekyll = false`, `is_react_vite_app = true`, `19/19` live assets HTTP `200`, `0` broken images, and `0` browser console errors in headless Chrome CDP.
 
 ---
 

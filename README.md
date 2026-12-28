@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-124c37?style=flat-square" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/Version-V1.9.1-146043?style=flat-square" alt="Version V1.9.1" />
+  <img src="https://img.shields.io/badge/Version-V1.9.2-146043?style=flat-square" alt="Version V1.9.2" />
   <img src="https://img.shields.io/badge/Python-3.12-287353?style=flat-square" alt="Python 3.12" />
   <img src="https://img.shields.io/badge/Laravel-13-124c37?style=flat-square" alt="Laravel 13" />
   <img src="https://img.shields.io/badge/React-19_%2B_TypeScript-146043?style=flat-square" alt="React 19 + TypeScript" />
@@ -229,12 +229,13 @@ See [docs/SECURITY.md](docs/SECURITY.md) and [docs/RISK_MANAGEMENT.md](docs/RISK
 |---|---|---|
 | Historical research, backtesting & 5-agent pipeline | **Implemented & Verified** | `12` registered datasets (`291,515` bars), deterministic backtester, Evidence Guard, `cep_v1.5.2`. |
 | Unified 14-page V1.9+ Workspace | **Implemented & Verified** | Light/Dark Dorillo design system, `-70.4%` initial JS via lazy workspace chunks, `0` responsive overflows. |
-| Native MT5 Bridge (`v1.8.2` `.ex5`) & Dual-Engine Runtime | **Live Non-Executing Verified** | EA attached on `XAUUSD M1` (`InpExecutionEnabled = false`), streaming fresh heartbeats; Engine A & Engine B verified as separate OS processes via bounded 30-minute live read-only observation. |
-| Phase 18 Activation Gates | **8 / 10 Passing (2 Blocked)** | Gate #3 (**Clock & Market-Data Integrity**) remains blocked pending administrator Windows Time sync and seasonal summer DST verification; Gate #9 (**Demo Grant**) stays blocked until all 9 pre-grant gates pass and operator grants approval. |
-| Controlled Single-Intent Demo Smoke Test | **Prepared / Blocked on Gate #3** | **Zero** live demo orders and **zero** real-money orders submitted. |
-| V1.6.2 Matched Learning & V1.7.3 21-Arm Proposals | **Offline Verified / Pending Approval** | Ready in repository; awaiting explicit execution authorization. |
+| Official GitHub Pages Website & Remote CI | **Live & Verified (Distinct SHAs)** | Live website `https://ivanleedorillo-ops.github.io/CONFLUENCE-AI/` deployed via `.github/workflows/deploy-website.yml` (deployment `#8911248612`, **SHA `5fe28a2`**, `19/19` live assets HTTP `200`, `0` console errors); GitHub Actions CI `3/3` jobs green on `origin/main` (sanitized V1.9.2 fast-forward release verified locally and on remote CI). |
+| Native MT5 Bridge (`v1.8.2` `.ex5`) & Dual-Engine Runtime | **Live Non-Executing Verified** | Verified continuously across 30-minute read-only, 15-minute shadow, and 15-minute production normalization sessions on operator-owned interactive MT5 (`InpExecutionEnabled = false`, Algo Trading off, `0` orders); fails closed (`DISCONNECTED`, Gates `#1/#4/#6/#10` blocked) whenever MT5 is closed or heartbeat is stale. |
+| Phase 18 Activation Gates | **9 / 9 Pre-Grant Gates PASS · Gate #9 BLOCKED** | Windows Time (`W32Time`) recovery is **verified PASSED** (`AUTO_START`, `Leap 0`, `Stratum 5`, reconciled **`87` attempted / `85` valid / `2` timeouts** multi-source NTP `<= 0.237s`), and the locally authorized winter-only bounded clock policy (`metaquotes_demo_winter_only_bounded_v192_proposal`, hard expiry `2027-03-28T00:00:00Z`, **`summer_utc_plus_3_empirically_verified = False`**, `2,721` historical quarantined samples untouched, `0` grants, `0` orders) passed a genuine **15-minute (`907.24s`) live production validation** (`299/300` clean `10/10` clock & `9/9` pre-grant passes, `1/300` live fail-closed stale-quote rejection at `12.189s > 10s`, Engine A `468` permitted / `2` rejected). Gate `#5` indicates **risk-engine availability only**; **Gate `#9` remains BLOCKED** awaiting explicit operator approval bound to the final `ea_boot_id` + scoped unknown-cost buffer approval. |
+| Controlled Single-Intent Demo Smoke Test | **Prepared / Blocked** | Explicit **`0.25%`** max planned-risk ceiling (*not* a guaranteed maximum realized loss), fail-closed unknown execution costs (`NO_TRADE_UNKNOWN_EXECUTION_COSTS`; default override disabled until separately approved), halt-first 6-step post-test cleanup protocol, strict post-trade isolation (`native_demo_infrastructure_test`); **zero** demo or real-money orders submitted. |
+| V1.6.2 Matched Learning & V1.7.3 21-Arm Proposals | **Offline Verified / Pending Approval** | Ready in repository; awaiting separate execution authorization. |
 
-See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and [docs/V1_9_1_OPERATIONAL_VALIDATION_AND_PUBLIC_IDENTITY_REPORT.md](docs/V1_9_1_OPERATIONAL_VALIDATION_AND_PUBLIC_IDENTITY_REPORT.md).
+See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and [docs/V1_9_2_PRE_EXECUTION_CLOSURE_REPORT.md](docs/V1_9_2_PRE_EXECUTION_CLOSURE_REPORT.md).
 
 ---
 
@@ -305,16 +306,16 @@ For full Windows 11, XAMPP MariaDB, optional NVIDIA NIM, and read-only MT5 bridg
 | [docs/WEBSITE_GUIDE.md](docs/WEBSITE_GUIDE.md) | Official GitHub Pages static website build, preview, and deployment guide |
 | [docs/TESTING.md](docs/TESTING.md) | Complete Python, Laravel, frontend, and website verification guide |
 | [docs/SECURITY.md](docs/SECURITY.md) | Credential isolation, loopback enforcement, and secret scanning |
-| [CHANGELOG.md](CHANGELOG.md) | Full milestone changelog from V1.0 through V1.9.1 |
+| [CHANGELOG.md](CHANGELOG.md) | Full milestone changelog from V1.0 through V1.9.2 |
 
 ---
 
 ## Development Roadmap
 
-- **Completed (V1.0 – V1.9.1):** Deterministic backtester, 5-agent Evidence Guard pipeline, multi-year Parquet library, adaptive memory + correction overlays, zero-DLL MQL5 bridge (`v1.8.2`), headless Engine A/B processes, 14-page Dorillo-aligned Unified Workspace, bounded 30-minute live non-executing MT5 observation, and official GitHub Pages website.
+- **Completed (V1.0 – V1.9.2):** Deterministic backtester, 5-agent Evidence Guard pipeline, multi-year Parquet library, adaptive memory + correction overlays, zero-DLL MQL5 bridge (`v1.8.2`), headless Engine A/B processes, 14-page Dorillo-aligned Unified Workspace, live GitHub Actions Pages website (SHA `5fe28a2`, `https://ivanleedorillo-ops.github.io/CONFLUENCE-AI/`), verified Windows Time recovery (`W32Time AUTO_START`, reconciled `87` attempted / `85` valid multi-source NTP `<= 0.237s`), genuine 15-minute shadow & 15-minute production winter-only clock normalization validations (`10/10` clock checks, `9/9` pre-grant gates passing, `summer_utc_plus_3_empirically_verified = False`, `2,721` historical quarantined samples untouched), fail-closed unknown execution costs, audited non-double-counted risk sizing, halt-first cleanup ordering, `0.25%` planned-risk cap, and Phase E post-trade infrastructure-test isolation.
 - **Pending Operator Authorization:**
-  1. Administrator Windows Time (`W32Time`) synchronization and verified seasonal broker UTC/DST sign-off to clear Gate #3.
-  2. Controlled single-intent native MT5 demo execution smoke test (Gate #9) once all 9 pre-grant gates pass.
+  1. Separate scoped authorization of conservative unknown-cost risk buffers (`$10/lot` commission, `$2/lot` broker fee, `25 pts/side` slippage; disabled by default) while broker commission/fees/slippage remain unexposed on MT5 `symbol_info`.
+  2. Controlled single-intent native MT5 demo execution smoke test (Gate `#9` bound to the final post-toggle `ea_boot_id`, `0.25%` planned-risk cap, `0.01` lots, halt-first cleanup) — zero orders submitted until explicitly authorized.
   3. Execution of the frozen V1.7.3 (21-arm) and V1.6.2 matched learning-effectiveness proposals.
 
 See [ROADMAP.md](ROADMAP.md) for detailed milestone history.
