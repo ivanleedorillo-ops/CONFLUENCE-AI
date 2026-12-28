@@ -8,9 +8,9 @@
 
 **Founder & Maintainer:** Ivan Lee Dorillo  
 **License:** Apache License 2.0  
-**Release classification:** V1.8 — MT5 Integrated Adaptive Trading Laboratory (Offline & Integration Verified; Native Demo Smoke Test Awaiting Clock Recovery & Operator Authorization)
+**Release classification:** V1.9.0 — Unified Intelligence Workspace & MT5 Adaptive Trading Laboratory (8/10 Activation Gates Passing Live Non-Executing; Native Demo Smoke Test Awaiting Clock Activation & Operator Authorization)
 
-[Native MT5 integration](docs/MT5_INTEGRATION.md) · [Demo execution runbook](docs/DEMO_EXECUTION_RUNBOOK.md) · [Risk management](docs/RISK_MANAGEMENT.md) · [Manual intervention](docs/MANUAL_INTERVENTION.md) · [Clock recovery](docs/CLOCK_RECOVERY_RUNBOOK.md) · [Local operation guide](docs/LOCAL_OPERATION_GUIDE.md)
+[V1.9 Design System & Report](docs/V1_9_DESIGN_SYSTEM_AND_MODERNIZATION_REPORT.md) · [Native MT5 integration](docs/MT5_INTEGRATION.md) · [Demo execution runbook](docs/DEMO_EXECUTION_RUNBOOK.md) · [Risk management](docs/RISK_MANAGEMENT.md) · [Manual intervention](docs/MANUAL_INTERVENTION.md) · [Clock recovery](docs/CLOCK_RECOVERY_RUNBOOK.md) · [Local operation guide](docs/LOCAL_OPERATION_GUIDE.md)
 
 > **Non-Negotiable V1.8 Safety Restrictions:** CONFLUENCE AI is an open-source, locally operated adaptive market research and trading laboratory. **Real-money broker execution is permanently prohibited (`REAL_ACCOUNT_READ_ONLY` only).** `MT5ReadOnlyAdapter` remains strictly read-only. Controlled native **demo** execution is isolated exclusively inside `engine/execution/gateway.py` + `mql5/ConfluenceAI_ExecutionBridge.mq5` (zero DLL imports, HMAC-SHA256 local file IPC, official `ACCOUNT_TRADE_MODE_DEMO` verification, account-bound time-limited `DemoSessionGrant`, verified 10-point clock/feed integrity gate, deterministic risk sizing, human MT5 override precedence, and zero LLM broker access). Past backtested or demo results never guarantee future returns.
 

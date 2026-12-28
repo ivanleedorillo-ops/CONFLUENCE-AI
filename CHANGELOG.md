@@ -4,6 +4,23 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V1.9.0] — Unified Intelligence Workspace & V1.8.2 Functional Recovery (2026-12-29)
+
+### Added (Dorillo Portfolio Design System & 14-Page Unified Workspace)
+- Adopted authentic Dorillo Portfolio visual tokens (`#faf9f3` warm editorial paper, `#124c37` deep pine forest, `#eac27c` warm gold, Deep Pine `#141f1a` dark mode), self-hosted OFL `Newsreader` + `DM Sans` fonts (`web/public/fonts/`), and authorized Dorillo spark brand marks (`web/public/brand/`).
+- Built reusable frontend design system (`web/resources/js/design-system/{types,icons,primitives,AppShell}.tsx`) featuring a collapsible 3-group / 14-page sidebar with persistent state, single-row `54px` desktop top bar, `Ctrl+K` Global Search across 7 categories (excluding holdouts and secrets), 10-concept Operator Glossary drawer, visibility-aware abortable polling (`useV19LiveStatus`), and confirmation-guarded Emergency Stop.
+- Modernized and modularized all 14 operational workspaces in `web/resources/js/workspaces/` with `React.lazy` code-splitting, cutting initial application JS bundle size by **70.4%** (`215.43 kB` -> `63.83 kB`), including an interactive SVG XAUUSD candlestick chart (zoom/pan/crosshair/fullscreen/native overlays), 10-step live Guided Onboarding, interactive read-only Deterministic Position Sizing Preview (strict volume-step flooring & `NO TRADE` guard), human-readable 10-gate Activation & 10-point Clock Integrity checklists, and paginated Research Memory (65 entries) and Audit Logs browsers.
+- Added comprehensive V1.9 modernization report (`docs/V1_9_DESIGN_SYSTEM_AND_MODERNIZATION_REPORT.md`).
+
+### Fixed & Verified (V1.8.2 Functional Recovery, Clock Normalizer & Operational Transparency)
+- Executed authorized bounded 6-sample read-only broker clock probe (`v18-broker-clock-probe`) on live `MetaQuotes-Demo` (`XAUUSD`): `delta_median = +7,199.807s`, `dispersion = 0.353s`, `residual_vs_nearest_hour = -0.193s` (`+7,200s` EET winter convention), with `0` broker orders, `0` Windows clock edits, and all `2,721` quarantined samples preserved untouched.
+- Implemented offline-tested seasonal EET/EEST broker-server-to-UTC timestamp normalizer (`engine/execution/clock_normalizer.py`, `v1.9.0-offline`, `activated_in_production = False` by default) handling winter `UTC+2`, summer `UTC+3`, March spring-forward gap rejection, October fall-back ambiguous hour disambiguation, and unknown-broker fail-closed behavior.
+- Fixed `engine/execution/status_snapshot.py` (`version: "1.9.0"`) Phase 18 readiness wiring (`_authoritative_account_from_fresh_heartbeat()` replacing hardcoded `account=None` / `grant_issuable=False`), added rich `gates_detailed` (10 items) and `checks_detailed` (10 items), and separated live EA feed status from legacy observation quarantine (`8 / 10` activation gates now truthfully passing; Gate #3 Clock & Gate #9 Demo Grant accurately blocked).
+- Fixed all operational status inconsistencies in `web/app/Http/Controllers/Research/DashboardController.php`: exact `memory_entries_total` (65 instead of truncated 40), exact `correction_overlays_total` (19), separated agent `configured_status` vs. `runtime_activity_state`, and explicit strategy `lifecycle_label` (`Registered Research Template` / `Historically Evaluated` instead of ambiguous `"Active"`).
+- Added `tests/test_v19_clock_and_readiness.py` and `web/tests/Feature/UnifiedWorkspaceV19Test.php`; verified `289` Python tests passing (`2` skipped), `45` Laravel tests passing (`645` assertions), `0` TypeScript errors, clean Vite build, zero console errors, and zero horizontal overflow across `1440×900`, `1366×768`, `390×844`, and `360×800` viewports in Chrome CDP.
+
+---
+
 ## [V1.8.2] — Final Demo Readiness & Execution-Integrity Closure (2026-12-29)
 
 ### Hardened (Execution Integrity — Gateway, MQL5 Bridge & MariaDB)

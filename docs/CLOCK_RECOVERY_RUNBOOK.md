@@ -50,3 +50,17 @@ While any blocker remains open, the dashboard displays `FEED QUARANTINED` or `DI
   .\.venv\Scripts\python.exe -m engine.cli v18-broker-clock-probe --symbol XAUUSD --samples 6 --interval 5 --confirm-readonly-clock-probe
   ```
   Hard-bounded to max `12` samples and `60s` wall clock; refuses to run without `--confirm-readonly-clock-probe`; never modifies Windows Time, never alters or releases the `2,721` quarantined samples, and never automatically subtracts an assumed offset.
+
+## V1.9.0 Authorized Bounded Probe Results & Offline Normalizer (29 Dec 2026)
+
+- **Executed Command:** `python -m engine.cli v18-broker-clock-probe --symbol XAUUSD --samples 6 --interval 5 --confirm-readonly-clock-probe` (archived at `E:\CONFLUENCE-DATA\reports\broker_clock_probe_v19.json`).
+- **Empirical Measurements (`MetaQuotes-Demo`, `XAUUSD`, 6 samples over 25s):**
+  - `delta_min_seconds`: `+7,199.581s`
+  - `delta_median_seconds`: **`+7,199.807s`**
+  - `delta_max_seconds`: `+7,199.934s`
+  - `delta_dispersion_seconds`: **`0.353s`**
+  - `nearest_integer_hour_offset_seconds`: `+7,200s` (EET winter `UTC+2`)
+  - `residual_vs_nearest_hour_seconds`: **`-0.193s`** (`matches_documented_winter_offset: true`)
+  - `auto_offset_applied: false`, `windows_clock_modified: false`, `quarantined_samples_modified: 0`, `broker_orders_submitted: 0`.
+- **Windows Time Status (Read-Only):** `python -m engine.paper.clock --compare` measured NTP offsets `+0.1801s`, `+0.1844s`, `+0.1827s` against `time.windows.com`, while `sc.exe qc w32time` confirmed `START_TYPE: 3 DEMAND_START` (`Status: Stopped`).
+- **Offline Seasonal Normalizer (`engine/execution/clock_normalizer.py`, `v1.9.0-offline`):** Implemented and unit-tested (`tests/test_v19_clock_and_readiness.py`) supporting winter `UTC+2` (`+7,200s`), summer `UTC+3` (`+10,800s`), March EU spring-forward nonexistent gap rejection, October fall-back ambiguous hour receipt disambiguation, unknown-broker fail-closed rejection, quote freshness, and completed bar boundaries. **`activated_in_production` remains `False` by default** until explicit operator approval is granted alongside Windows Time service recovery. All `2,721` historical quarantined samples remain permanently untouched.
