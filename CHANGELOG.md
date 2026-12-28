@@ -4,6 +4,13 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## V1.7 and V1.6.2 experimental previews, 2026-12-28
+
+- Added offline matched training scores, immutable selection and a paired exploratory endpoint. All three proposed tasks were memory-empty.
+- Withdrew the pooled-metric ATR promotion, separated realized annual trades from marked returns and reconciled stress costs against fills.
+- Added XAUUSD read-only diagnostics, quarantine, observation-only confirmation, local replay, equity-based sizing, trade journals, recovery and bounded review.
+- Added a loopback-only Paper Terminal and optional disabled-by-default Windows logon recovery. No terminal entry path or external learning run.
+
 ## [1.6.1-alpha.1] — V1.6.1 Controlled Directional Research & Cross-Platform CI Repair (2026-12-27)
 
 ### Fixed (Cross-Platform Linux GitHub Actions CI)

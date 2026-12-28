@@ -8,7 +8,12 @@
 
 **Founder & Maintainer:** Ivan Lee Dorillo  
 **License:** Apache License 2.0  
-**Release Classification:** V1.6 Experimental Research Preview (`1.6.0-alpha.1`) — **Strictly Historical Research & Simulation Only**
+**Release classification** V1.7 local paper laboratory preview and V1.6.2 offline comparison infrastructure
+
+**INTERNAL PAPER TRADING ONLY**
+**REAL AND DEMO BROKER ORDERS DISABLED**
+
+Start with the [implementation status](IMPLEMENTATION_STATUS.md) and [operator runbook](docs/SESSION_OPERATOR_RUNBOOK.md). The Paper Terminal supports a separately confirmed observation session. Entry strategies are restricted to offline replay. No external pilot, live entry session or startup task is enabled by this preview. See the [frozen learning protocol](docs/V1_6_2_LEARNING_EFFECTIVENESS_PLAN.md) before interpreting a comparison.
 
 > **Non-Negotiable Safety Restriction:** CONFLUENCE AI is an open-source, local-first quantitative market research and deterministic simulation platform. **Real-money order execution, demo-account trading, automated broker deployment, and autonomous source-code self-modification are permanently prohibited.** MetaTrader 5 integration is strictly read-only. Past simulated results never guarantee future returns.
 
@@ -409,11 +414,7 @@ Verified local baseline at V1.6 publication: **164 automated tests passing (`126
 
 ## 25. Development Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for full details. Planned upcoming milestones include:
-
-- **V1.6.1:** Controlled offline/deterministic four-arm gold directional & causal ATR stop-loss ablation (explicitly classified as exploratory on previously exposed history).
-- **V1.6.2:** Matched three-group learning-effectiveness study (Deterministic vs. Memory-Disabled AI vs. Memory-Enabled AI) with transparent negative-result reporting.
-- **V1.7+:** Historical swap/financing data ingestion, multi-instrument cross-regime expansion, and formally governed single-use protected holdout validation protocols.
+See [ROADMAP.md](ROADMAP.md) for completed milestones and outstanding validation gates.
 
 ---
 

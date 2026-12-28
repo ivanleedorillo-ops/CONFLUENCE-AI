@@ -1,3 +1,5 @@
+See the [current implementation status](../IMPLEMENTATION_STATUS.md) for V1.6.2 and V1.7.
+
 # Implementation Status (V1 + V1.1 + V1.2)
 
 ## Verified Implemented

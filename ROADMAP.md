@@ -1,7 +1,7 @@
 # CONFLUENCE AI — Development Roadmap
 
 **Motto:** Imagine. Plan. Build.  
-**Permanent Invariant:** CONFLUENCE AI remains strictly a historical research and deterministic simulation platform. Real-money trading, demo-account trading, automated broker order placement, and autonomous source-code modification by AI agents are permanently prohibited.
+**Permanent Invariant:** CONFLUENCE AI remains a local research and simulation platform. Real-money trading, demo-account trading, automated broker order placement, and autonomous source-code modification by AI agents are permanently prohibited.
 
 ---
 
@@ -13,21 +13,18 @@
 - **V1.3 – V1.3.2 — Reliability Hardening & Deterministic Evidence Guard:** 120s timeouts, `finish_reason="length"` truncation guards, hard pre-call token budgets, parameter pinning, thinking-control validation, and centralized `DeterministicEvidenceGuard`.
 - **V1.4 – V1.4.3C — Autonomous Research Safety Hardening:** Single-job fingerprint-locked external grants, atomic cross-process queue & heartbeat locks, crash-safe shared budget ledger, immediate post-revocation halt, financial-unit contradiction guards, scope-aware proposals, and append-only correction overlays.
 - **V1.5 – V1.5.3 — Multi-Year Historical Market Library & Compact Evidence Protocol:** Multi-year Parquet library, cross-dataset overlap auditing, `chronological_pre_exposure_60_20_20` physical partition enforcement, `cep_v1.5.2` compact digests, adaptive cycle token budget planner, and multi-year `XAUUSD H1` validation (`completed_degraded`, 4/5 genuine NVIDIA).
-- **V1.6 — Adaptive Research Intelligence & Open-Source Publication (Current Experimental Preview):** V1.5.3 integrity corrections, Adaptive Research Memory Engine, 2-axis Failure Recognition Engine, append-only Hypothesis Ledger, 10-factor Deterministic Prioritizer, Strategy Lineage DAG, immutable directional modes, causal ATR stop-loss foundation, benchmark-relative evaluation, Trial Registry + DSR/Holm diagnostics, versioned financing sensitivity architecture, Adaptive Research dashboard, portable installation, synthetic zero-credential demo mode, Apache-2.0 open-source governance, and GitHub Actions CI.
+- **V1.6 — Adaptive Research Intelligence & Open-Source Publication:** V1.5.3 integrity corrections, Adaptive Research Memory Engine, 2-axis Failure Recognition Engine, append-only Hypothesis Ledger, 10-factor Deterministic Prioritizer, Strategy Lineage DAG, immutable directional modes, causal ATR stop-loss foundation, benchmark-relative evaluation, Trial Registry + DSR/Holm diagnostics, versioned financing sensitivity architecture, Adaptive Research dashboard, portable installation, synthetic zero-credential demo mode, Apache-2.0 open-source governance, and GitHub Actions CI.
 
 ---
 
-## Planned Next Milestones
+## Implemented previews
 
-### V1.6.1 — Controlled Four-Arm Exploratory Gold Ablation (Offline / Deterministic First)
-- Execute the predeclared 4-arm `XAUUSD H1` directional & causal ATR stop-loss ablation (`bidirectional`, `long_only`, `short_only`, `long_only + causal ATR stop`) deterministically on the existing `chronological_pre_exposure_60_20_20` training + validation window while keeping all protected holdouts locked.
-- Classify results strictly as **exploratory** (motivated by prior inspection), compare all 4 arms against passive long, cash, simulated short, and exposure-matched benchmarks, and evaluate financing sensitivity bounds.
+- V1.6.1 completed the exploratory four-arm gold study. The retrospective V1.6.2 correction withdraws the ATR promotion.
+- V1.6.2 freezes matched training evidence and scores offline transcripts. The three proposed tasks currently have no eligible memory treatment.
+- V1.7 provides the local paper replay engine, observation-only adapter, loopback dashboard and recovery tooling. See [implementation status](IMPLEMENTATION_STATUS.md).
 
-### V1.6.2 — Controlled Three-Group Learning-Effectiveness Study
-- Execute matched multi-task evaluations comparing **Group A (Deterministic)**, **Group B (AI without persistent memory)**, and **Group C (AI with verified adaptive memory)** under identical datasets, search spaces, and cost assumptions.
-- Measure all 14 learning-effectiveness metrics across separated dimensions (reliability, analytical communication, retrieval, research decisions, historical strategy metrics, independent performance) and publish negative findings transparently if memory-enabled AI does not outperform deterministic controls.
+## Outstanding work
 
-### V1.7+ — Financial Realism & Formally Governed Validation
-- Ingest authoritative historical financing/swap rate tables (if license-permitted) to replace synthetic financing sensitivity bounds.
-- Expand multi-instrument, multi-timeframe coverage across diverse market regimes.
-- Define formal governance for single-use protected holdout evaluations and prospective forward-only simulation logs (strictly without broker execution).
+1. Resolve clock quality, confirm modeled fees, establish a bounded and independently approved M15 evidence base and verify complete tick coverage.
+2. Verify the grant-bound pilot transport and provenance only when an eligible task exists. Keep B and C isolated and report unfavorable findings.
+3. Evaluate session-specific strategies only with an explicit operator freeze. Keep exposed observations outside a future independent evaluation. Broker execution remains permanently excluded.
