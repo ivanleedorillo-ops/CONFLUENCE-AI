@@ -58,10 +58,10 @@ Added non-destructively via `web/database/migrations/2026_12_28_235001_create_v1
 3. `session_authorizations` — Account-bound, terminal-bound, strategy-fingerprint-bound, risk-fingerprint-bound, boot-bound `DemoSessionGrant` records (`grant_id` unique).
 4. `frozen_strategy_assignments` — Immutable Engine A strategy binding linked to `trading_sessions` and optional `strategies`.
 5. `trade_signals` — Deterministic strategy signals (`signal_id` unique, `record_class`, `consumed` lockout flag).
-6. `broker_execution_intents` — Durable execution intents with unique `intent_id`, unique `command_id`, and unique `idempotency_key`.
+6. `broker_execution_intents` — Durable execution intents with unique `intent_id`, unique `command_id`, unique `idempotency_key`, plus V1.8.2 distinct indexed broker identifier columns (`order_ticket`, `deal_ticket`, `position_ticket`, `position_identifier`, `deal_position_id`).
 7. `broker_orders` — Broker-confirmed orders with unique `(account_fingerprint, broker_order_ticket)`.
-8. `broker_deals` — Broker-confirmed fills/deals with unique `(account_fingerprint, broker_deal_ticket)`.
-9. `position_ownerships` — Durable trade ownership (`AI_OWNED`, `MANUAL_UNMANAGED`, `MANUAL_TAKEOVER`), management status, original AI intent vs. live broker state, unique `(trading_session_id, broker_position_ticket)`.
+8. `broker_deals` — Broker-confirmed fills/deals with unique `(account_fingerprint, broker_deal_ticket)`, plus V1.8.2 `position_identifier` and `deal_position_id`.
+9. `position_ownerships` — Durable trade ownership (`AI_OWNED`, `MANUAL_UNMANAGED`, `MANUAL_TAKEOVER`), management status, original AI intent vs. live broker state, unique `(trading_session_id, broker_position_ticket)`, plus V1.8.2 `position_identifier` and `deal_position_id` (via additive migration `2026_12_29_003001_add_v182_distinct_mt5_identifiers.php`).
 10. `manual_intervention_events` — Immutable human-override audit log (`event_id` unique, original AI intent, actual human action, resulting broker state, stop-removal/exposure alerts).
 11. `risk_decisions` — Deterministic `RiskGate` sizing decisions, cash risk, margin estimates, entry vs. cost-adjusted breakeven levels.
 12. `trade_journal_entries` — Append-only revision journal (`journal_id` unique, `before_entry`, `during_position`, `after_exit`, `memory_eligible`).

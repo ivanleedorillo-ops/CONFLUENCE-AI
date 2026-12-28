@@ -39,3 +39,14 @@ While any blocker remains open, the dashboard displays `FEED QUARANTINED` or `DI
 - **Windows System Event Log (`Microsoft-Windows-Time-Service`):** Event ID `37` (`11:07:53 PM`) and Event ID `35` (`11:07:55 PM` on `2026-12-28`) confirm `NtpClient` synced with `time.windows.com,0x9` (`20.189.79.72:123`, stratum `5`), immediately before Windows 11's default `Manual (Trigger Start)` policy stopped `W32Time` (explaining the prior `w32tm /resync` "shutting down" message and `0x80070426` status error).
 - **Independent Read-Only NTP Stripchart (`00:13:00` PHT `2026-12-29`):** `w32tm /stripchart /computer:time.windows.com /dataonly /samples:3 /period:1` measured `+0.1247029s`, `+0.0813119s`, `+0.1116850s` — local PC clock offset dropped from `+2.33s` down to within `~0.12s` of UTC.
 - **Quarantined MT5 Lead (`7,201.656s` across `2,721` preserved samples):** Strongly consistent with an unverified `+02:00` (`7,200s`) broker server clock convention plus the pre-sync `~1.66s–2.3s` local PC drift. No offset subtraction has been applied, and all `2,721` samples remain quarantined untouched pending explicit operator authorization for (1) running `W32Time` status verification and (2) one bounded 6-sample read-only MT5 broker timestamp diagnostic.
+
+## V1.8.2 Broker UTC/DST Investigation & Prepared Bounded Read-Only Diagnostic
+
+- **Connected Demo Broker Identified (Read-Only):** `MetaQuotes-Demo` (MetaQuotes Ltd., MT5 Build `6416`, `ACCOUNT_TRADE_MODE_DEMO`).
+- **Documented Server Timezone / DST Convention:** `MetaQuotes-Demo` operates on **Eastern European Time (EET/EEST)** — **UTC+2** in standard winter time and **UTC+3** during European Daylight Saving Time (last Sunday of March forward to UTC+3; last Sunday of October back to UTC+2). MetaTrader 5 does not expose an official programmatic server timezone property, and `symbol_info_tick().time` / `time_msc` encode the broker server wall clock as a pseudo-Unix epoch rather than pure UTC.
+- **Post-PC-Sync Single Read-Only Tick Observation (`2026-12-28T16:28:54.246Z`):** Live `XAUUSD` tick reported `2026-12-28T18:28:54+00:00` -> `delta_vs_local_utc_sec = +7,199.796s` (`+7,200s` EET winter offset minus `0.204s` quote age). This proves the `~2-hour` discrepancy was **NOT** eliminated by synchronizing the Windows PC clock (which only removed the `~1.7s–2.3s` local workstation drift).
+- **Prepared Bounded Read-Only Diagnostic CLI (Gated, Zero Orders, Zero Clock/Data Mutation):**
+  ```powershell
+  .\.venv\Scripts\python.exe -m engine.cli v18-broker-clock-probe --symbol XAUUSD --samples 6 --interval 5 --confirm-readonly-clock-probe
+  ```
+  Hard-bounded to max `12` samples and `60s` wall clock; refuses to run without `--confirm-readonly-clock-probe`; never modifies Windows Time, never alters or releases the `2,721` quarantined samples, and never automatically subtracts an assumed offset.

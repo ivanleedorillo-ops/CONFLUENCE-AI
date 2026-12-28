@@ -4,6 +4,26 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V1.8.2] — Final Demo Readiness & Execution-Integrity Closure (2026-12-29)
+
+### Hardened (Execution Integrity — Gateway, MQL5 Bridge & MariaDB)
+- Upgraded local IPC protocol to `confluence-mt5-bridge-v1.8.2` (21-field command HMAC including `position_identifier`; `ea_boot_id` authenticated inside `SignedGrantEnvelope`).
+- Enforced pre-dispatch grant entry capacity reservation (`reserve_entry_slot` / `confirm_entry_reservation` / `release_entry_reservation` in Python; `state/grant_reservations_<grant_id>.log` in MQL5) so accepted-but-unfilled and uncertain orders hold capacity while explicit clean rejections release slots.
+- Retained durable in-flight markers (`checkpoints/gateway_inflight_intent.json`, `state/inflight_intent.txt`) until broker outcome, entry reservation, ownership registration, processed log, and ACK persistence all succeed cleanly.
+- Persisted uncertain execution outcomes across restarts (`checkpoints/gateway_uncertain_quarantine.json`, `state/uncertain_quarantine.json`) and enforced fail-closed halting (`storage_fail_closed` / `g_storageFailClosed`) on storage errors or corruption.
+- Distinguished all five MT5 broker identifiers (`order_ticket`, `deal_ticket`, `position_ticket`, `position_identifier`, `deal_position_id`) across `bridge_protocol.py`, `intervention.py`, `gateway.py`, `ConfluenceAI_ExecutionBridge.mq5`, and additive MariaDB migration `2026_12_29_003001_add_v182_distinct_mt5_identifiers.php`.
+- Completely removed temporary `g_inAiMutation` flag from `ConfluenceAI_ExecutionBridge.mq5`, replacing it with durable broker order/deal correlation (`state/ea_ai_orders.log`), verified `DEAL_REASON` inspection, expected AI SL/TP/vol comparison, and `reconcile_transaction_stream()` for asynchronous & out-of-order MT5 transactions.
+- Prevented stale grants from resuming after EA or terminal restarts (`g_eaBootId` minted on every `OnInit()`, pre-restart `active_grant.txt` deleted on startup, `stale_boot_grant_rejected` enforced on mismatch) and enforced a single executing EA instance (`GlobalVariableTemp` mutex + `state/ea_instance.lock`, duplicate attachment returns `INIT_FAILED`).
+- Recompiled `mql5/ConfluenceAI_ExecutionBridge.mq5` (`v1.82`) with `MetaEditor64.exe` (`0 errors, 0 warnings`, `161,552` bytes `.ex5`).
+
+### Added & Verified (Actual Demo Connectivity, Clock Investigation & Supervisor Shutdown)
+- Discovered live `MetaQuotes-Demo` terminal data directory read-only, pre-deployed compiled V1.8.2 `.ex5` (`InpExecutionEnabled = false`) and local-only `bridge.key`, and wired read-only live demo account/equity/quote visibility into `/api/v18/status` (zero broker orders submitted).
+- Documented `MetaQuotes-Demo` EET/EEST (`UTC+2` winter / `UTC+3` summer) convention, confirmed live post-PC-sync tick delta `+7,199.796s`, and added gated bounded read-only CLI diagnostic `v18-broker-clock-probe` (preserving all `2,721` quarantined samples untouched).
+- Fixed Windows process-tree shutdown in `scripts/stop-lab.ps1` using `taskkill.exe /PID ... /T /F` after live end-to-end verification caught an orphaned `php -S` child listener from `artisan serve`; re-verified clean start and zero leftover listeners/PIDs for Engine A, Engine B, and Laravel.
+- Added `tests/test_v182_demo_readiness.py` and expanded `web/tests/Feature/Mt5LaboratoryV18Test.php`.
+
+---
+
 ## [V1.8.1] — Final Integration Hardening & MT5 Activation Readiness (2026-12-29)
 
 ### Hardened (Phase A — Native Execution Bridge & Python Gateway)
