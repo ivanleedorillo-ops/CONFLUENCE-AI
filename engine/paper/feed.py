@@ -204,7 +204,7 @@ def observe(root, session=None, adapter=None, terminal_path=None):
             name = discover(adapter)
             result["spec"] = specifications(adapter, name)
             previous = None
-            last_bar_poll = 0
+            last_bar_poll = None
             count = 0
             last_change_ns = start_ns
             while True:

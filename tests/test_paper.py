@@ -400,6 +400,8 @@ def test_diagnostic_mock(tmp_path, monkeypatch):
     monkeypatch.setattr(feed, "tick", lambda *_: q(next(stamps)))
     monkeypatch.setattr(feed, "specifications", lambda *_: {})
     monkeypatch.setattr(feed, "now", lambda: T + 6)
+    # The first poll must initialize all frames even in the first monotonic minute.
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 1_000_000_000)
     monkeypatch.setattr(time, "sleep", lambda *_: None)
     r = feed.observe(tmp_path, adapter=MT5ReadOnlyAdapter(fake))
     assert r["status"] == "receiving" and len(r["frames"]) == 5

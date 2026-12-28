@@ -20,6 +20,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -371,7 +372,9 @@ def test_holdout_and_excluded_tail_perturbation_invariance_and_prompt_boundaries
     assert base_prompts[3]["context_payload"] == ho_prompts[3]["context_payload"]
     # Verify neither 8888 nor 9999 nor protected holdout values leaked into ANY agent prompt!
     for p in ho_prompts:
-        serialized = json.dumps(p["context_payload"])
+        # A digest ID can contain the same digits by chance. Ignore only the
+        # exact 12-digit hexadecimal ID format, never the underlying fields.
+        serialized = re.sub(r"\bed-[0-9a-f]{12}\b", "", json.dumps(p["context_payload"]))
         assert "8888" not in serialized
         assert "9999" not in serialized
 
