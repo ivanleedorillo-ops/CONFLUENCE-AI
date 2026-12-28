@@ -26,12 +26,14 @@ CONFLUENCE AI enforces a strict two-layer separation between read-only market ob
 
 - **Zero DLL imports:** Uses pure built-in MQL5 `CryptEncode(CRYPT_HASH_SHA256, ...)` implementing RFC 2104 HMAC-SHA256 and native `FileOpen`/`FileFindFirst` I/O inside `<MT5_DATA_PATH>\MQL5\Files\ConfluenceAI\`. Leave **Allow DLL imports** UNCHECKED.
 - **Zero open network sockets:** No TCP/HTTP trading endpoint is exposed locally or remotely.
-- **Versioned signed contract (`confluence-mt5-bridge-v1`):**
-  - `inbox/<command_id>.cmd` — Python → EA signed command envelope containing `command_id`, `intent_id`, `session_id`, `grant_id`, `action`, `symbol`, `expected_trade_mode=DEMO`, `expected_account_fingerprint`, `magic_number`, `volume`, `stop_loss`, `take_profit`, `position_ticket`, `issued_at_utc`, `expires_at_utc`, and `hmac_sha256`.
-  - `outbox/<command_id>.ack.json` — EA → Python authoritative broker retcode, order/deal/position ticket, executed price/volume, and live account trade-mode confirmation.
-  - `state/heartbeat.json` — EA → Python periodic terminal/account/quote/open-position snapshot (masked login only).
-  - `transactions/tx_<epoch>_<seq>.json` — EA `OnTradeTransaction` stream for immediate human-intervention detection.
-  - `state/emergency_stop.json` — Immediate halt signal.
+- **Versioned signed contract (`confluence-mt5-bridge-v1.8.1`):**
+  - `inbox/<command_id>.cmd` — Python → EA full-field HMAC-SHA256 signed command covering ALL 20 execution-relevant fields (including `max_deviation_points`, `comment`, `strategy_version`, `signal_id`). Strict parser rejects protocol mismatches, duplicate keys, malformed lines, forbidden `|` delimiters, and expired or future-dated timestamps.
+  - `state/active_grant.txt` — Python → EA HMAC-SHA256 signed active/revoked grant enforced directly inside the EA at the final execution boundary (`grant_id`, `session_id`, `account_fingerprint`, `authorized_symbol`, `permitted_actions_csv`, `expires_at_utc`, `max_positions`, durable `grant_usage_<grant_id>.txt` entry counter).
+  - `state/processed_intents.log`, `state/inflight_intent.txt`, `state/ea_positions.tsv`, `state/consumed_signals.log` — Durable restart-safe EA ledgers enforcing duplicate `command_id`/`intent_id` rejection, crash-recovery uncertain-outcome quarantine, durable AI position ownership, netting collision rejection (`netting_collision_rejected`), and manual-takeover blocking on queued/outstanding commands (`manual_takeover_rejected`).
+  - `outbox/<command_id>.ack.json` — EA → Python independent `order_ticket`, `deal_ticket`, and `position_ticket` (resolved from `DEAL_POSITION_ID` — NEVER equating `order_ticket` with `position_ticket`), explicit `submitted` / `accepted` / `partial_fill` / `filled` / `rejected` / `uncertain_outcome` states, and actual deal `commission`/`swap`/`fee` (or `null` when unknown — never fabricated `0.0`).
+  - `state/heartbeat.json` — EA → Python periodic snapshot with monotonic `heartbeat_seq`, `session_id`, `active_grant_id`, original raw `quote_time_msc`/`quote_time_utc`, actual `open_positions`, actual `pending_orders` (`OrdersTotal`), last 20 `recent_deals`, `emergency_stop_active`, and `uncertain_quarantine_active`.
+  - `transactions/tx_<epoch>_<seq>.json` — EA `OnTradeTransaction` and `account_switched` event stream.
+  - `state/emergency_stop.json` — Fail-closed, restart-safe halt signal (unreadable/corrupted file fails closed to halted).
 - **Known Security Limitations (Disclosed Honestly):**
   - Shared secret `bridge.key` relies on local Windows NTFS user permissions inside the operator's profile; anyone with local admin/user filesystem access to `MQL5/Files/ConfluenceAI/` could inspect it. Never share or commit `bridge.key`.
   - Account-switch race condition: Checking account state in Python before writing a command file is NOT atomic with `OrderSend`. CONFLUENCE AI mitigates this by revalidating `AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO` and `ComputeCurrentAccountFingerprint()` inside `ConfluenceAI_ExecutionBridge.mq5` immediately prior to every broker call AND recommends running a dedicated demo-only MT5 terminal instance.
@@ -72,9 +74,17 @@ Blanket account liquidation, arbitrary order types, and unmanaged position modif
   /log:"E:\CONFLUENCE-DATA\logs\mql5_compile.log"
 ```
 
-### Attach to dedicated DEMO MT5 terminal
+### Attach to dedicated DEMO MT5 terminal (Non-Executing Readiness First)
 1. Copy `C:\xampp\htdocs\CONFLUENCE-AI\mql5\ConfluenceAI_ExecutionBridge.ex5` to `<MT5_DATA_PATH>\MQL5\Experts\ConfluenceAI\`.
-2. Create a 64-hex-character shared key in `<MT5_DATA_PATH>\MQL5\Files\ConfluenceAI\bridge.key` and mirror it in `E:\CONFLUENCE-DATA\checkpoints\mt5_bridge.key`.
-3. Open a dedicated **DEMO** MT5 account (`XAUUSD` chart) and drag `ConfluenceAI_ExecutionBridge` onto the chart.
-4. Confirm **Allow DLL imports** is **OFF**, `InpAuthorizedSymbol = "XAUUSD"`, `InpStrategyMagic = 180001`, and `InpExecutionEnabled = false` initially.
-5. Verify heartbeats appear in `MQL5\Files\ConfluenceAI\state\heartbeat.json` with `"account_trade_mode":"DEMO"` before requesting any separately authorized demo session.
+2. Initialize the local IPC directory and 64-hex `bridge.key` safely (never prints the key or enables execution):
+   ```powershell
+   .\scripts\prepare-mt5-bridge.ps1 -BridgeRoot "<MT5_DATA_PATH>\MQL5\Files\ConfluenceAI" -WriteFiles
+   ```
+3. Open your dedicated **DEMO** MT5 terminal, verify **Tools → Options → Expert Advisors → Allow DLL imports** stays **UNCHECKED**, and attach `ConfluenceAI_ExecutionBridge` to an `XAUUSD` chart.
+4. Keep `InpAuthorizedSymbol = "XAUUSD"`, `InpStrategyMagic = 180001`, and **`InpExecutionEnabled = false`**.
+5. Verify non-executing heartbeats and masked account synchronization via:
+   ```powershell
+   .\scripts\prepare-mt5-bridge.ps1 -BridgeRoot "<MT5_DATA_PATH>\MQL5\Files\ConfluenceAI"
+   .\scripts\lab-status.ps1 -BridgeRoot "<MT5_DATA_PATH>\MQL5\Files\ConfluenceAI"
+   ```
+6. Do NOT set `InpExecutionEnabled = true` until clock recovery completes and a separate controlled Phase 18 demo smoke-test authorization is granted.

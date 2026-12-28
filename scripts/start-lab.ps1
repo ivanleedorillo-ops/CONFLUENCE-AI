@@ -10,7 +10,10 @@
 param(
     [string]$DataRoot = 'E:\CONFLUENCE-DATA',
     [int]$Port = 8000,
-    [switch]$WithQueueWorker
+    [switch]$WithQueueWorker,
+    [switch]$WithEngineA,
+    [switch]$WithEngineB,
+    [string]$BridgeRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -47,6 +50,23 @@ if ($WithQueueWorker) {
         -ArgumentList 'artisan queue:work database --sleep=3 --tries=1 --timeout=780' -PassThru -WindowStyle Hidden
     $qProc.Id | Set-Content -Path (Join-Path $PidDir 'laravel_queue.pid') -Encoding ASCII
     Write-Output ("[V1.8] Laravel queue worker PID={0}" -f $qProc.Id)
+}
+
+if ($WithEngineA) {
+    $eaArgs = ('-m engine.cli --data-root "' + $DataRoot + '" engine-a-run --mode MT5_OBSERVATION --poll-interval 2.0')
+    if ($BridgeRoot -ne '') { $eaArgs += (' --bridge-root "' + $BridgeRoot + '"') }
+    Write-Output '[V1.8.1] Starting headless Engine A (MT5_OBSERVATION, non-executing)...'
+    $eaProc = Start-Process -FilePath $PythonBin -WorkingDirectory $RepoRoot -ArgumentList $eaArgs -PassThru -WindowStyle Hidden
+    $eaProc.Id | Set-Content -Path (Join-Path $PidDir 'engine_a.pid') -Encoding ASCII
+    Write-Output ("[V1.8.1] Engine A PID={0}" -f $eaProc.Id)
+}
+
+if ($WithEngineB) {
+    $ebArgs = ('-m engine.cli --data-root "' + $DataRoot + '" engine-b-run --poll-interval 5.0')
+    Write-Output '[V1.8.1] Starting headless Engine B (historical research & post-trade review)...'
+    $ebProc = Start-Process -FilePath $PythonBin -WorkingDirectory $RepoRoot -ArgumentList $ebArgs -PassThru -WindowStyle Hidden
+    $ebProc.Id | Set-Content -Path (Join-Path $PidDir 'engine_b.pid') -Encoding ASCII
+    Write-Output ("[V1.8.1] Engine B PID={0}" -f $ebProc.Id)
 }
 
 Write-Output '[V1.8] Startup complete. Operating mode defaults to NON-EXECUTING. Demo orders remain disabled.'

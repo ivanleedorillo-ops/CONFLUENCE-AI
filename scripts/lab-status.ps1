@@ -13,7 +13,7 @@ $PythonBin = Join-Path $RepoRoot '.venv\Scripts\python.exe'
 
 Write-Output '=== Managed Local Processes ==='
 $PidDir = Join-Path $DataRoot 'checkpoints\runtime_pids'
-foreach ($pidFile in @('laravel_web.pid', 'laravel_queue.pid', 'observation.pid')) {
+foreach ($pidFile in @('laravel_web.pid', 'laravel_queue.pid', 'engine_a.pid', 'engine_b.pid', 'observation.pid')) {
     $full = Join-Path $PidDir $pidFile
     if (Test-Path $full) {
         $procId = (Get-Content $full -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()

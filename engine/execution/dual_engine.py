@@ -161,20 +161,29 @@ class DualEngineCoordinator:
         return assignment
 
     def heartbeat(self, *, engine: str, activity_label: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Record real backend activity heartbeat (ZERO fake frontend timers)."""
+        """Record real backend activity heartbeat atomically per-engine (zero cross-process contention)."""
         if engine not in ("engine_a", "engine_b"):
             raise ValueError("engine must be 'engine_a' or 'engine_b'.")
-        state = self._load()
         now_iso = datetime.now(timezone.utc).isoformat()
-        state[engine]["status"] = activity_label
-        state[engine]["last_heartbeat_utc"] = now_iso
+        hb_rel = Path(f"checkpoints/{engine}_heartbeat.json")
+        hb_path = self.storage.resolve_safe_path(hb_rel)
+        existing = json.loads(hb_path.read_text(encoding="utf-8")) if hb_path.is_file() else {}
+        existing["status"] = activity_label
+        existing["last_heartbeat_utc"] = now_iso
         if extra:
-            state[engine].update(extra)
-        self._save(state)
-        return state[engine]
+            existing.update(extra)
+        self.storage.atomic_write_json(hb_rel, existing, overwrite=True)
+        return existing
 
     def runtime_health_snapshot(self) -> dict[str, Any]:
         state = self._load()
+        for eng in ("engine_a", "engine_b"):
+            hb_path = self.storage.resolve_safe_path(Path(f"checkpoints/{eng}_heartbeat.json"))
+            if hb_path.is_file():
+                try:
+                    state[eng].update(json.loads(hb_path.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
         disk = shutil.disk_usage(self.storage.root)
         return {
             "checked_at_utc": datetime.now(timezone.utc).isoformat(),

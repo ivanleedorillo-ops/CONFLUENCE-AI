@@ -18,7 +18,7 @@ $PidDir = Join-Path $DataRoot 'checkpoints\runtime_pids'
 Write-Output '[V1.8] Flushing checkpoints and revoking active demo grants...'
 & $PythonBin -m engine.cli --data-root $DataRoot v18-dual-engine-control --action shutdown --reason $Reason
 
-foreach ($pidFile in @('laravel_queue.pid', 'laravel_web.pid', 'observation.pid')) {
+foreach ($pidFile in @('engine_a.pid', 'engine_b.pid', 'laravel_queue.pid', 'laravel_web.pid', 'observation.pid')) {
     $full = Join-Path $PidDir $pidFile
     if (Test-Path $full) {
         $procId = (Get-Content $full -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()

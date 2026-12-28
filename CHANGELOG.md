@@ -4,6 +4,24 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V1.8.1] — Final Integration Hardening & MT5 Activation Readiness (2026-12-29)
+
+### Hardened (Phase A — Native Execution Bridge & Python Gateway)
+- Upgraded local IPC protocol to `confluence-mt5-bridge-v1.8.1` authenticating ALL 20 execution-relevant command fields (including `max_deviation_points`, `comment`, `strategy_version`, `signal_id`) with strict duplicate-key/delimiter/protocol rejection in both `engine/execution/bridge_protocol.py` and `mql5/ConfluenceAI_ExecutionBridge.mq5`.
+- Replaced RAM-only EA duplicate tracking with durable restart-safe ledgers (`state/processed_intents.log`, `state/inflight_intent.txt`, `state/ea_positions.tsv`, `state/consumed_signals.log`, `state/grant_usage_<grant_id>.txt`).
+- Added HMAC-SHA256 signed `state/active_grant.txt` enforcement directly inside `ConfluenceAI_ExecutionBridge.mq5` (validating account fingerprint, session ID, expiration, revocation, symbol, permitted actions, max positions, and durable max entries at the final execution boundary).
+- Enforced durable AI position ownership, netting collision blocking (`netting_collision_rejected`), and manual intervention precedence on outstanding commands (`manual_takeover_rejected`) directly inside the EA.
+- Distinguished `submitted`, `accepted`, `partial_fill`, `filled`, `rejected`, and `uncertain_outcome` broker outcomes; resolved `order_ticket`, `deal_ticket`, and `position_ticket` (`DEAL_POSITION_ID`) independently; emitted actual pending orders (`OrdersTotal`), recent deals, original raw `quote_time_msc`/`quote_time_utc`, monotonic `heartbeat_seq`, and `null` (never fabricated `0.0`) for unknown commission/swap.
+- Enforced restart-safe fail-closed emergency-stop persistence (`checkpoints/gateway_emergency_stop.json` + bridge `state/emergency_stop.json`) and continuous EA `OnTimer()` account-switch monitoring.
+- Recompiled `mql5/ConfluenceAI_ExecutionBridge.mq5` via local `MetaEditor64.exe` (`0 errors, 0 warnings`, `130,018` bytes `.ex5`).
+
+### Added (Phases B, C & D — Clock Diagnostics, Non-Executing Setup & Headless Dual-Engine Processes)
+- Added Phase C non-executing bridge setup verifier (`engine/execution/bridge_setup.py`, CLI `v18-prepare-bridge`, `scripts/prepare-mt5-bridge.ps1`).
+- Added Phase D real headless OS runtime processes for Engine A (`engine-a-run`) and Engine B (`engine-b-run`) in `engine/execution/runtime_workers.py`, zero-contention per-engine heartbeat files in `engine/execution/dual_engine.py`, and supervisor integration (`-WithEngineA`, `-WithEngineB`) in `scripts/start-lab.ps1` / `stop-lab.ps1` / `lab-status.ps1`.
+- Added V1.8.1 regression & concurrent dual-OS-process tests (`tests/test_v181_bridge_hardening.py`, `tests/test_v181_runtime_supervision.py`) and updated clock forensic evidence in `docs/CLOCK_RECOVERY_RUNBOOK.md`.
+
+---
+
 ## [V1.8] — MT5 Integrated Adaptive Trading Laboratory (2026-12-28)
 
 ### Added

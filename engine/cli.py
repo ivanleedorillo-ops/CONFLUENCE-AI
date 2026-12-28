@@ -283,6 +283,18 @@ def main(argv: list[str] | None = None) -> int:
     v18sd = sub.add_parser("v18-dual-engine-control", help="Control V1.8 dual-engine lifecycle (startup_reconcile|shutdown|emergency_stop).")
     v18sd.add_argument("--action", required=True, choices=["startup_reconcile", "shutdown", "emergency_stop"])
     v18sd.add_argument("--reason", default="operator_command")
+    v18pb = sub.add_parser("v18-prepare-bridge", help="Verify or prepare non-executing MT5 local bridge config (never submits orders).")
+    v18pb.add_argument("--bridge-root", required=True)
+    v18pb.add_argument("--write-files", action="store_true")
+    ea_run = sub.add_parser("engine-a-run", help="Run Engine A (non-executing observation/shadow monitor) as an independent headless process.")
+    ea_run.add_argument("--mode", choices=["MT5_OBSERVATION", "MT5_SHADOW"], default="MT5_OBSERVATION")
+    ea_run.add_argument("--bridge-root", default=None)
+    ea_run.add_argument("--fixture-json", default=None)
+    ea_run.add_argument("--poll-interval", type=float, default=0.5)
+    ea_run.add_argument("--max-ticks", type=int, default=0)
+    eb_run = sub.add_parser("engine-b-run", help="Run Engine B (historical research, post-trade review & memory) as an independent headless process.")
+    eb_run.add_argument("--poll-interval", type=float, default=0.5)
+    eb_run.add_argument("--max-ticks", type=int, default=0)
 
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
@@ -925,6 +937,39 @@ def main(argv: list[str] | None = None) -> int:
             revoked = DemoSessionGrantStore(storage).revoke_all_active(f"cli_emergency_stop:{args.reason}")
             res = coord.graceful_shutdown(reason=f"emergency_stop:{args.reason}")
             return _emit({"ok": True, "emergency_stop_active": True, "grants_revoked": revoked, **res})
+
+    if args.command == "v18-prepare-bridge":
+        from engine.execution.bridge_setup import prepare_mt5_bridge_config
+
+        res = prepare_mt5_bridge_config(
+            bridge_root=Path(args.bridge_root),
+            storage=storage,
+            write_files=bool(args.write_files),
+        )
+        return _emit({"ok": True, **res})
+
+    if args.command == "engine-a-run":
+        from engine.execution.runtime_workers import run_engine_a_process
+
+        res = run_engine_a_process(
+            storage=storage,
+            mode=args.mode,
+            bridge_root=Path(args.bridge_root) if args.bridge_root else None,
+            fixture_path=Path(args.fixture_json) if args.fixture_json else None,
+            poll_interval_seconds=args.poll_interval,
+            max_ticks=args.max_ticks,
+        )
+        return _emit(res)
+
+    if args.command == "engine-b-run":
+        from engine.execution.runtime_workers import run_engine_b_process
+
+        res = run_engine_b_process(
+            storage=storage,
+            poll_interval_seconds=args.poll_interval,
+            max_ticks=args.max_ticks,
+        )
+        return _emit(res)
 
     return 1
 

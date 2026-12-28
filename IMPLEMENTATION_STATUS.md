@@ -1,22 +1,24 @@
 # Implementation status
 
-## V1.8 — MT5 Integrated Adaptive Trading Laboratory
+## V1.8 / V1.8.1 — MT5 Integrated Adaptive Trading Laboratory & Final Integration Hardening
 
-**Status:** All offline architecture, MQL5 bridge, MariaDB schema, Laravel APIs, Live MT5 Control Center UI, PowerShell runtime supervisor scripts, and automated offline + mock-broker integration tests are **Implemented and Verified**. **Zero live demo orders submitted; native demo smoke test remains Pending Authorization & Blocked on Windows/broker clock verification.**
+**Status:** All offline architecture, V1.8.1 hardened MQL5 bridge (`confluence-mt5-bridge-v1.8.1`), headless Engine A/B OS runtime processes, MariaDB schema, Laravel APIs, Live MT5 Control Center UI, PowerShell runtime supervisor scripts, and automated offline + mock-broker + concurrent OS subprocess tests are **Implemented and Verified**. **Zero live demo orders submitted; native demo smoke test remains Pending Authorization & Blocked on final clock & terminal attachment gates.**
 
 | Capability | Verification State | Notes |
 |---|---|---|
 | Operating mode state machine (`HISTORICAL_RESEARCH`, `PAPER_SIMULATION`, `MT5_OBSERVATION`, `MT5_SHADOW`, `MT5_DEMO`, `REAL_ACCOUNT_READ_ONLY`) | Offline & Integration verified | Defaults to non-executing; UI mode alone cannot authorize execution |
-| Native MQL5 bridge (`mql5/ConfluenceAI_ExecutionBridge.mq5`) | Implemented & MetaEditor64 compiled (`0 errors, 0 warnings`, `84,934 B` `.ex5`) | Zero DLL imports, RFC 2104 HMAC-SHA256 local file IPC, EA-side `ACCOUNT_TRADE_MODE_DEMO` re-check |
-| Account isolation, switching & equity allocation (`engine/execution/account.py`) | Offline & Integration verified | Official `ACCOUNT_TRADE_MODE` enum only, masked logins, allocation cap independent of demo balance |
-| Human MT5 intervention & trade ownership (`engine/execution/intervention.py`) | Offline & Integration verified | Durable ownership registry, hedging/netting collision guard, manual takeover precedence, 9-class exit taxonomy |
+| Hardened Native MQL5 bridge (`mql5/ConfluenceAI_ExecutionBridge.mq5`, v1.81) | Implemented & MetaEditor64 compiled (`0 errors, 0 warnings`, `130,018 B` `.ex5`) | Zero DLL imports, 20-field HMAC-SHA256, durable duplicate/in-flight/ownership ledgers, EA-side signed grant check, independent `DEAL_POSITION_ID` resolution, real pending orders & deals, `null` unknown commission/swap, fail-closed estop |
+| Account isolation, switching & equity allocation (`engine/execution/account.py`) | Offline & Integration verified | Official `ACCOUNT_TRADE_MODE` enum only, continuous EA `OnTimer` switch detection, masked logins, allocation cap independent of demo balance |
+| Human MT5 intervention & trade ownership (`engine/execution/intervention.py`) | Offline & Integration verified | Enforced in BOTH Python and EA (`ea_positions.tsv` + `consumed_signals.log`), blocking netting collisions & manual-takeover outstanding commands |
 | Production deterministic Risk Gate (`engine/execution/risk_gate.py`) | Offline & Integration verified | Broker-specific specs, strict volume-step flooring, margin check, entry vs. cost-adjusted breakeven, prohibited behaviors rejected |
-| XAUUSD MTF intelligence & 10-point Clock Integrity Gate (`engine/execution/market_intelligence.py`) | Offline verified | Preserves 2,721 quarantined samples & `7,201.656s` median lead; keeps demo execution blocked until clock verified |
+| XAUUSD MTF intelligence & 10-point Clock Integrity Gate (`engine/execution/market_intelligence.py`) | Offline verified | Forensic log shows local PC synced to `+0.081s–+0.125s` UTC; `W32Time` stopped (`Manual`); all 2,721 quarantined samples (`7,201.656s` lead) preserved untouched; demo gate stays blocked pending broker UTC & `W32Time` verification |
 | Complete Trade Journal, 13-category failure taxonomy & 5-agent post-trade review (`engine/execution/journal.py`, `agents/post_trade_agents.py`) | Offline & Integration verified | Anti-overreaction guard, separated performance buckets, zero LLM broker access |
-| Dual-Engine coordinator, 8-stage Strategy Lifecycle, V1.6.2 & V1.7.3 integration (`engine/execution/dual_engine.py`, `agents/strategy_lifecycle.py`, `agents/v162_orchestrator.py`, `agents/v173_runner.py`) | Offline & Integration verified | Frozen Engine A strategy immutable to Engine B; V1.6.2 & V1.7.3 production runs remain gated `awaiting_authorization` |
+| Dual-Engine headless OS runtime processes (`engine/execution/runtime_workers.py`, `engine-a-run`, `engine-b-run`) & 8-stage Strategy Lifecycle | Offline, Integration & Concurrent OS Subprocess verified | Real separate OS PIDs ran concurrently with zero browser open; Engine B executed historical backtest + post-trade review + memory without touching Engine A's frozen strategy |
+| V1.6.2 matched 3-group orchestration & V1.7.3 21-arm proposals (`agents/v162_orchestrator.py`, `agents/v173_runner.py`) | Offline verified / Production **Pending authorization** | Confirmed `awaiting_authorization` / `awaiting_approval`, 0 production executions |
+| Non-executing MT5 bridge setup (`engine/execution/bridge_setup.py`, `scripts/prepare-mt5-bridge.ps1`) | Offline verified | Local `bridge.key` generation, HMAC self-test, heartbeat & dashboard sync verified without enabling execution |
 | 15 V1.8 MariaDB tables, Eloquent models, Laravel loopback APIs & 13-tab Live MT5 Control Center UI | Migration, PHPUnit, TypeScript, Vite & Headless Chrome verified | Zero fake chart candles or fake agent timers; non-loopback requests return 403 |
-| Local Windows supervisor scripts (`scripts/*.ps1`) | Implemented & read-only check verified | Auto-startup disabled by default |
-| First controlled single-intent native demo smoke test (Phase 18) | **Pending authorization / Blocked on clock gate** | Never executed automatically during software implementation |
+| Local Windows supervisor scripts (`scripts/*.ps1`) | Implemented & read-only check verified | Supports `-WithEngineA`, `-WithEngineB`, `-WithQueueWorker`; auto-startup disabled by default |
+| First controlled single-intent native demo smoke test (Phase 18) | **Pending authorization / Blocked on clock & EA attachment gates** | Never executed automatically during software implementation |
 
 [MT5 integration](docs/MT5_INTEGRATION.md) · [Demo runbook](docs/DEMO_EXECUTION_RUNBOOK.md) · [Risk management](docs/RISK_MANAGEMENT.md) · [Manual intervention](docs/MANUAL_INTERVENTION.md) · [Local operation](docs/LOCAL_OPERATION_GUIDE.md)
 

@@ -33,3 +33,9 @@ In V1.8, `ClockIntegrityGate` (`engine/execution/market_intelligence.py`, CLI `p
 10. All 2,721 historical quarantined observation samples (`7,201.656s` median lead) preserved untouched (never silently released).
 
 While any blocker remains open, the dashboard displays `FEED QUARANTINED` or `DISCONNECTED` and `POST /research/v18/session/control` with `request_demo_authorization` fails closed with HTTP `409`.
+
+## V1.8.1 Read-Only Clock Forensic Evidence (29 Dec 2026)
+
+- **Windows System Event Log (`Microsoft-Windows-Time-Service`):** Event ID `37` (`11:07:53 PM`) and Event ID `35` (`11:07:55 PM` on `2026-12-28`) confirm `NtpClient` synced with `time.windows.com,0x9` (`20.189.79.72:123`, stratum `5`), immediately before Windows 11's default `Manual (Trigger Start)` policy stopped `W32Time` (explaining the prior `w32tm /resync` "shutting down" message and `0x80070426` status error).
+- **Independent Read-Only NTP Stripchart (`00:13:00` PHT `2026-12-29`):** `w32tm /stripchart /computer:time.windows.com /dataonly /samples:3 /period:1` measured `+0.1247029s`, `+0.0813119s`, `+0.1116850s` — local PC clock offset dropped from `+2.33s` down to within `~0.12s` of UTC.
+- **Quarantined MT5 Lead (`7,201.656s` across `2,721` preserved samples):** Strongly consistent with an unverified `+02:00` (`7,200s`) broker server clock convention plus the pre-sync `~1.66s–2.3s` local PC drift. No offset subtraction has been applied, and all `2,721` samples remain quarantined untouched pending explicit operator authorization for (1) running `W32Time` status verification and (2) one bounded 6-sample read-only MT5 broker timestamp diagnostic.

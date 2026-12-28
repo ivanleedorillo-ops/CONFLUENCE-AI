@@ -9,7 +9,8 @@
 | Script | Purpose |
 |---|---|
 | `scripts/verify-environment.ps1` | Read-only preflight check: Python `.venv`, PHP, Apache stopped, MariaDB running, MT5/MQL5 `.ex5`, Windows Time status, and 10-point clock gate. |
-| `scripts/start-lab.ps1` | Runs mandatory startup reconciliation (revoking any prior-boot demo grants), starts localhost-only Laravel server on `http://127.0.0.1:8000`, and optionally starts the bounded queue worker (`-WithQueueWorker`). |
+| `scripts/start-lab.ps1` | Runs mandatory startup reconciliation (revoking any prior-boot demo grants), starts localhost-only Laravel server on `http://127.0.0.1:8000`, and optionally launches bounded queue worker (`-WithQueueWorker`), headless Engine A (`-WithEngineA`), and headless Engine B (`-WithEngineB`). |
+| `scripts/prepare-mt5-bridge.ps1` | Dry-run verifier & optional `-WriteFiles` initializer for the local non-executing MT5 bridge folder and 64-hex `bridge.key` (never prints secrets or enables execution). |
 | `scripts/lab-status.ps1` | Read-only status of managed PIDs and full JSON output of `engine.cli v18-status`. |
 | `scripts/start-observation.ps1` | Read-only MT5 market observation diagnostics (zero broker orders). |
 | `scripts/stop-lab.ps1` | Graceful shutdown: flushes durable checkpoints, revokes active demo grants, stops managed local processes cleanly. |
