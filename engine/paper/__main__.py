@@ -52,13 +52,35 @@ def main():
     )
     cli.add_argument("--root", required=True, type=Path)
     cli.add_argument("--session")
+    cli.add_argument("--terminal-path", type=Path)
     cli.add_argument("--trade", type=int)
+    cli.add_argument(
+        "--variant",
+        choices=[
+            "atr",
+            "entry",
+            "long_only",
+            "short_only",
+            "target",
+            "time",
+            "spread",
+            "regime",
+            "execution",
+        ],
+        default="atr",
+    )
     cli.add_argument("--approve")
     cli.add_argument("--cores", type=int, default=1)
     cli.add_argument("--memory", type=int, default=2048)
     args = cli.parse_args()
     if not args.root.is_dir() or not args.root.is_absolute():
         cli.error("Mounted absolute data root required")
+    if args.terminal_path and (
+        not args.terminal_path.is_absolute()
+        or args.terminal_path.name.lower() != "terminal64.exe"
+        or not args.terminal_path.is_file()
+    ):
+        cli.error("Expected an installed terminal64.exe")
     if args.command == "review":
         constrain(args.cores, args.memory)
     from agents.budget_ledger import SharedBudgetLedger
@@ -71,7 +93,9 @@ def main():
     if args.command == "review":
         from .research import investigate
 
-        return investigate(storage, args.session, args.trade, args.approve)
+        return investigate(
+            storage, args.session, args.trade, args.approve, args.variant
+        )
     if args.command in ("report", "stop"):
         db = connect(args.root)
         try:
@@ -94,7 +118,12 @@ def main():
                 unresolved=budget.get("unresolved_requests_count"),
             )
         if args.command == "probe":
-            result = observe(args.root)
+            result = observe(
+                args.root,
+                terminal_path=str(args.terminal_path) if args.terminal_path else None,
+            )
+            if "tick_history" in result:
+                result["tick_history"]["rows"] = len(result["tick_history"]["rows"])
             result["frames"] = {k: len(v) for k, v in result["frames"].items()}
             if "quarantined_frames" in result:
                 result["quarantined_frames"] = {
@@ -104,12 +133,26 @@ def main():
         from .risk import Policy
 
         session = Session.start(db, Policy(entries=0, risk=0), approval=args.approve)
+        print(
+            json.dumps({"id": session.id, "freeze_ms": session.s["freeze"]}), flush=True
+        )
         try:
-            observe(args.root, session)
+            observe(
+                args.root,
+                session,
+                terminal_path=str(args.terminal_path) if args.terminal_path else None,
+            )
         finally:
             if not session.s["halt"]:
                 session.record("shutdown")
-        return session.report()
+        report = session.report()
+        folder = args.root / "reports"
+        folder.mkdir(exist_ok=True)
+        with (folder / f"observation-{session.id}.json").open(
+            "x", encoding="utf8"
+        ) as output:
+            json.dump(report, output, indent=2, allow_nan=False)
+        return report
 
 
 if __name__ == "__main__":

@@ -250,6 +250,8 @@ def limits(s, policy):
     s["available"] = max(
         0, min(eq * policy.aggregate / 100, *margins.values()) - reserved
     )
+    if policy.risk == 0 or policy.version == "observe-v1" or s["halt"]:
+        s["available"] = 0.0
     if reserved > eq * policy.aggregate / 100 + 1e-8:
         halt(s, "aggregate")
 

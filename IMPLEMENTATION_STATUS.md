@@ -1,5 +1,9 @@
 # Implementation status
 
+## V1.7.1
+
+The read-only observer records source and receipt clocks, quarantines unresolved observations, tracks sampling reliability and produces a local report. Exact training preparation and a five-agent mock event workflow are available offline. The USD 10,000 entry draft is blocked pending verified timestamps, fees, evidence and approval. The current release adds 33 Python tests to the previous baseline. See [observation and research](docs/V1_7_1_OBSERVATION_AND_RESEARCH.md).
+
 ## V1.6.2 and V1.7 experimental preview
 
 **Offline verified. Live entries disabled. Observation and inference require separate approvals.**

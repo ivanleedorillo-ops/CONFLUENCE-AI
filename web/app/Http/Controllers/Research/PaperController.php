@@ -19,9 +19,22 @@ final class PaperController
 
     public function status(Request $request): JsonResponse
     {
-        $file = config('confluence.data_root').'/forward/market.json';
+        $root = config('confluence.data_root');
+        $file = $root.'/forward/market.json';
         $result = ['market' => is_file($file) ? json_decode(file_get_contents($file), true, 32, JSON_THROW_ON_ERROR) : null,
             'sessions' => [], 'account' => null, 'curve' => [], 'trades' => []];
+        $audits = glob($root.'/experiments/training_plans/audit-*.json') ?: [];
+        if ($audits) {
+            usort($audits, fn ($a, $b) => filemtime($b) <=> filemtime($a));
+            $audit = json_decode(file_get_contents($audits[0]), true, 32, JSON_THROW_ON_ERROR);
+            $result['treatment'] = array_map(fn ($task) => $task['count'], $audit['treatment']);
+            $result['candidate'] = $audit['candidate_status'];
+        }
+        $result['worker'] = 'unavailable';
+        $worker = $root.'/checkpoints/worker_state.json';
+        if (is_file($worker)) {
+            $result['worker'] = json_decode(file_get_contents($worker), true)['status'] ?? 'unavailable';
+        }
         $db = $this->database();
         if ($db) {
             $db->exec('PRAGMA query_only=ON');
@@ -35,6 +48,17 @@ final class PaperController
                 $raw = $state->fetchColumn();
                 abort_unless($raw, 404);
                 $result['account'] = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
+                if (($result['account']['source'] ?? '') === 'mt5-observation') {
+                    $last = $db->prepare("SELECT receipt FROM events WHERE session=?
+                        AND json_type(receipt,'$.quote')='object' ORDER BY revision DESC LIMIT 1");
+                    $last->execute([$id]);
+                    $receipt = json_decode($last->fetchColumn() ?: 'null', true);
+                    $result['last_sample'] = $receipt ? [
+                        ...$receipt['quote'], 'received' => $receipt['received'],
+                        'age_ms' => $receipt['received'] - $receipt['quote']['ms'],
+                        'clock' => $receipt['context']['clock'] ?? null,
+                    ] : null;
+                }
                 $trades = $db->prepare('SELECT body FROM trades WHERE session=? ORDER BY trade DESC LIMIT 100');
                 $trades->execute([$id]);
                 $result['trades'] = array_map(fn ($row) => json_decode($row, true, 32, JSON_THROW_ON_ERROR), $trades->fetchAll(PDO::FETCH_COLUMN));

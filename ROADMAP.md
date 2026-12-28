@@ -23,6 +23,8 @@
 - V1.6.2 freezes matched training evidence and scores offline transcripts. The three proposed tasks currently have no eligible memory treatment.
 - V1.7 provides the local paper replay engine, observation-only adapter, loopback dashboard and recovery tooling. See [implementation status](IMPLEMENTATION_STATUS.md).
 
+- V1.7.1 provides clock diagnostics, read-only observation reports, scoped offline event review and an approval-bound training proposal. [V1.7.1 scope](docs/V1_7_1_OBSERVATION_AND_RESEARCH.md)
+
 ## Outstanding work
 
 1. Resolve clock quality, confirm modeled fees, establish a bounded and independently approved M15 evidence base and verify complete tick coverage.

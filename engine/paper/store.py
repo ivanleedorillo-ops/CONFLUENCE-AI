@@ -25,6 +25,9 @@ CREATE TRIGGER IF NOT EXISTS retain BEFORE DELETE ON trades BEGIN SELECT RAISE(A
 CREATE TRIGGER IF NOT EXISTS original BEFORE UPDATE ON trades BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TABLE IF NOT EXISTS reviews(session TEXT, trade INTEGER, PRIMARY KEY(session,trade));
 CREATE TABLE IF NOT EXISTS stops(session TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS event_reviews(
+ session TEXT, category TEXT, evidence TEXT, at_ms INTEGER, body TEXT,
+ PRIMARY KEY(session,category,evidence));
 """
 
 
@@ -124,8 +127,26 @@ class Session:
         return self._spec
 
     def record(
-        self, reason, quote=None, received=None, bars=(), review=None, context=None
+        self,
+        reason,
+        quote=None,
+        received=None,
+        bars=(),
+        review=None,
+        context=None,
+        mock_cycle=None,
     ):
+        if mock_cycle is not None:
+            from .events import review_signal
+
+            if (
+                review
+                or not quote
+                or received != quote.ms
+                or self.s["source"] != "replay"
+            ):
+                raise ValueError("Mock cycles require a replay quote")
+            review = review_signal(self, quote, bars, *mock_cycle)
         try:
             with self.db:
                 self.db.execute("begin immediate")
@@ -141,6 +162,14 @@ class Session:
                 ).fetchone():
                     halt(s, "emergency")
                 receipt = dict(reason=reason, received=received, context=context)
+                observation = s["source"] == "mt5-observation"
+                if observation and not quote:
+                    from .observation import resources
+
+                    receipt.update(
+                        ended_ms=time.time_ns() // 1000000, resources=resources()
+                    )
+                    s["ended_ms"] = receipt["ended_ms"]
                 s["observations"] = s.get("observations", 0) + int(quote is not None)
                 if received is not None:
                     s["last_received"] = received
@@ -155,22 +184,39 @@ class Session:
                         bars=bars,
                         review=review.model_dump() if review else None,
                     )
-                    if (
-                        s["source"] == "mt5-observation"
-                        and context
-                        and {
+                    if observation and (
+                        received is None
+                        or quote.ms <= s["freeze"]
+                        or received <= s["freeze"]
+                        or not 0 <= received - quote.ms <= self.policy.max_age * 1000
+                        or not 0 < quote.ask - quote.bid <= self.policy.max_spread
+                        or (
+                            context
+                            and context.get("clock")
+                            and not context["clock"]["normalized_utc"]
+                        )
+                        or s["halt"]
+                        or (s["last"] and quote.ms <= s["last"]["ms"])
+                        or {
                             "stale_or_clock_skew",
                             "quarantined_clock",
                             "out_of_order",
                             "duplicate",
+                            "abnormal_spread",
+                            "poll_gap",
                         }
-                        & set(context["flags"])
+                        & set((context or {}).get("flags", []))
                     ):
                         receipt["quarantined"] = True
                     else:
                         closed = advance(
                             s, self.policy, self.spec, quote, received, bars, review
                         )
+                    if observation:
+                        s["quarantined"] = s.get("quarantined", 0) + int(
+                            receipt.get("quarantined", False)
+                        )
+                        s["elapsed_ns"] = (context or {}).get("elapsed_ns")
                 else:
                     interrupt(s, reason)
                 receipt.update(
@@ -202,6 +248,10 @@ class Session:
 
     def report(self):
         s = self.s
+        if s["source"] == "mt5-observation":
+            from .observation import summarize
+
+            return summarize(self)
         trades = [
             json.loads(r[0])
             for r in self.db.execute(

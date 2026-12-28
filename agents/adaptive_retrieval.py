@@ -213,6 +213,11 @@ class AdaptiveResearchMemoryEngine:
                     excluded_counts["tail_overlap"] += 1
                     continue
             if exclude_after_evidence_utc is not None:
+                if entry.evidence.get("historical_decision_available") is False:
+                    available = datetime.fromisoformat(entry.evidence_availability_utc or entry.created_at_utc)
+                    if available >= exclude_after_evidence_utc:
+                        excluded_counts["temporal_barrier"] += 1
+                        continue
                 if ev_end is None or ev_end >= exclude_after_evidence_utc:
                     excluded_counts["temporal_barrier"] += 1
                     continue

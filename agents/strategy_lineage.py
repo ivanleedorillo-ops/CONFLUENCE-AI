@@ -38,6 +38,7 @@ MutationType = Literal[
     "causal_regime_filter",
     "position_sizing_adjustment",
     "strategy_family_change",
+    "execution_cost_sensitivity",
 ]
 
 ALL_MUTATION_TYPES: tuple[MutationType, ...] = (
@@ -49,6 +50,7 @@ ALL_MUTATION_TYPES: tuple[MutationType, ...] = (
     "causal_regime_filter",
     "position_sizing_adjustment",
     "strategy_family_change",
+    "execution_cost_sensitivity",
 )
 
 

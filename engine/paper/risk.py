@@ -74,6 +74,10 @@ class Policy(Frozen):
     ai_required: bool = False
     interval: int = Field(default=300, ge=60)
 
+    @classmethod
+    def entry_proposal(cls, balance=10000, risk=0.5):
+        return cls(version="ma20-60-v1", balance=balance, risk=risk)
+
     @model_validator(mode="after")
     def ordinary(self):
         if not self.stress and max(self.risk, self.aggregate) > 1:
@@ -91,6 +95,10 @@ def volume(budget, loss, spec):
 
 
 def plan(policy, spec, equity, available, side, bid, ask, features):
+    if not isinstance(spec, Contract):
+        raise ValueError("UNVERIFIED_SPECIFICATIONS")
+    if equity <= 0 or policy.risk == 0 or available <= 0:
+        raise ValueError("NO_TRADE_INSUFFICIENT_RISK_BUDGET")
     if (
         not all(isfinite(x) for x in (equity, available, bid, ask))
         or policy.currency != spec.currency
@@ -103,7 +111,7 @@ def plan(policy, spec, equity, available, side, bid, ask, features):
     entry = (ask if side == 1 else bid) + side * spec.slip
     distance = policy.distance
     if policy.stop == "atr":
-        distance *= features["atr"]
+        distance *= features.get("atr", 0)
     if policy.stop == "structure":
         distance = side * (entry - features["low" if side == 1 else "high"])
     stop = entry - side * distance

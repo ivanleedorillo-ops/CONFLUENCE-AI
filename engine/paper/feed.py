@@ -2,6 +2,7 @@
 
 import json
 import math
+import shutil
 import time
 import uuid
 from datetime import UTC, datetime
@@ -13,6 +14,25 @@ from .account import Quote
 from .risk import Contract
 
 FRAMES = {"M1": 60, "M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
+MAX_SESSION_BYTES = 256 * 1024**2
+
+
+def clock_evidence(source_ms, received_ms, monotonic_ns, latency_ns):
+    """A raw epoch has a UTC rendering even when the source clock is unverified."""
+    lead = source_ms - received_ms
+    return dict(
+        policy="mt5-utc-v1",
+        source_epoch_ms=source_ms,
+        source_utc_candidate=utc(source_ms),
+        received_utc=utc(received_ms),
+        monotonic_ns=monotonic_ns,
+        poll_latency_ns=latency_ns,
+        lead_ms=lead,
+        normalized_utc=None,
+        method="unverified_identity",
+        evidence="MT5 epoch versus local receipt",
+        uncertainty_ms=None,
+    )
 
 
 def utc(ms):
@@ -90,9 +110,9 @@ def completed(adapter, symbol, asof):
         code = getattr(adapter._mt5, "TIMEFRAME_" + tf)
         data = adapter._call("copy_rates_from_pos", symbol, code, 1, 80)
         rows = frames[tf] = []
-        for r in () if data is None else data:
+        for r in () if data is None else data[:80]:
             ms = int(r["time"]) * 1000
-            if ms + seconds * 1000 > asof:
+            if ms <= 0 or ms + seconds * 1000 > asof:
                 warnings.append(tf + "_future")
                 continue
             if rows and ms - rows[-1]["ms"] != seconds * 1000:
@@ -111,7 +131,14 @@ def completed(adapter, symbol, asof):
             ):
                 warnings.append(tf + "_invalid")
                 continue
-            rows.append(dict(ms=ms, **bar))
+            rows.append(
+                dict(
+                    ms=ms,
+                    source_epoch_s=ms // 1000,
+                    close_ms=ms + seconds * 1000,
+                    **bar,
+                )
+            )
         if not rows or asof - rows[-1]["ms"] >= seconds * 2000:
             warnings.append(tf + "_missing_or_stale")
     return frames, sorted(set(warnings))
@@ -125,7 +152,37 @@ def publish(root, result):
     temp.replace(folder / "market.json")
 
 
-def observe(root, session=None, adapter=None):
+def tick_history(adapter, name, source_ms):
+    """Diagnostic only. Query a bounded window in the terminal's own epoch space."""
+    start = datetime.fromtimestamp((source_ms - 3000) / 1000, UTC)
+    data = adapter._call(
+        "copy_ticks_from", name, start, 256, adapter._mt5.COPY_TICKS_ALL
+    )
+    received = now()
+    receipt_ns = time.monotonic_ns()
+    if data is None:
+        return {"status": "unavailable", "rows": []}
+    rows = [
+        dict(
+            epoch_s=int(row["time"]),
+            epoch_ms=int(row["time_msc"]),
+            bid=float(row["bid"]),
+            ask=float(row["ask"]),
+            flags=int(row["flags"]),
+        )
+        for row in data
+    ]
+    return dict(
+        status="diagnostic_only",
+        received_utc=utc(received),
+        monotonic_ns=receipt_ns,
+        anchor_ms=source_ms,
+        limit_reached=len(rows) == 256,
+        rows=rows,
+    )
+
+
+def observe(root, session=None, adapter=None, terminal_path=None):
     """One diagnostic sample, or a separately authorized observation loop."""
     if session is not None and session.s["source"] != "mt5-observation":
         raise PermissionError("A terminal cannot feed a replay account")
@@ -136,15 +193,40 @@ def observe(root, session=None, adapter=None):
         warnings=[],
         frames={},
         samples=[],
+        connected=False,
     )
+    start_ns = time.monotonic_ns()
+    deadline = start_ns + (session.policy.duration if session else 60) * 10**9
+    next_poll = start_ns
+    bytes_written = 0
     try:
-        with adapter.read_only_session():
+        with adapter.read_only_session(terminal_path):
             name = discover(adapter)
             result["spec"] = specifications(adapter, name)
             previous = None
             last_bar_poll = 0
             count = 0
+            last_change_ns = start_ns
             while True:
+                poll_ns = time.monotonic_ns()
+                if session:
+                    if (
+                        poll_ns >= deadline
+                        or now() >= session.s["freeze"] + session.policy.duration * 1000
+                    ):
+                        session.record("duration")
+                        break
+                    if session.db.execute(
+                        "select 1 from stops where session=?", (session.id,)
+                    ).fetchone():
+                        session.record("emergency")
+                        break
+                    if (
+                        bytes_written >= MAX_SESSION_BYTES
+                        or shutil.disk_usage(root).free < 128 * 1024**2
+                    ):
+                        session.record("storage_limit")
+                        break
                 try:
                     q = tick(adapter, name)
                 except ConnectionError:
@@ -153,28 +235,52 @@ def observe(root, session=None, adapter=None):
                     session.record("disconnected")
                     break
                 received = now()
+                received_ns = time.monotonic_ns()
+                clock = clock_evidence(
+                    q.ms, received, received_ns, received_ns - poll_ns
+                )
                 flags = []
+                if (
+                    result["samples"]
+                    and received_ns - result["samples"][-1]["clock"]["monotonic_ns"]
+                    > 2_000_000_000
+                ):
+                    flags.append("poll_gap")
                 if previous and q.ms <= previous.ms:
                     flags.append("duplicate" if q == previous else "out_of_order")
+                    if q == previous and received_ns - last_change_ns > 10_000_000_000:
+                        flags.append("no_new_quotes")
                 if not 0 <= received - q.ms <= 10000:
                     flags.append("stale_or_clock_skew")
+                    flags.append(
+                        "future_timestamp" if received < q.ms else "stale_timestamp"
+                    )
                 if not 0 < q.ask - q.bid <= 0.50:
                     flags.append("abnormal_spread")
                 if previous is None or q.ms > previous.ms:
                     previous = q
-                refresh = received // 60000 != last_bar_poll
+                    last_change_ns = received_ns
+                refresh = received_ns // 60_000_000_000 != last_bar_poll
                 if refresh:
                     result["frames"], result["bar_warnings"] = completed(
                         adapter, name, q.ms
                     )
                     # Retain position-1 source bars separately when terminal timestamps
                     # disagree with UTC. Never silently subtract a broker offset.
-                    if "stale_or_clock_skew" in flags:
+                    if session and not clock["normalized_utc"]:
+                        flags.append("unverified_clock")
+                    if "stale_or_clock_skew" in flags or "unverified_clock" in flags:
                         result["quarantined_frames"] = result["frames"]
                         result["frames"] = {key: [] for key in FRAMES}
                     else:
                         result.pop("quarantined_frames", None)
-                    last_bar_poll = received // 60000
+                    last_bar_poll = received_ns // 60_000_000_000
+                if (
+                    "stale_or_clock_skew" in flags
+                    and "quarantined_frames" not in result
+                ):
+                    result["quarantined_frames"] = result["frames"]
+                    result["frames"] = {key: [] for key in FRAMES}
                 result["samples"] = (
                     result["samples"]
                     + [
@@ -183,6 +289,7 @@ def observe(root, session=None, adapter=None):
                             received=received,
                             utc=utc(q.ms),
                             age_ms=received - q.ms,
+                            clock=clock,
                             flags=flags,
                         )
                     ]
@@ -191,6 +298,7 @@ def observe(root, session=None, adapter=None):
                     len({x["ms"] for x in result["samples"] if not x["flags"]}) >= 2
                 )
                 result.update(
+                    connected=True,
                     received=received,
                     warnings=sorted(
                         set(
@@ -208,6 +316,7 @@ def observe(root, session=None, adapter=None):
                     else "unverified",
                 )
                 if session:
+                    result["session"] = session.id
                     bars = [
                         b
                         for b in result["frames"]["M15"]
@@ -219,6 +328,9 @@ def observe(root, session=None, adapter=None):
                         received,
                         bars,
                         context=dict(
+                            clock=clock,
+                            elapsed_ns=received_ns - start_ns,
+                            quote_flags=flags,
                             spec=result["spec"],
                             flags=result["warnings"],
                             frames=result["frames"] if refresh else {},
@@ -227,6 +339,10 @@ def observe(root, session=None, adapter=None):
                             else {},
                         ),
                     )
+                    bytes_written += session.db.execute(
+                        "select length(receipt) from events where session=? and revision=?",
+                        (session.id, session.rev),
+                    ).fetchone()[0]
                     if (
                         received - session.s["freeze"] >= session.policy.duration * 1000
                         and not session.s["halt"]
@@ -236,23 +352,40 @@ def observe(root, session=None, adapter=None):
                         break
                 count += 1
                 if not session and count >= 6:
+                    if hasattr(adapter._mt5, "COPY_TICKS_ALL"):
+                        result["tick_history"] = tick_history(adapter, name, q.ms)
                     break
                 publish(root, result)
-                time.sleep(1)
+                next_poll += 1_000_000_000
+                if time.monotonic_ns() > next_poll:
+                    next_poll = time.monotonic_ns() + 1_000_000_000
+                time.sleep(
+                    max(0, (min(next_poll, deadline) - time.monotonic_ns()) / 1e9)
+                )
     except (
         ConnectionError,
         RuntimeError,
         ValueError,
         AttributeError,
+        OSError,
         KeyboardInterrupt,
     ) as exc:
         result.update(
             status="unavailable", warnings=[type(exc).__name__], received=now()
         )
         if session:
-            session.record("feed_interrupted")
+            session.record(
+                "storage_failure" if isinstance(exc, OSError) else "feed_interrupted",
+                context={"flags": [type(exc).__name__]},
+            )
     result["ended"] = now()
+    result["connected"] = False
+    if session:
+        result["status"] = session.s["halt"]
+        result["elapsed_ns"] = time.monotonic_ns() - start_ns
     publish(root, result)
+    if session:
+        return result
     history = Path(root) / "forward" / ("probe-" + uuid.uuid4().hex + ".json")
     with history.open("x", encoding="utf8") as f:
         json.dump(result, f, allow_nan=False)

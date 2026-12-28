@@ -11,7 +11,9 @@ Run commands at the project root using the project virtual environment. The exam
 2. With the intended terminal already connected, a separately authorized read-only diagnostic is `python -m engine.paper probe --root E:\CONFLUENCE-DATA`. It samples six quotes about a second apart and disconnects. Inspect symbol, prices, terminal and receipt times, completed bars, gaps, spread and specification consistency. Verify timestamps independently before treating data as current. Resolve any UTC disagreement without guessing a broker offset.
 3. Freeze the proposal below only with explicit session approval. The approval does not cover NVIDIA, a historical investigation, protected partitions, startup or strategy changes.
 
-## Pending observation preset
+## Observation preset
+
+V1.7.1 supports an explicit installed terminal path via `--terminal-path "C:\Program Files\MetaTrader 5\terminal64.exe"`. The diagnostic also attempts a bounded tick-history query. For an authorized observation the local report is written to `reports/observation-<session-id>.json`. An interrupted session requires separate approval for another launch. See [observation and research](V1_7_1_OBSERVATION_AND_RESEARCH.md).
 
 | Field | Value |
 |---|---|
@@ -25,7 +27,7 @@ Run commands at the project root using the project virtual environment. The exam
 | AI and outcomes | AI off, zero requests, cash benchmark, receipt counts and quality warnings, no independent evaluation |
 | End | Four hours, emergency stop, terminal disconnect or process interruption |
 
-The dormant replay alternative uses MA 20/60, ATR(14) × 2.5, gross 2R, no trailing or partial, 0.50% per trade, ordinary ceiling 1%, maximum five entries. It lacks validated M15 evidence and verified session fees. It cannot be activated against MT5.
+The USD 10,000 dormant replay alternative uses MA 20/60, ATR(14) × 2.5, gross 2R, no trailing or partial, 0.50% per trade, ordinary ceiling 1%, maximum five entries. It lacks validated M15 evidence and verified session fees. It cannot be activated against MT5.
 
 ## Only after separate approval
 

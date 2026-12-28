@@ -4,6 +4,12 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## V1.7.1 experimental preview
+
+- Added explicit terminal selection, source and receipt-clock evidence, bounded tick diagnostics, quarantine reporting and session-level reliability metrics.
+- Added a USD 10,000 draft account, training-only preparation, nine candidate variants and a five-agent synthetic event gate.
+- Restricted real inference dispatch to the fingerprint-bound worker path. Updated Paper Terminal states and local evidence views.
+
 ## V1.7 and V1.6.2 experimental previews, 2026-12-28
 
 - Added offline matched training scores, immutable selection and a paired exploratory endpoint. All three proposed tasks were memory-empty.

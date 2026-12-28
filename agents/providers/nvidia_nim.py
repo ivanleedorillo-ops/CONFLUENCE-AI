@@ -758,10 +758,66 @@ class NvidiaNimProvider:
             "errors": errors,
         }
 
+    def _mock_transport(self) -> bool:
+        # Existing offline fixtures inject a client with a mock transport for every URL.
+        client = self._client
+        return (
+            type(client) is httpx.Client
+            and type(client._transport) is httpx.MockTransport
+            and all(value is None or type(value) is httpx.MockTransport
+                    for value in client._mounts.values())
+        )
+
+    def _require_scoped_dispatch(self, model: str, tokens: int = 1) -> None:
+        if self._mock_transport():
+            return
+        if (self._client is not None or not self.config.enabled or not self.config.allow_external_transmission
+                or not self._grant_store or not self._grant_id or not self._budget_ledger
+                or not self._grant_job_id or self._budget_job_id != self._grant_job_id
+                or not self._grant_config_fingerprint or not self._grant_dataset_sha256
+                or self._grant_store.storage.root != self._budget_ledger.storage.root
+                or self._budget_source != "background_worker"):
+            raise ExternalGrantError("External dispatch requires a scoped worker grant and reservation")
+        grant = self._grant_store.validate_grant(
+            grant_id=self._grant_id, job_id=self._grant_job_id, model=model,
+            dataset_sha256=self._grant_dataset_sha256, config_fingerprint=self._grant_config_fingerprint,
+            require_remaining_tokens=tokens,
+        )
+        snapshot = self._budget_ledger.snapshot()
+        if (not grant.ever_started or grant.max_requests > 5 or grant.max_tokens > 12000
+                or not snapshot["healthy"] or snapshot["emergency_stop"]
+                or snapshot["active_reservations_count"] != 1
+                or snapshot["policy"]["max_concurrent_experiments"] != 1
+                or snapshot["policy"]["daily_token_limit"] > 60000
+                or snapshot["policy"]["daily_api_request_limit"] > 50
+                or snapshot["policy"]["automatic_external_retries"] != 0
+                or snapshot["global_concurrency"]["active_executions"][0]["source"] != "background_worker"
+                or snapshot["global_concurrency"]["active_executions"][0]["job_id"] != self._grant_job_id):
+            raise ExternalGrantError("Inactive grant or mismatched reservation")
+        from agents.worker import BackgroundResearchWorker, _job_config_dict
+        from agents.external_grants import compute_job_config_fingerprint
+        worker = BackgroundResearchWorker(self._grant_store.storage)
+        matches = [job for job in worker.load_queue() if job.job_id == self._grant_job_id]
+        if len(matches) != 1:
+            raise ExternalGrantError("Expected exactly one running job")
+        job = matches[0]
+        if (job.status != "running" or job.grant_id != grant.grant_id or job.unlock_final_holdout
+                or job.requested_provider != "nvidia_nim" or job.config_fingerprint != grant.config_fingerprint
+                or compute_job_config_fingerprint(_job_config_dict(job)) != grant.config_fingerprint
+                or job.dataset_sha256 != grant.authorized_dataset_sha256
+                or job.evaluation_manifest_fingerprint != grant.authorized_evaluation_manifest_fingerprint
+                or job.eligible_subset_fingerprint != grant.authorized_eligible_subset_fingerprint
+                or job.end_utc != grant.authorized_end_utc
+                or self.config.reasoning_mode != job.reasoning_mode
+                or self.config.max_requests_per_cycle > job.max_requests
+                or self.config.token_budget_per_cycle > job.token_budget):
+            raise ExternalGrantError("Running job differs from the scoped grant")
+
     def is_available(self) -> bool:
         return bool(
             self.config.enabled
             and self.config.allow_external_transmission
+            and (self._mock_transport() or bool(self._grant_store and self._grant_id and self._budget_ledger))
             and self.has_api_key()
             and self.validate_model_name()[0]
         )
@@ -996,6 +1052,7 @@ class NvidiaNimProvider:
         agent_role: str | None = None,
         round_number: int = 1,
     ) -> tuple[str, NimUsageRecord]:
+        self._require_scoped_dispatch(model)
         api_key = self._api_key()
         if api_key is None:
             raise RuntimeError("NVIDIA_NIM_API_KEY is not configured.")
@@ -1070,6 +1127,8 @@ class NvidiaNimProvider:
         last_http_status: int | None = None
         last_latency_ms: float | None = None
         attempts = max(1, max_attempts_override if max_attempts_override is not None else self.config.max_retries)
+        if not self._mock_transport():
+            attempts = 1
 
         try:
             for attempt in range(attempts):
@@ -1086,6 +1145,7 @@ class NvidiaNimProvider:
                     )
 
                 request_id = f"req-{uuid.uuid4().hex[:12]}"
+                self._require_scoped_dispatch(model, reserved_total)
                 ledger_request_open = False
                 if self._budget_ledger is not None:
                     self._budget_ledger.begin_external_request(
@@ -1551,6 +1611,9 @@ class NvidiaNimProvider:
         assert api_key is not None
         base = self._normalized_base_url()
         parsed = urlparse(base)
+        if not self._mock_transport():
+            return {"ok": False, "status": "grant_required", "models": [],
+                    "message": "Model discovery has no authorized worker scope."}
         url = f"{base}/models"
         headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
 
@@ -1699,6 +1762,8 @@ class NvidiaNimProvider:
             }
 
         try:
+            if not self._mock_transport():
+                raise ExternalGrantError("Connection checks have no authorized worker scope")
             raw_content, rec = self._post_chat_completion(
                 system_prompt=None,
                 user_prompt="Reply with exactly: CONFLUENCE ONLINE",

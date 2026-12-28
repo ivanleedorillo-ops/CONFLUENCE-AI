@@ -851,19 +851,20 @@ export function ExperimentationLab({
                             <label className="flex items-center gap-2 text-xs text-slate-300">
                                 <input
                                     type="checkbox"
+                                    disabled
                                     checked={approvePing}
                                     onChange={(e) => setApprovePing(e.target.checked)}
                                     className="rounded border-slate-600 bg-slate-950"
                                 />
-                                Authorize one minimal harmless NVIDIA ping request
+                                External requests require a scoped worker grant
                             </label>
                             <button
                                 type="button"
-                                disabled={testingConn}
+                                disabled
                                 onClick={handleTestNvidiaConnection}
                                 className="rounded-lg border border-cyan-700 bg-cyan-950 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-900 disabled:opacity-50"
                             >
-                                {testingConn ? 'Testing NVIDIA Connection...' : 'Test NVIDIA Connection'}
+                                {testingConn ? 'Checking provider settings...' : 'Unscoped connection test disabled'}
                             </button>
                         </div>
                     </div>
@@ -995,7 +996,7 @@ export function ExperimentationLab({
                                         className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
                                     >
                                         <option value="local_deterministic">Local Deterministic</option>
-                                        <option value="nvidia_nim">NVIDIA NIM (Opt-In)</option>
+                                        <option value="nvidia_nim" disabled>NVIDIA NIM (scoped worker only)</option>
                                     </select>
                                 </div>
                                 <div>

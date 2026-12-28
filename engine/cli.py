@@ -408,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(res, exit_code=0)
 
     if args.command == "run-research-cycle":
+        if args.provider == "nvidia_nim":
+            return _emit({"ok": False, "error": "External research requires a scoped worker grant."}, exit_code=1)
         pinned_params: dict[str, Any] | None = None
         if args.pin_params_b64 is not None:
             try:

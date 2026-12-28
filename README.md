@@ -8,12 +8,12 @@
 
 **Founder & Maintainer:** Ivan Lee Dorillo  
 **License:** Apache License 2.0  
-**Release classification** V1.7 local paper laboratory preview and V1.6.2 offline comparison infrastructure
+**Release classification** V1.7.1 local observation and offline research preview
 
 **INTERNAL PAPER TRADING ONLY**
 **REAL AND DEMO BROKER ORDERS DISABLED**
 
-Start with the [implementation status](IMPLEMENTATION_STATUS.md) and [operator runbook](docs/SESSION_OPERATOR_RUNBOOK.md). The Paper Terminal supports a separately confirmed observation session. Entry strategies are restricted to offline replay. No external pilot, live entry session or startup task is enabled by this preview. See the [frozen learning protocol](docs/V1_6_2_LEARNING_EFFECTIVENESS_PLAN.md) before interpreting a comparison.
+See [V1.7.1 observation and research](docs/V1_7_1_OBSERVATION_AND_RESEARCH.md) for clock diagnostics, grant requirements and training preparation. Start with the [implementation status](IMPLEMENTATION_STATUS.md) and [operator runbook](docs/SESSION_OPERATOR_RUNBOOK.md). The Paper Terminal supports a separately confirmed observation session. Entry strategies are restricted to offline replay. No external pilot, live entry session or startup task is enabled by this preview. See the [frozen learning protocol](docs/V1_6_2_LEARNING_EFFECTIVENESS_PLAN.md) before interpreting a comparison.
 
 > **Non-Negotiable Safety Restriction:** CONFLUENCE AI is an open-source, local-first quantitative market research and deterministic simulation platform. **Real-money order execution, demo-account trading, automated broker deployment, and autonomous source-code self-modification are permanently prohibited.** MetaTrader 5 integration is strictly read-only. Past simulated results never guarantee future returns.
 

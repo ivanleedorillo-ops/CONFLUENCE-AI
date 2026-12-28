@@ -29,6 +29,7 @@ APPROVED_READ_ONLY_MT5_CALLS: frozenset[str] = frozenset(
         "symbol_select",
         "copy_rates_range",
         "copy_rates_from_pos",
+        "copy_ticks_from",
         "last_error",
     }
 )
@@ -208,9 +209,10 @@ class MT5ReadOnlyAdapter:
             self._call("shutdown")
 
     @contextmanager
-    def read_only_session(self) -> Iterator["MT5ReadOnlyAdapter"]:
+    def read_only_session(self, path: str | None = None) -> Iterator["MT5ReadOnlyAdapter"]:
         """Open a single read-only MT5 terminal session and guarantee shutdown on exit."""
-        if not self._call("initialize"):
+        connected = self._call("initialize", path, timeout=10000) if path else self._call("initialize")
+        if not connected:
             err = self._call("last_error")
             raise MT5ReadOnlyError(f"Failed to initialize MT5 terminal: {err}")
         try:

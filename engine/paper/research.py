@@ -9,7 +9,10 @@ from datetime import UTC, datetime
 
 from agents.adaptive_retrieval import AdaptiveResearchMemoryEngine
 from agents.hypothesis_ledger import HypothesisLedgerStore
-from agents.matched import CUTOFF, digest, partitions, seal
+from agents.matched import CUTOFF, digest, seal
+from agents.training_plan import training_data
+from agents.multiple_testing import TrialRegistryStore
+from .candidates import PROPOSALS, configure, variations
 from agents.process_lock import WorkerLockManager
 from agents.strategy_lineage import StrategyLineageRegistry
 from backtesting.models import BacktestConfig, CostModel, RiskConfig
@@ -20,7 +23,20 @@ from engine.data.protocol import PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE
 from .store import Session, connect
 
 
-def prepare(storage, sid, trade_id):
+def partitions(storage, task):
+    train, details = training_data(storage, task)
+    return (
+        train,
+        None,
+        {
+            "source_dataset_sha256": details["sha256"],
+            "training_partition": details["parts"]["training"],
+            "training_hash": details["training_hash"],
+        },
+    )
+
+
+def prepare(storage, sid, trade_id, variant="atr"):
     db = connect(storage.root)
     try:
         session = Session(db, sid)
@@ -33,7 +49,7 @@ def prepare(storage, sid, trade_id):
             not session.s["halt"]
             or session.s["positions"]
             or trade["quality"] != "observed"
-            or trade["reason"] != "stop"
+            or (variant == "atr" and trade["reason"] != "stop")
             or session.policy.stop != "atr"
             or session.policy.distance != 2.5
         ):
@@ -52,6 +68,8 @@ def prepare(storage, sid, trade_id):
         datetime.fromisoformat(manifest["training_partition"]["end_utc"]),
         datetime.fromtimestamp(trade["evidence"]["ms"] / 1000, UTC),
     )
+    if boundary < datetime.fromisoformat(manifest["training_partition"]["end_utc"]):
+        raise ValueError("Training window extends beyond the original decision")
     memory = AdaptiveResearchMemoryEngine(storage).retrieve_adaptive_findings(
         symbol="XAUUSD", timeframe="M15", exclude_after_evidence_utc=boundary
     )
@@ -69,14 +87,33 @@ def prepare(storage, sid, trade_id):
         CostModel(slippage_points=5),
         RiskConfig(fixed_lots=0.02, stop_loss_atr_mult=2.5, take_profit_atr_mult=5),
     )
-    candidate = replace(
-        cfg,
-        risk_config=replace(
-            cfg.risk_config, stop_loss_atr_mult=3, take_profit_atr_mult=6
-        ),
-    )
+    (mutation,) = [
+        x
+        for x in PROPOSALS
+        if (x.category == variant and variant != "direction")
+        or (x.category == "direction" and x.value == variant)
+    ]
+    if mutation.category in {"time", "regime"}:
+        candidates = variations(
+            trade["version"], asdict(cfg), refs[0], manifest["source_dataset_sha256"]
+        )
+        item = next(row for row in candidates if row["change"]["category"] == variant)
+        item.update(session=sid, trade=trade_id, refs=refs)
+        item["id"] = digest(item)
+        seal(storage.root / "experiments" / "post_trade" / item["id"], "proposal", item)
+        return item
+    candidate = configure(cfg, mutation)
     data = manifest["source_dataset_sha256"]
-    key = digest([asdict(cfg), asdict(candidate), data, CUTOFF])
+    key = digest(
+        [
+            trade["version"],
+            asdict(cfg),
+            asdict(candidate),
+            data,
+            CUTOFF,
+            manifest.get("training_hash"),
+        ]
+    )
     plan = dict(
         parent=trade["version"],
         child="candidate-" + key[:16],
@@ -87,8 +124,15 @@ def prepare(storage, sid, trade_id):
         base=asdict(cfg),
         candidate=asdict(candidate),
         key=key,
-        mutation="ATR stop 2.5 to 3, retain 2R. Fixed-lot historical proxy only.",
-        criteria="Both samples >=30 trades. Require improved net, lower DD and improved stressed net.",
+        mutation=mutation.hypothesis,
+        variant=variant,
+        scope="training_only",
+        training_hash=manifest.get("training_hash"),
+        benchmark="passive_long",
+        risk="maximum_drawdown_pct",
+        max_evaluations=5,
+        promotion=False,
+        criteria=mutation.falsification,
     )
     token = digest(plan)
     plan["id"] = token
@@ -102,13 +146,12 @@ def prepare(storage, sid, trade_id):
             eligible_evidence_references=refs,
             parent_strategy_version=trade["version"],
             hypothesis_uuid="hyp-" + token[:16],
-            proposed_mechanism="A wider ATR stop may reduce whipsaw losses. "
-            + plan["mutation"],
+            proposed_mechanism=plan["mutation"],
             explicit_assumptions=[
                 "Single trade supplies no causal evidence",
                 "Training subset, fixed lots",
             ],
-            search_space_boundaries=dict(cutoff=CUTOFF, atr=[2.5, 3]),
+            search_space_boundaries=dict(cutoff=CUTOFF, mutation=mutation.model_dump()),
             primary_evaluation_metric="training_excess_net_vs_passive_long",
             falsification_criteria=plan["criteria"],
             evidence_availability_utc=boundary.isoformat(),
@@ -116,8 +159,15 @@ def prepare(storage, sid, trade_id):
         StrategyLineageRegistry(storage).record_edge(
             parent_strategy_id=trade["version"],
             child_strategy_id=plan["child"],
-            mutation_type="simulated_stop_loss_addition",
-            parameter_changes={"stop_loss_atr_mult": [2.5, 3]},
+            mutation_type={
+                "entry": "window_adjustment",
+                "direction": "directional_ablation",
+                "atr": "simulated_stop_loss_addition",
+                "target": "simulated_take_profit_addition",
+                "spread": "execution_cost_sensitivity",
+                "execution": "execution_cost_sensitivity",
+            }[mutation.category],
+            parameter_changes=mutation.model_dump(),
             motivating_evidence_refs=refs,
             experiment_id=token,
             canonical_experiment_fingerprint=key,
@@ -132,7 +182,7 @@ def prepare(storage, sid, trade_id):
     return plan
 
 
-def compare_training(train, base, candidate):
+def compare_training(train, base, candidate, variant="atr", account=lambda label: None):
     engine = DeterministicBacktester()
     benchmark = replace(
         base,
@@ -142,11 +192,14 @@ def compare_training(train, base, candidate):
             base.risk_config, stop_loss_atr_mult=None, take_profit_atr_mult=None
         ),
     )
+    account("passive_long")
     passive = engine.run(train, benchmark).metrics.net_profit
 
-    def score(cfg):
+    def score(cfg, label):
         time.sleep(0.05)
+        account(label)
         m = engine.run(train, cfg).metrics
+        account(label + "-stress")
         stress = run_cost_sensitivity(train, cfg, multipliers=(1.5,))[0]
         return dict(
             trades=m.trade_count,
@@ -156,7 +209,7 @@ def compare_training(train, base, candidate):
             stressed=stress["net_profit"],
         )
 
-    a, b = score(base), score(candidate)
+    a, b = score(base, "baseline"), score(candidate, "candidate")
     outcome = (
         "inconclusive"
         if min(a["trades"], b["trades"]) < 30
@@ -168,6 +221,8 @@ def compare_training(train, base, candidate):
             else "falsified"
         )
     )
+    if variant in {"spread", "execution"} and outcome != "inconclusive":
+        outcome = "supported_in_sample" if b["excess"] <= 0 else "falsified"
     return dict(
         baseline=a,
         candidate=b,
@@ -179,14 +234,14 @@ def compare_training(train, base, candidate):
     )
 
 
-def investigate(storage, sid, trade_id, approved=None):
+def investigate(storage, sid, trade_id, approved=None, variant="atr"):
     lock = WorkerLockManager(storage)
     owner = lock.acquire(worker_id="post-trade")
     try:
-        plan = prepare(storage, sid, trade_id)
+        plan = prepare(storage, sid, trade_id, variant)
         if approved is None:
             return plan
-        if approved != plan["id"]:
+        if plan.get("requires_extension") or approved != plan["id"]:
             raise PermissionError("Scope mismatch")
         directory = storage.root / "experiments" / "post_trade" / approved
         ledger = HypothesisLedgerStore(storage)
@@ -213,7 +268,25 @@ def investigate(storage, sid, trade_id, approved=None):
                 )
             )
 
-        result = compare_training(train, load(plan["base"]), load(plan["candidate"]))
+        if manifest.get("training_hash") != plan["training_hash"]:
+            raise ValueError("Historical training drift")
+
+        def account(label):
+            TrialRegistryStore(storage).record_event(
+                event_type="actual_strategy_evaluation",
+                symbol="XAUUSD",
+                timeframe="M15",
+                evaluation_protocol=PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE,
+                exclusive_cutoff_utc=CUTOFF,
+                experiment_id=approved,
+                dataset_sha256=plan["dataset"],
+                notes=label,
+                canonical_experiment_fingerprint=digest([plan["key"], label]),
+            )
+
+        result = compare_training(
+            train, load(plan["base"]), load(plan["candidate"]), variant, account
+        )
         seal(directory, "finding", dict(result, plan=plan))
         # Reviewed findings remain in a separate, ineligible evidence stream.
         # Never add a forward-derived hypothesis to the historical training corpus.
