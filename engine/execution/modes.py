@@ -30,6 +30,75 @@ class OperatingMode(str, Enum):
         return self is OperatingMode.MT5_DEMO
 
 
+class EngineALifecycleState(str, Enum):
+    """V1.9.3 explicit 11-state Engine A supervisor lifecycle mapped cleanly onto OperatingMode."""
+
+    STOPPED = "STOPPED"
+    STARTING = "STARTING"
+    OBSERVING = "OBSERVING"
+    FEED_QUARANTINED = "FEED_QUARANTINED"
+    AWAITING_AUTHORIZATION = "AWAITING_AUTHORIZATION"
+    DEMO_SESSION_ACTIVE = "DEMO_SESSION_ACTIVE"
+    POSITION_SUPERVISION = "POSITION_SUPERVISION"
+    MANUAL_OVERRIDE = "MANUAL_OVERRIDE"
+    EXECUTION_HALTED = "EXECUTION_HALTED"
+    UNCERTAIN_QUARANTINE = "UNCERTAIN_QUARANTINE"
+    RECOVERING = "RECOVERING"
+
+
+LIFECYCLE_TO_OPERATING_MODE: dict[EngineALifecycleState, OperatingMode] = {
+    EngineALifecycleState.STOPPED: OperatingMode.HISTORICAL_RESEARCH,
+    EngineALifecycleState.STARTING: OperatingMode.HISTORICAL_RESEARCH,
+    EngineALifecycleState.OBSERVING: OperatingMode.MT5_OBSERVATION,
+    EngineALifecycleState.FEED_QUARANTINED: OperatingMode.HISTORICAL_RESEARCH,
+    EngineALifecycleState.AWAITING_AUTHORIZATION: OperatingMode.MT5_OBSERVATION,
+    EngineALifecycleState.DEMO_SESSION_ACTIVE: OperatingMode.MT5_DEMO,
+    EngineALifecycleState.POSITION_SUPERVISION: OperatingMode.MT5_OBSERVATION,
+    EngineALifecycleState.MANUAL_OVERRIDE: OperatingMode.MT5_OBSERVATION,
+    EngineALifecycleState.EXECUTION_HALTED: OperatingMode.HISTORICAL_RESEARCH,
+    EngineALifecycleState.UNCERTAIN_QUARANTINE: OperatingMode.HISTORICAL_RESEARCH,
+    EngineALifecycleState.RECOVERING: OperatingMode.HISTORICAL_RESEARCH,
+}
+
+
+def derive_engine_a_lifecycle_state(
+    *,
+    running: bool,
+    starting: bool = False,
+    operating_mode: OperatingMode = OperatingMode.HISTORICAL_RESEARCH,
+    emergency_stopped: bool = False,
+    uncertain_quarantine: bool = False,
+    feed_quarantined: bool = False,
+    recovering: bool = False,
+    manual_override_active: bool = False,
+    open_positions_count: int = 0,
+    active_demo_grant: bool = False,
+    demo_session_active: bool = False,
+) -> EngineALifecycleState:
+    """Deterministically project authoritative runtime facts to the single V1.9.3 Engine A lifecycle."""
+    if not running:
+        return EngineALifecycleState.STOPPED
+    if starting:
+        return EngineALifecycleState.STARTING
+    if emergency_stopped:
+        return EngineALifecycleState.EXECUTION_HALTED
+    if uncertain_quarantine:
+        return EngineALifecycleState.UNCERTAIN_QUARANTINE
+    if manual_override_active and open_positions_count > 0:
+        return EngineALifecycleState.MANUAL_OVERRIDE
+    if recovering:
+        return EngineALifecycleState.RECOVERING
+    if feed_quarantined:
+        return EngineALifecycleState.FEED_QUARANTINED
+    if demo_session_active and active_demo_grant and operating_mode is OperatingMode.MT5_DEMO:
+        return EngineALifecycleState.DEMO_SESSION_ACTIVE
+    if open_positions_count > 0:
+        return EngineALifecycleState.POSITION_SUPERVISION
+    if operating_mode in (OperatingMode.MT5_OBSERVATION, OperatingMode.MT5_SHADOW):
+        return EngineALifecycleState.OBSERVING
+    return EngineALifecycleState.AWAITING_AUTHORIZATION
+
+
 class ExecutionRecordClass(str, Enum):
     """Strict separation between simulation, shadow, paper, and native demo records."""
 

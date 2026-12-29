@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     CONFLUENCE AI V1.8 — Start Local Laboratory Services (Localhost Only, Non-Executing Default)
 .DESCRIPTION
@@ -53,20 +53,27 @@ if ($WithQueueWorker) {
 }
 
 if ($WithEngineA) {
-    $eaArgs = ('-m engine.cli --data-root "' + $DataRoot + '" engine-a-run --mode MT5_OBSERVATION --poll-interval 2.0')
+    $eaArgs = ('-m engine.cli --data-root "' + $DataRoot + '" engine-a-run --mode MT5_OBSERVATION --poll-interval 2.0 --clock-refresh-interval 540.0')
     if ($BridgeRoot -ne '') { $eaArgs += (' --bridge-root "' + $BridgeRoot + '"') }
-    Write-Output '[V1.8.1] Starting headless Engine A (MT5_OBSERVATION, non-executing)...'
+    Write-Output '[V2.0] Starting headless Engine A (MT5_OBSERVATION, non-executing, periodic clock maintenance=540s)...'
     $eaProc = Start-Process -FilePath $PythonBin -WorkingDirectory $RepoRoot -ArgumentList $eaArgs -PassThru -WindowStyle Hidden
     $eaProc.Id | Set-Content -Path (Join-Path $PidDir 'engine_a.pid') -Encoding ASCII
-    Write-Output ("[V1.8.1] Engine A PID={0}" -f $eaProc.Id)
+    Write-Output ("[V2.0] Engine A PID={0}" -f $eaProc.Id)
 }
 
 if ($WithEngineB) {
-    $ebArgs = ('-m engine.cli --data-root "' + $DataRoot + '" engine-b-run --poll-interval 5.0')
-    Write-Output '[V1.8.1] Starting headless Engine B (historical research & post-trade review)...'
-    $ebProc = Start-Process -FilePath $PythonBin -WorkingDirectory $RepoRoot -ArgumentList $ebArgs -PassThru -WindowStyle Hidden
+    # Enforce explicit isolated Engine B role markers (no bridge root, no execution authority)
+    $ebLaunch = (
+        'import os, subprocess, sys; ' +
+        'from engine.execution.isolation import build_isolated_engine_b_env; ' +
+        'env = build_isolated_engine_b_env(allow_nvidia_key=False); ' +
+        'env["PYTHONPATH"] = r"' + $RepoRoot + '"; ' +
+        'raise SystemExit(subprocess.call([sys.executable, "-m", "engine.cli", "--data-root", r"' + $DataRoot + '", "engine-b-run", "--poll-interval", "5.0"], cwd=r"' + $RepoRoot + '", env=env))'
+    )
+    Write-Output '[V2.0] Starting isolated headless Engine B (historical research & post-trade review, execution authority DENIED)...'
+    $ebProc = Start-Process -FilePath $PythonBin -WorkingDirectory $RepoRoot -ArgumentList @('-c', $ebLaunch) -PassThru -WindowStyle Hidden
     $ebProc.Id | Set-Content -Path (Join-Path $PidDir 'engine_b.pid') -Encoding ASCII
-    Write-Output ("[V1.8.1] Engine B PID={0}" -f $ebProc.Id)
+    Write-Output ("[V2.0] Engine B isolated supervisor PID={0}" -f $ebProc.Id)
 }
 
-Write-Output '[V1.8] Startup complete. Operating mode defaults to NON-EXECUTING. Demo orders remain disabled.'
+Write-Output '[V2.0] Startup complete. Operating mode defaults to NON-EXECUTING. Demo orders remain disabled.'

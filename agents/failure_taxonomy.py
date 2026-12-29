@@ -673,3 +673,60 @@ class FailureRecognitionEngine:
                 "weaknesses and MUST NOT be interpreted as proof of strategy unprofitability."
             ),
         }
+
+
+# ---------------------------------------------------------------------------
+# V1.9.4 Section 6.7 — 4-Domain Trade Outcome & Mistake Attribution Taxonomy
+# ---------------------------------------------------------------------------
+
+TradeFailureDomain = Literal[
+    "strategy_related",
+    "execution_related",
+    "infrastructure_related",
+    "human_related",
+    "none",
+]
+
+TRADE_FAILURE_CATEGORY_TO_DOMAIN: dict[str, TradeFailureDomain] = {
+    "strategy_failure": "strategy_related",
+    "false_breakout": "strategy_related",
+    "whipsaw": "strategy_related",
+    "incorrect_market_regime": "strategy_related",
+    "inadequate_protective_exit": "strategy_related",
+    "unclassified_failure": "strategy_related",
+    "insufficient_evidence": "strategy_related",
+    "excessive_costs": "execution_related",
+    "excessive_slippage": "execution_related",
+    "data_quality_failure": "infrastructure_related",
+    "clock_integrity_failure": "infrastructure_related",
+    "infrastructure_failure": "infrastructure_related",
+    "manual_intervention": "human_related",
+}
+
+
+def classify_trade_failure_domain(
+    *,
+    failure_category: str | None,
+    net_realized_pnl: float,
+    sample_size_pure_ai: int = 1,
+    min_sample_for_hypothesis: int = 5,
+) -> dict[str, Any]:
+    """Map any trade outcome into the V1.9.4 4-domain taxonomy while blocking single-trade overreaction."""
+    cat = (failure_category or "").strip().lower()
+    domain: TradeFailureDomain = TRADE_FAILURE_CATEGORY_TO_DOMAIN.get(cat, "none" if net_realized_pnl >= 0 else "strategy_related")
+    eligible_for_hypothesis = (
+        domain in ("strategy_related", "execution_related")
+        and sample_size_pure_ai >= min_sample_for_hypothesis
+    )
+    return {
+        "failure_domain": domain,
+        "failure_category": cat or None,
+        "triggers_automatic_strategy_modification": False,
+        "triggers_automatic_strategy_promotion": False,
+        "hypothesis_generation_allowed": eligible_for_hypothesis,
+        "sample_size_pure_ai": sample_size_pure_ai,
+        "min_sample_for_hypothesis": min_sample_for_hypothesis,
+        "scientific_rule": (
+            "A single loss never triggers automatic strategy modification; a single win never triggers automatic promotion."
+        ),
+    }

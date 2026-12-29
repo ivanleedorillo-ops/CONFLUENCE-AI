@@ -320,6 +320,16 @@ def main(argv: list[str] | None = None) -> int:
     eb_run.add_argument("--poll-interval", type=float, default=0.5)
     eb_run.add_argument("--max-ticks", type=int, default=0)
 
+    eb_ctrl = sub.add_parser("engine-b-control", help="Control Engine B durable workload state (pause|resume|status).")
+    eb_ctrl.add_argument("--action", required=True, choices=["pause", "resume", "status"])
+    eb_ctrl.add_argument("--reason", default="operator_command")
+
+    iso_cmd = sub.add_parser("v20-isolation-audit", help="Run read-only Engine B OS/filesystem isolation audit & optional subprocess boundary probe.")
+    iso_cmd.add_argument("--bridge-root", default=None)
+    iso_cmd.add_argument("--run-probe", action="store_true")
+
+    sub.add_parser("v20-curriculum-status", help="Inspect validated historical research curriculum windows and holdout cutoffs.")
+
     sub.add_parser("v18-conditional-smoke-spec", help="Emit read-only frozen V1.9.2 conditional smoke policy and SHA-256 fingerprints.")
     cs_run = sub.add_parser("v18-conditional-smoke-run", help="Launch bounded V1.9.2 conditional demo smoke test inside Engine A (explicit confirmation required).")
     cs_run.add_argument("--confirm-conditional-smoke-phase-h", action="store_true")
@@ -1367,6 +1377,34 @@ def main(argv: list[str] | None = None) -> int:
             max_ticks=args.max_ticks,
         )
         return _emit(res)
+
+    if args.command == "engine-b-control":
+        from engine.execution.engine_b_runtime import EngineBControlStore
+
+        ctrl = EngineBControlStore(storage)
+        if args.action == "pause":
+            return _emit({"ok": True, "control": ctrl.pause(reason=args.reason)})
+        if args.action == "resume":
+            return _emit({"ok": True, "control": ctrl.resume(reason=args.reason)})
+        return _emit({"ok": True, "control": ctrl.load()})
+
+    if args.command == "v20-isolation-audit":
+        from engine.execution.isolation import audit_engine_b_os_isolation
+        from engine.execution.status_snapshot import _discover_configured_bridge_root
+
+        broot = Path(args.bridge_root) if args.bridge_root else _discover_configured_bridge_root(storage)
+        res = audit_engine_b_os_isolation(
+            data_root=storage.root,
+            bridge_root=broot,
+            run_subprocess_probe=bool(args.run_probe),
+        )
+        return _emit({"ok": True, **res})
+
+    if args.command == "v20-curriculum-status":
+        from engine.data.curriculum import HistoricalResearchCurriculum
+
+        res = HistoricalResearchCurriculum(storage).inspect_available_curriculum()
+        return _emit({"ok": True, **res})
 
     return 1
 

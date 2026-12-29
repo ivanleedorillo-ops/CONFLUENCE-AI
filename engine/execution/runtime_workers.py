@@ -38,11 +38,25 @@ from engine.execution.clock_normalizer import (
     validate_windows_clock_evidence,
 )
 from engine.execution.dual_engine import DualEngineCoordinator
+from engine.execution.engine_a_supervisor import (
+    EngineAIncidentLog,
+    PassiveRecoveryEvidence,
+    PassiveRecoveryTracker,
+    compute_engine_a_lifecycle_snapshot,
+)
+from engine.execution.engine_b_runtime import EngineBControlStore, EngineBWorkloadState
 from engine.execution.grants import DemoSessionGrantStore
 from engine.execution.intervention import BrokerPositionState, PositionOwnershipRegistry
+from engine.execution.isolation import EngineBStorageGuard
 from engine.execution.journal import TradeJournalStore
 from engine.execution.market_intelligence import analyze_multi_timeframe_xauusd
-from engine.execution.modes import OperatingMode, OperatingModeMachine
+from engine.execution.modes import EngineALifecycleState, OperatingMode, OperatingModeMachine
+from engine.execution.research_pipeline import (
+    InterEngineEventPipeline,
+    RejectedMemoryAdmissionLog,
+    evaluate_post_trade_memory_eligibility,
+)
+from engine.execution.resource_guard import LocalHardwareResourceGuard
 from engine.storage import ResearchStorage
 
 
@@ -113,6 +127,11 @@ def run_engine_a_process(
     mode_machine = OperatingModeMachine()
     coord = DualEngineCoordinator(storage, grant_store=grants, ownership_registry=ownership, mode_machine=mode_machine)
     monitor = AccountIdentityMonitor()
+    incident_log = EngineAIncidentLog(storage)
+    recovery_tracker = PassiveRecoveryTracker(required_consecutive_heartbeats=3)
+    resource_guard = LocalHardwareResourceGuard(data_root=storage.root)
+    event_pipeline = InterEngineEventPipeline(storage)
+    journal_store = TradeJournalStore(storage)
 
     # Mandatory non-executing startup reconciliation
     coord.startup_reconcile()
@@ -143,15 +162,24 @@ def run_engine_a_process(
         )
     normalized_ticks_permitted = 0
     normalized_ticks_rejected = 0
+    events_published_total = 0
 
     try:
         while not stop_flag.triggered:
             if _is_emergency_stopped(storage):
                 stop_reason = "emergency_stop_or_supervisor_stop"
+                incident_log.record(
+                    event_type="engine_a_emergency_stop",
+                    severity="warning",
+                    lifecycle_to=EngineALifecycleState.EXECUTION_HALTED.value,
+                    operating_mode=mode_machine.current_mode.value,
+                    reason=stop_reason,
+                )
                 coord.heartbeat(engine="engine_a", activity_label="emergency_stopped", extra={"pid": os.getpid()})
                 break
 
             ticks_completed += 1
+            res_health = resource_guard.evaluate()
             # Bounded periodic read-only W32Time/NTP maintenance BEFORE reading live EA heartbeat
             # so UTC clock and heartbeat are both fresh and never suffer a blocking-refresh timestamp race.
             maint_res: dict[str, Any] | None = None
@@ -225,9 +253,39 @@ def run_engine_a_process(
                 last_account_mode = obs["trade_mode"]
                 if obs["account_switched"]:
                     account_switches_detected += 1
+                    incident_log.record(
+                        event_type="engine_a_account_switch_detected",
+                        severity="critical",
+                        operating_mode=mode_machine.current_mode.value,
+                        reason="mt5_account_identity_changed",
+                    )
+                if snap.is_authoritatively_demo and snap.connected:
+                    recovery_tracker.lock_baseline_identity(
+                        account_fingerprint=snap.account_fingerprint,
+                        terminal_identity=snap.terminal_identity,
+                    )
+                elif bridge_root is not None and not snap.connected:
+                    recovery_tracker.mark_disconnected(
+                        reason="ea_heartbeat_terminal_disconnected",
+                        mode_machine=mode_machine,
+                        incident_log=incident_log,
+                    )
+            elif bridge_root is not None:
+                recovery_tracker.mark_disconnected(
+                    reason="ea_heartbeat_stale_or_missing",
+                    mode_machine=mode_machine,
+                    incident_log=incident_log,
+                )
 
             reconcile = ownership.reconcile_broker_snapshot(broker_positions=positions, recent_closed_deals=deals)
             interventions_detected_total += len(reconcile["detected_interventions"])
+
+            # Publish sanitized completed-trade events into durable one-way Engine A -> Engine B queue
+            for je in journal_store.list_latest_entries():
+                if je.status == "closed" and je.after_exit is not None:
+                    pub = event_pipeline.publish_completed_trade(je)
+                    if pub.get("published"):
+                        events_published_total += 1
 
             if frames:
                 mtf = analyze_multi_timeframe_xauusd(frames)
@@ -291,6 +349,46 @@ def run_engine_a_process(
                     else:
                         normalized_ticks_rejected += 1
 
+            # V1.9.3 Safe Passive Recovery (observation ONLY; NEVER reissues grants or resumes execution!)
+            if (
+                bridge_root is not None
+                and hb is not None
+                and snap is not None
+                and (recovery_tracker.in_disconnect_recovery or mode_machine.current_mode is OperatingMode.HISTORICAL_RESEARCH)
+                and op_mode in (OperatingMode.MT5_OBSERVATION, OperatingMode.MT5_SHADOW)
+            ):
+                if not recovery_tracker.in_disconnect_recovery and mode_machine.current_mode is OperatingMode.HISTORICAL_RESEARCH:
+                    recovery_tracker.in_disconnect_recovery = True
+                q_file = storage.resolve_safe_path(Path("checkpoints/gateway_uncertain_quarantine.json"))
+                uncertain_q = False
+                if q_file.is_file():
+                    try:
+                        uncertain_q = bool(json.loads(q_file.read_text(encoding="utf-8")).get("quarantine_active"))
+                    except Exception:
+                        uncertain_q = True
+                recovery_tracker.evaluate_recovery_tick(
+                    PassiveRecoveryEvidence(
+                        heartbeat_fresh=True,
+                        heartbeat_seq=hb.heartbeat_seq,
+                        terminal_connected=bool(hb.terminal_connected),
+                        account_trade_mode=hb.account_trade_mode,
+                        account_fingerprint=hb.account_fingerprint or "",
+                        terminal_identity=hb.terminal_identity or "",
+                        protocol_version=hb.protocol_version,
+                        clock_integrity_ok=bool(clock_norm_status.get("permitted_for_forward_use")),
+                        quote_fresh_ok=bool(clock_norm_status.get("permitted_for_forward_use")),
+                        positions_reconciled=ownership.new_entries_suspension_reason() is None,
+                        pending_orders_reconciled=isinstance(hb.pending_orders, list),
+                        unresolved_execution_intents=1 if uncertain_q else 0,
+                        uncertain_quarantine_active=bool(uncertain_q or hb.uncertain_quarantine_active),
+                        emergency_stop_active=bool(hb.emergency_stop_active),
+                        ipc_authenticated_ok=bool(hb.bridge_secret_loaded),
+                    ),
+                    mode_machine=mode_machine,
+                    target_passive_mode=op_mode,
+                    incident_log=incident_log,
+                )
+
             conditional_smoke_summary: dict[str, Any] | None = None
             if conditional_controller is not None and conditional_frames_fn is not None and conditional_spec_fn is not None:
                 c_frames = conditional_frames_fn()
@@ -303,10 +401,29 @@ def run_engine_a_process(
                     "active_grant_id": c_state.get("active_grant_id"),
                 }
 
+            open_tracked = ownership.list_positions(only_open=True)
+            manual_override_open = any(p.ownership == "MANUAL_TAKEOVER" for p in open_tracked)
+            lc_snap = compute_engine_a_lifecycle_snapshot(
+                running=True,
+                starting=False,
+                operating_mode=mode_machine.current_mode,
+                emergency_stopped=False,
+                uncertain_quarantine=bool(hb.uncertain_quarantine_active) if hb is not None else False,
+                feed_quarantined=bool(bridge_root is not None and not clock_norm_status.get("permitted_for_forward_use")),
+                recovery_tracker=recovery_tracker,
+                manual_override_active=manual_override_open,
+                open_positions_count=len(open_tracked),
+                active_demo_grant=len(grants.active_grants()) > 0,
+                demo_session_active=mode_machine.current_mode is OperatingMode.MT5_DEMO,
+            )
+
             checkpoint = {
                 "engine": "engine_a",
                 "pid": os.getpid(),
                 "operating_mode": mode_machine.current_mode.value,
+                "lifecycle_state": lc_snap["lifecycle_state"],
+                "passive_recovery": lc_snap["passive_recovery"],
+                "resource_health": res_health,
                 "ticks_completed": ticks_completed,
                 "last_tick_utc": now_iso,
                 "last_account_mode": last_account_mode,
@@ -314,6 +431,7 @@ def run_engine_a_process(
                 "open_tracked_positions": reconcile["open_tracked_positions"],
                 "interventions_detected_total": interventions_detected_total,
                 "account_switches_detected": account_switches_detected,
+                "events_published_to_engine_b": events_published_total,
                 "mtf_alignment": last_mtf_alignment,
                 "clock_normalization": clock_norm_status,
                 "clock_maintenance": maint_res["telemetry"] if maint_res is not None else None,
@@ -330,7 +448,12 @@ def run_engine_a_process(
             coord.heartbeat(
                 engine="engine_a",
                 activity_label=f"observing_{mode_machine.current_mode.value.lower()}",
-                extra={"pid": os.getpid(), "ticks_completed": ticks_completed, "operating_mode": mode_machine.current_mode.value},
+                extra={
+                    "pid": os.getpid(),
+                    "ticks_completed": ticks_completed,
+                    "operating_mode": mode_machine.current_mode.value,
+                    "lifecycle_state": lc_snap["lifecycle_state"],
+                },
             )
             lock.refresh_heartbeat(token.owner_id)
 
@@ -383,6 +506,11 @@ def run_engine_b_process(
     journal = TradeJournalStore(storage)
     memory = ResearchMemoryStore(storage)
     worker = BackgroundResearchWorker(storage)
+    control_store = EngineBControlStore(storage)
+    resource_guard = LocalHardwareResourceGuard(data_root=storage.root)
+    storage_guard = EngineBStorageGuard(storage)
+    rejected_log = RejectedMemoryAdmissionLog(storage)
+    event_pipeline = InterEngineEventPipeline(storage)
     reviewed_path = storage.resolve_safe_path(Path("checkpoints/engine_b_reviewed_journals.json"))
 
     def load_reviewed() -> set[str]:
@@ -391,115 +519,174 @@ def run_engine_b_process(
         return set(json.loads(reviewed_path.read_text(encoding="utf-8")).get("reviewed_journal_ids", []))
 
     def save_reviewed(ids: set[str]) -> None:
-        storage.atomic_write_json(
+        storage_guard.write_json_approved(
             Path("checkpoints/engine_b_reviewed_journals.json"),
             {"reviewed_journal_ids": sorted(ids), "updated_at_utc": datetime.now(timezone.utc).isoformat()},
-            overwrite=True,
         )
 
     ticks_completed = 0
     research_jobs_processed = 0
     post_trade_reviews_completed = 0
     memory_records_appended = 0
+    rejected_memory_admissions = 0
     stop_reason = "completed_max_ticks"
 
     try:
         while not stop_flag.triggered:
             if _is_emergency_stopped(storage):
                 stop_reason = "emergency_stop_or_supervisor_stop"
-                coord.heartbeat(engine="engine_b", activity_label="emergency_stopped", extra={"pid": os.getpid()})
+                control_store.set_state(EngineBWorkloadState.PAUSED, summary=stop_reason)
+                coord.heartbeat(engine="engine_b", activity_label="emergency_stopped", extra={"pid": os.getpid(), "workload_state": EngineBWorkloadState.PAUSED.value})
                 break
 
             ticks_completed += 1
             now_iso = datetime.now(timezone.utc).isoformat()
+            res_health = resource_guard.evaluate()
+            ctrl = control_store.load()
             activity = "idle_monitoring_queues"
+            workload_state = EngineBWorkloadState.IDLE
 
-            # 1. Process at most one local deterministic historical research job if worker enabled & queued
-            if allow_local_research_jobs:
-                w_state = worker.load_state()
-                if w_state.enabled and not w_state.emergency_stop:
-                    queue = worker.load_queue()
-                    local_queued = [
-                        j for j in queue
-                        if j.status == "queued" and j.requested_provider == "local_deterministic"
-                    ]
-                    if local_queued:
-                        activity = f"running_historical_research:{local_queued[0].job_id}"
-                        coord.heartbeat(engine="engine_b", activity_label=activity, extra={"pid": os.getpid()})
-                        tick_res = worker.process_one(enforce_min_interval=False)
-                        if tick_res.get("processed"):
-                            research_jobs_processed += 1
+            # Pause Engine B cleanly under operator pause OR excessive local 16 GB hardware pressure
+            if ctrl.get("paused") or res_health.get("pause_engine_b_recommended"):
+                pause_why = ctrl.get("pause_reason") or "; ".join(res_health.get("engine_b_pause_reasons") or ["resource_pressure"])
+                workload_state = EngineBWorkloadState.PAUSED
+                activity = f"paused:{pause_why}"
+                control_store.set_state(EngineBWorkloadState.PAUSED, summary=pause_why)
+            else:
+                control_store.set_state(EngineBWorkloadState.IDLE, summary="monitoring_research_queues")
 
-            # 2. Process any newly closed TradeJournal entries for deterministic 5-agent post-trade review
-            reviewed_ids = load_reviewed()
-            all_entries = journal.list_latest_entries()
-            closed_entries = [e for e in all_entries if e.status == "closed" and e.after_exit is not None]
-            for entry in closed_entries:
-                if entry.journal_id in reviewed_ids:
-                    continue
-                activity = f"reviewing_trade:{entry.journal_id}"
-                coord.heartbeat(engine="engine_b", activity_label=activity, extra={"pid": os.getpid()})
-                review = run_deterministic_five_agent_post_trade_review(
-                    entry=entry,
-                    closed_history=closed_entries,
-                )
-                storage.atomic_write_json(
-                    Path(f"trade_journal/post_trade_reviews/{entry.journal_id}.json"),
-                    review,
-                    overwrite=True,
-                )
-                # Persist auditable post-trade review lesson to ResearchMemoryStore (quarantining ineligible trades!)
-                memory.append(
-                    ResearchMemoryEntry(
-                        entry_id=f"mem-ptr-{entry.journal_id}",
-                        category="reviewer_finding",
-                        epistemic_label="reviewer_finding" if entry.memory_eligible else "unverified_assumption",
-                        agent="Backtest and Trade Reviewer",
-                        symbol=entry.symbol,
-                        experiment_id=entry.session_id,
-                        summary=review["agents"]["research_coordinator"]["summary"],
-                        evidence={
-                            "journal_id": entry.journal_id,
-                            "symbol": entry.symbol,
-                            "exit_reason": entry.after_exit.exit_reason.value,
-                            "failure_category": entry.after_exit.failure_category.value if entry.after_exit.failure_category else None,
-                            "memory_eligible": entry.memory_eligible,
-                            "ineligibility_reasons": entry.memory_ineligibility_reasons,
-                        },
-                        provider_mode="local_deterministic",
-                        cycle_finalization_state="finalized_completed",
-                        research_completeness="completed_cycle",
-                        evaluation_stage="post_experiment_archival",
-                        evidence_origin="post_backtest_review",
-                        evidence_classification="in_sample_safe" if entry.memory_eligible else "quarantined_legacy",
-                        evidence_references=[f"journal:{entry.journal_id}"],
+                # 1. Process at most one local deterministic historical research job if worker enabled & queued
+                if allow_local_research_jobs:
+                    w_state = worker.load_state()
+                    if w_state.enabled and not w_state.emergency_stop:
+                        queue = worker.load_queue()
+                        local_queued = [
+                            j for j in queue
+                            if j.status == "queued" and j.requested_provider == "local_deterministic"
+                        ]
+                        if local_queued:
+                            job_id = local_queued[0].job_id
+                            activity = f"running_historical_research:{job_id}"
+                            workload_state = EngineBWorkloadState.BACKTESTING
+                            control_store.set_state(EngineBWorkloadState.QUEUED, task_id=job_id, summary="job_dequeued")
+                            control_store.set_state(EngineBWorkloadState.PREPARING_DATA, task_id=job_id, summary="loading_validated_archive")
+                            control_store.set_state(EngineBWorkloadState.BACKTESTING, task_id=job_id, summary=activity)
+                            coord.heartbeat(engine="engine_b", activity_label=activity, extra={"pid": os.getpid(), "workload_state": workload_state.value})
+                            tick_res = worker.process_one(enforce_min_interval=False)
+                            if tick_res.get("processed"):
+                                research_jobs_processed += 1
+                                control_store.set_state(EngineBWorkloadState.CHECKPOINTING, task_id=job_id, summary="persisting_research_results")
+                                control_store.set_state(EngineBWorkloadState.COMPLETED, task_id=job_id, summary="local_deterministic_job_completed")
+                                workload_state = EngineBWorkloadState.COMPLETED
+
+                # 2. Process newly closed TradeJournal entries with STRICT V1.9.3 memory_eligible == True guard!
+                reviewed_ids = load_reviewed()
+                all_entries = journal.list_latest_entries()
+                closed_entries = [e for e in all_entries if e.status == "closed" and e.after_exit is not None]
+                for entry in closed_entries:
+                    if entry.journal_id in reviewed_ids:
+                        continue
+                    control_store.set_state(EngineBWorkloadState.REVIEWING, task_id=entry.journal_id, summary=f"evaluating_eligibility:{entry.journal_id}")
+                    elig = evaluate_post_trade_memory_eligibility(entry)
+                    if not elig["eligible"]:
+                        # V1.9.3 HARD GUARD: Infrastructure-test, human-modified, and ineligible trades
+                        # MUST NEVER be appended to research_memory/memory_log.jsonl!
+                        rej = rejected_log.record_rejection_idempotent(
+                            entry=entry,
+                            evaluation=elig,
+                            actor="engine_b",
+                        )
+                        if rej.get("recorded"):
+                            rejected_memory_admissions += 1
+                        reviewed_ids.add(entry.journal_id)
+                        save_reviewed(reviewed_ids)
+                        for pe in event_pipeline.pending_events(purpose="post_trade_review"):
+                            if pe.journal_id == entry.journal_id:
+                                event_pipeline.mark_processed(pe.event_id, purpose="post_trade_review")
+                        control_store.set_state(
+                            EngineBWorkloadState.CHECKPOINTING,
+                            task_id=entry.journal_id,
+                            summary=f"rejected_ineligible_memory_admission:{elig['performance_bucket']}",
+                        )
+                        continue
+
+                    activity = f"reviewing_trade:{entry.journal_id}"
+                    workload_state = EngineBWorkloadState.REVIEWING
+                    coord.heartbeat(engine="engine_b", activity_label=activity, extra={"pid": os.getpid(), "workload_state": workload_state.value})
+                    review = run_deterministic_five_agent_post_trade_review(
+                        entry=entry,
+                        closed_history=closed_entries,
                     )
-                )
-                memory_records_appended += 1
-                post_trade_reviews_completed += 1
-                reviewed_ids.add(entry.journal_id)
-                save_reviewed(reviewed_ids)
+                    storage_guard.write_json_approved(
+                        Path(f"trade_journal/post_trade_reviews/{entry.journal_id}.json"),
+                        review,
+                    )
+                    control_store.set_state(EngineBWorkloadState.RECORDING_EVIDENCE, task_id=entry.journal_id, summary="appending_eligible_post_trade_memory")
+                    # Strictly gated by entry.memory_eligible is True!
+                    memory.append(
+                        ResearchMemoryEntry(
+                            entry_id=f"mem-ptr-{entry.journal_id}",
+                            category="reviewer_finding",
+                            epistemic_label="reviewer_finding",
+                            agent="Backtest and Trade Reviewer",
+                            symbol=entry.symbol,
+                            experiment_id=entry.session_id,
+                            summary=review["agents"]["research_coordinator"]["summary"],
+                            evidence={
+                                "journal_id": entry.journal_id,
+                                "symbol": entry.symbol,
+                                "exit_reason": entry.after_exit.exit_reason.value,
+                                "failure_category": entry.after_exit.failure_category.value if entry.after_exit.failure_category else None,
+                                "memory_eligible": True,
+                                "performance_bucket": elig["performance_bucket"],
+                            },
+                            provider_mode="local_deterministic",
+                            cycle_finalization_state="finalized_completed",
+                            research_completeness="completed_cycle",
+                            evaluation_stage="post_experiment_archival",
+                            evidence_origin="post_backtest_review",
+                            evidence_classification="in_sample_safe",
+                            evidence_references=[f"journal:{entry.journal_id}"],
+                        )
+                    )
+                    memory_records_appended += 1
+                    post_trade_reviews_completed += 1
+                    reviewed_ids.add(entry.journal_id)
+                    save_reviewed(reviewed_ids)
+                    for pe in event_pipeline.pending_events(purpose="post_trade_review"):
+                        if pe.journal_id == entry.journal_id:
+                            event_pipeline.mark_processed(pe.event_id, purpose="post_trade_review")
+                    control_store.set_state(EngineBWorkloadState.COMPLETED, task_id=entry.journal_id, summary="eligible_post_trade_review_recorded")
+                    workload_state = EngineBWorkloadState.COMPLETED
 
             checkpoint = {
                 "engine": "engine_b",
                 "pid": os.getpid(),
+                "isolation_role": os.environ.get("CONFLUENCE_ENGINE_ROLE", "engine_b_isolated"),
+                "execution_authority": "DENIED",
+                "workload_state": workload_state.value,
+                "resource_health": res_health,
                 "ticks_completed": ticks_completed,
                 "last_tick_utc": now_iso,
                 "activity": activity,
                 "research_jobs_processed": research_jobs_processed,
                 "post_trade_reviews_completed": post_trade_reviews_completed,
                 "memory_records_appended": memory_records_appended,
+                "rejected_memory_admissions": rejected_memory_admissions,
+                "inter_engine_pipeline": event_pipeline.stats(),
                 "external_nvidia_requests_used": 0,
             }
-            storage.atomic_write_json(Path("checkpoints/engine_b_checkpoint.json"), checkpoint, overwrite=True)
+            storage_guard.write_json_approved(Path("checkpoints/engine_b_checkpoint.json"), checkpoint)
             coord.heartbeat(
                 engine="engine_b",
                 activity_label=activity,
                 extra={
                     "pid": os.getpid(),
+                    "workload_state": workload_state.value,
                     "ticks_completed": ticks_completed,
                     "research_jobs_processed": research_jobs_processed,
                     "post_trade_reviews_completed": post_trade_reviews_completed,
+                    "rejected_memory_admissions": rejected_memory_admissions,
                 },
             )
             lock.refresh_heartbeat(token.owner_id)
@@ -519,6 +706,7 @@ def run_engine_b_process(
         "research_jobs_processed": research_jobs_processed,
         "post_trade_reviews_completed": post_trade_reviews_completed,
         "memory_records_appended": memory_records_appended,
+        "rejected_memory_admissions": rejected_memory_admissions,
         "external_nvidia_requests_used": 0,
         "stop_reason": stop_reason,
     }

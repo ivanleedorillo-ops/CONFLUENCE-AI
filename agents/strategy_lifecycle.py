@@ -40,6 +40,21 @@ class StrategyLifecycleStage(str, Enum):
     RETIRED = "RETIRED"
 
 
+# Section 7.2 V2.0 stage equivalence mapping (preserves existing registry compatibility)
+V20_STAGE_EQUIVALENCE: dict[StrategyLifecycleStage, str] = {
+    StrategyLifecycleStage.PROPOSED: "HYPOTHESIS",
+    StrategyLifecycleStage.TRAINING_EVALUATION: "HISTORICALLY_EVALUATED",
+    StrategyLifecycleStage.VALIDATION_CANDIDATE: "CANDIDATE",
+    StrategyLifecycleStage.RESEARCH_APPROVED: "INDEPENDENTLY_REVIEWED",
+    StrategyLifecycleStage.SHADOW_OBSERVATION: "SHADOW_VALIDATED",
+    StrategyLifecycleStage.DEMO_CANDIDATE: "DEMO_ELIGIBLE",
+    StrategyLifecycleStage.AUTHORIZED_DEMO: "OPERATOR_APPROVED",
+    StrategyLifecycleStage.REVIEWED: "REJECTED_OR_REVIEWED",
+    StrategyLifecycleStage.SUSPENDED: "INVALIDATED_OR_SUSPENDED",
+    StrategyLifecycleStage.RETIRED: "RETIRED",
+}
+
+
 ExecutionSemantics = Literal[
     "legacy_target_position",
     "forward_completed_crossover",
@@ -134,6 +149,12 @@ class StrategyLifecycleRecord(BaseModel):
     validation_evidence_refs: list[str] = Field(default_factory=list)
     shadow_evidence_refs: list[str] = Field(default_factory=list)
     holdout_locked: bool = True
+    parent_strategy_version: str | None = None
+    risk_fingerprint: str | None = None
+    dataset_provenance: dict[str, Any] = Field(default_factory=dict)
+    cost_model_summary: dict[str, Any] = Field(default_factory=dict)
+    known_limitations: list[str] = Field(default_factory=list)
+    approval_history: list[dict[str, Any]] = Field(default_factory=list)
     created_at_utc: str
     updated_at_utc: str
     history: list[dict[str, Any]] = Field(default_factory=list)
@@ -278,6 +299,36 @@ class StrategyLifecycleRegistry:
     def list_all(self) -> list[StrategyLifecycleRecord]:
         data = self._load()
         return [StrategyLifecycleRecord(**raw) for raw in data["strategies"].values()]
+
+    def evaluate_eligibility_summary(self, *, frozen_strategy_version: str | None = None) -> dict[str, Any]:
+        """Authoritatively report whether any validated strategy is eligible for autonomous demo execution."""
+        records = self.list_all()
+        eligible_demo = [
+            r for r in records
+            if (not r.falsified)
+            and r.stage in (StrategyLifecycleStage.DEMO_CANDIDATE, StrategyLifecycleStage.AUTHORIZED_DEMO)
+            and r.execution_semantics != "legacy_target_position"
+        ]
+        shadow_candidates = [
+            r for r in records
+            if (not r.falsified)
+            and r.stage in (StrategyLifecycleStage.RESEARCH_APPROVED, StrategyLifecycleStage.SHADOW_OBSERVATION)
+        ]
+        falsified = [r for r in records if r.falsified]
+        status = "VALIDATED_STRATEGY_ELIGIBLE" if eligible_demo else "NO_VALIDATED_STRATEGY_AVAILABLE"
+        return {
+            "eligibility_status": status,
+            "total_registered": len(records),
+            "eligible_for_demo_count": len(eligible_demo),
+            "shadow_candidate_count": len(shadow_candidates),
+            "falsified_count": len(falsified),
+            "eligible_strategy_versions": [r.strategy_version for r in eligible_demo],
+            "falsified_strategy_versions": [r.strategy_version for r in falsified],
+            "frozen_active_strategy_version": frozen_strategy_version,
+            "observation_and_shadow_permitted": True,
+            "autonomous_demo_entry_permitted": len(eligible_demo) > 0,
+            "stage_equivalence_map": {k.value: v for k, v in V20_STAGE_EQUIVALENCE.items()},
+        }
 
     @staticmethod
     def check_semantic_equivalence(a: StrategyLifecycleRecord, b: StrategyLifecycleRecord) -> dict[str, Any]:

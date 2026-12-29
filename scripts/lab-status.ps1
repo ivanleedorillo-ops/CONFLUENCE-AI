@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     CONFLUENCE AI V1.8 — Inspect Live Local Laboratory Status (Read-Only)
 #>
@@ -24,9 +24,16 @@ foreach ($pidFile in @('laravel_web.pid', 'laravel_queue.pid', 'engine_a.pid', '
     }
 }
 
-Write-Output "`n=== V1.8 Laboratory Status JSON ==="
+Write-Output "`n=== V2.0 Laboratory Status JSON ==="
 $cliArgs = @('-m', 'engine.cli', '--data-root', $DataRoot, 'v18-status')
 if ($BridgeRoot -ne '') {
     $cliArgs += @('--bridge-root', $BridgeRoot)
 }
 & $PythonBin @cliArgs
+
+Write-Output "`n=== V2.0 Engine B Isolation Audit ==="
+$isoArgs = @('-m', 'engine.cli', '--data-root', $DataRoot, 'v20-isolation-audit')
+if ($BridgeRoot -ne '') {
+    $isoArgs += @('--bridge-root', $BridgeRoot)
+}
+& $PythonBin @isoArgs

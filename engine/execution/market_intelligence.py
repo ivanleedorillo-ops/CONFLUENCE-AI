@@ -102,7 +102,8 @@ def compute_timeframe_features(bars: list[dict[str, Any]], timeframe: str) -> di
             rs = avg_g / avg_l
             rsi14 = round(100.0 - (100.0 / (1.0 + rs)), 2)
 
-    # Swing highs & lows (deterministic 3-bar fractals on completed bars)
+    # Swing highs & lows (strictly causal 3-bar fractals on completed bars: bar i is only
+    # confirmed once bar i+1 has closed, so index i <= n - 2 never uses future observations)
     swing_highs: list[float] = []
     swing_lows: list[float] = []
     for i in range(1, n - 1):
@@ -111,8 +112,10 @@ def compute_timeframe_features(bars: list[dict[str, Any]], timeframe: str) -> di
         if lows[i] < lows[i - 1] and lows[i] < lows[i + 1]:
             swing_lows.append(lows[i])
 
-    # Documented structural classification
+    # Documented structural classification & causal confirmed break-of-structure (BOS)
     structure = "insufficient_swings"
+    confirmed_bos_state = "none"
+    trend_regime_phase = "insufficient_history"
     if len(swing_highs) >= 2 and len(swing_lows) >= 2:
         hh = swing_highs[-1] > swing_highs[-2]
         hl = swing_lows[-1] > swing_lows[-2]
@@ -120,17 +123,28 @@ def compute_timeframe_features(bars: list[dict[str, Any]], timeframe: str) -> di
         ll = swing_lows[-1] < swing_lows[-2]
         if hh and hl:
             structure = "higher_high_higher_low"
+            trend_regime_phase = "trend_continuation" if trend == "bullish" else "trend_transition"
         elif lh and ll:
             structure = "lower_high_lower_low"
+            trend_regime_phase = "trend_continuation" if trend == "bearish" else "trend_transition"
         else:
             structure = "mixed_or_consolidation"
+            trend_regime_phase = "ranging_or_transition"
+        if closes[-1] > swing_highs[-1]:
+            confirmed_bos_state = "bullish_bos"
+        elif closes[-1] < swing_lows[-1]:
+            confirmed_bos_state = "bearish_bos"
 
     # Breakout & range metrics (20-bar prior window excluding current bar)
     breakout_state = "insufficient_history"
     range_width = None
+    range_high = None
+    range_low = None
     if n >= 21:
         prior_high = max(highs[-21:-1])
         prior_low = min(lows[-21:-1])
+        range_high = round(prior_high, 4)
+        range_low = round(prior_low, 4)
         range_width = round(prior_high - prior_low, 4)
         if closes[-1] > prior_high:
             breakout_state = "upside_breakout"
@@ -139,13 +153,47 @@ def compute_timeframe_features(bars: list[dict[str, Any]], timeframe: str) -> di
         else:
             breakout_state = "inside_range"
 
-    # Momentum (10-bar return %) and rolling volatility
+    # Momentum (10-bar return %), rolling volatility, volatility expansion/contraction & ATR extension
     momentum_10_pct = round(((closes[-1] / closes[-11]) - 1.0) * 100.0, 4) if n >= 11 and closes[-11] > 0 else None
     returns = [(closes[i] - closes[i - 1]) / closes[i - 1] for i in range(max(1, n - 20), n) if closes[i - 1] > 0]
     volatility_20 = round(pstdev(returns), 6) if len(returns) >= 2 else None
+    price_extension_atr = (
+        round((closes[-1] - ma20) / atr14, 4)
+        if (ma20 is not None and atr14 is not None and atr14 > 0)
+        else None
+    )
+    volatility_regime = "insufficient_history"
+    if n >= 30 and atr14 is not None and atr14 > 0:
+        recent_ranges = [highs[i] - lows[i] for i in range(n - 5, n)]
+        prior_ranges = [highs[i] - lows[i] for i in range(n - 25, n - 5)]
+        mean_recent = fmean(recent_ranges)
+        mean_prior = fmean(prior_ranges) if prior_ranges else 0.0
+        if mean_prior > 0:
+            ratio = mean_recent / mean_prior
+            if ratio >= 1.25:
+                volatility_regime = "expanding"
+            elif ratio <= 0.75:
+                volatility_regime = "contracting"
+            else:
+                volatility_regime = "normal"
+
+    last_bar_range = highs[-1] - lows[-1]
+    abnormal_candle_flag = bool(atr14 is not None and atr14 > 0 and last_bar_range > 3.0 * atr14)
 
     last_ms = int(bars[-1]["ms"])
     last_dt = datetime.fromtimestamp(last_ms / 1000.0, tz=timezone.utc)
+    is_rollover_window = last_dt.hour in (21, 22)
+    spread_last_val = spreads[-1] if spreads else None
+    tv_mean = round(fmean(tick_vols), 2) if tick_vols else None
+    tv_last = tick_vols[-1] if tick_vols else None
+    if spread_last_val is not None and spread_last_val > 60:
+        liquidity_proxy = "thin_or_wide_spread"
+    elif tv_last is not None and tv_mean and tv_last >= tv_mean * 1.2:
+        liquidity_proxy = "active_broker_tick_activity"
+    elif tv_last is not None and tv_mean and tv_last <= tv_mean * 0.5:
+        liquidity_proxy = "quiet_broker_tick_activity"
+    else:
+        liquidity_proxy = "normal_broker_tick_activity"
 
     return {
         "timeframe": tf,
@@ -155,24 +203,34 @@ def compute_timeframe_features(bars: list[dict[str, Any]], timeframe: str) -> di
         "last_bar_utc": last_dt.isoformat(),
         "last_close": closes[-1],
         "trend_direction": trend,
+        "trend_regime_phase": trend_regime_phase,
         "ma_20": round(ma20, 4) if ma20 is not None else None,
         "ma_60": round(ma60, 4) if ma60 is not None else None,
         "market_structure": structure,
+        "confirmed_bos_state": confirmed_bos_state,
         "latest_swing_high": swing_highs[-1] if swing_highs else None,
         "latest_swing_low": swing_lows[-1] if swing_lows else None,
+        "swing_confirmation_causal": True,
         "breakout_state": breakout_state,
+        "range_20_high": range_high,
+        "range_20_low": range_low,
         "range_20_width": range_width,
         "atr_14": atr14,
+        "price_extension_atr": price_extension_atr,
+        "volatility_regime": volatility_regime,
+        "abnormal_candle_flag": abnormal_candle_flag,
         "rsi_14": rsi14,
         "momentum_10_pct": momentum_10_pct,
         "volatility_20_returns_std": volatility_20,
-        "spread_last": spreads[-1] if spreads else None,
+        "spread_last": spread_last_val,
         "spread_mean": round(fmean(spreads), 4) if spreads else None,
-        "tick_volume_last": tick_vols[-1] if tick_vols else None,
-        "tick_volume_mean": round(fmean(tick_vols), 2) if tick_vols else None,
+        "tick_volume_last": tv_last,
+        "tick_volume_mean": tv_mean,
+        "liquidity_proxy": liquidity_proxy,
         "volume_basis": "broker_tick_volume_not_exchange_volume",
         "is_exchange_volume": False,
         "session_context": classify_utc_session(last_dt.hour),
+        "is_rollover_or_maintenance_window": is_rollover_window,
         "gap_or_interruption_count": gap_count,
     }
 
