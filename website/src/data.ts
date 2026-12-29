@@ -220,7 +220,7 @@ export const LEARNING_STEPS = [
 export interface RoadmapMilestone {
   version: string;
   title: string;
-  status: 'Implemented' | 'Offline Verified' | 'Live Non-Executing Verified' | 'Pending Authorization';
+  status: 'Implemented' | 'Offline Verified' | 'Live Non-Executing Verified' | 'Live Demo Infra Verified' | 'Pending Authorization';
   tone: 'success' | 'info' | 'warning';
   detail: string;
 }
@@ -241,37 +241,38 @@ export const ROADMAP_ITEMS: RoadmapMilestone[] = [
     detail: 'Append-only memory with correction overlays, failure taxonomy, V1.6.2 matched learning harness, and 21 frozen V1.7.3 experimental arms (awaiting separate run approval).',
   },
   {
-    version: 'V1.8 – V1.8.2',
-    title: 'Native Zero-DLL MT5 Demo Bridge & Dual-Engine Runtime',
-    status: 'Live Non-Executing Verified',
+    version: 'V1.8 – V1.9.2b',
+    title: 'Unified Workspace, Clock Verification & Native Demo Infrastructure Proof',
+    status: 'Live Demo Infra Verified',
     tone: 'info',
-    detail: 'Compiled MQL5 EA (21-field HMAC-SHA256, single-instance lock, 5 distinct broker IDs), live non-executing demo heartbeats, and headless Engine A / Engine B OS processes.',
+    detail: '14-page Dorillo-aligned workspace, winter-only UTC+2 clock normalization, `.cmd.txt` authenticated IPC, and verified single-trade native demo fill + manual SL override + halt-first closure (classified exclusively as infrastructure test; not strategy profitability).',
   },
   {
-    version: 'V1.9 – V1.9.1',
-    title: 'Unified Intelligence Workspace, Clock Diagnostics & Public Identity',
-    status: 'Live Non-Executing Verified',
-    tone: 'info',
-    detail: '14-page Dorillo-aligned workspace (-70.4% initial JS), bounded 30-minute live read-only MT5 integration session, offline seasonal EET/EEST normalizer, and official GitHub Pages site.',
+    version: 'V1.9.3 – V2.0-rc1',
+    title: 'Autonomous Dual-Engine Supervision, Isolation & Bounded Demo Runtime',
+    status: 'Offline Verified',
+    tone: 'success',
+    detail: 'Engine A 11-state lifecycle & passive disconnect recovery, Engine B 13-state workload & storage/env isolation, 16 GB local Resource Guard, hard memory_eligible gate, 6 separated performance buckets, and V1.9.5 bounded autonomous demo runtime.',
   },
   {
     version: 'Next Gate',
-    title: 'Windows Time Recovery, Seasonal Clock Sign-Off & Single-Intent Demo Smoke Test',
+    title: '2-Hour Live Observation, Strategy Validation & Matched Learning Benchmark',
     status: 'Pending Authorization',
     tone: 'warning',
-    detail: 'Requires administrator Windows Time sync, seasonal broker UTC/DST sign-off to clear Gate #3, and explicit single-intent operator approval. Real-money execution remains permanently prohibited.',
+    detail: 'Awaits separate operator authorizations for 2-hour read-only soak, V1.7.3/V1.6.2 historical studies, and supervised demo cohorts once a strategy passes validation. Real-money execution remains permanently prohibited.',
   },
 ];
 
 export const DOC_LINKS = [
   { title: 'Installation & Quick Start', desc: 'Windows 11 / XAMPP / Python 3.12 setup and zero-credential synthetic demo.', href: `${REPO_URL}#quick-start` },
+  { title: 'V2.0 Release Architecture & Acceptance', desc: 'Engine A/B lifecycles, isolation boundaries, learning semantics, and release criteria.', href: `${REPO_URL}/blob/main/docs/V2_0_INTEGRATED_RELEASE_REPORT.md` },
   { title: 'System Architecture', desc: 'Dual-engine separation, local storage boundaries, and component contracts.', href: `${REPO_URL}/blob/main/docs/ARCHITECTURE.md` },
   { title: 'Research Methodology', desc: 'Chronological splits, protected holdouts, benchmark discipline, and cost realism.', href: `${REPO_URL}/blob/main/docs/RESEARCH_METHODOLOGY.md` },
-  { title: 'Native MT5 Integration', desc: 'Zero-DLL MQL5 bridge, 21-field HMAC-SHA256 IPC, and 5-ID reconciliation.', href: `${REPO_URL}/blob/main/docs/MT5_INTEGRATION.md` },
-  { title: 'Demo Execution Runbook', desc: 'Non-circular 10-point activation gates and single-intent smoke test procedure.', href: `${REPO_URL}/blob/main/docs/DEMO_EXECUTION_RUNBOOK.md` },
+  { title: 'Native MT5 Integration', desc: 'Zero-DLL MQL5 bridge, `.cmd.txt` HMAC-SHA256 IPC, and 5-ID reconciliation.', href: `${REPO_URL}/blob/main/docs/MT5_INTEGRATION.md` },
+  { title: 'Demo Execution Runbook', desc: 'Non-circular 10-point activation gates and halt-first verification procedures.', href: `${REPO_URL}/blob/main/docs/DEMO_EXECUTION_RUNBOOK.md` },
   { title: 'Risk Management Policy', desc: 'Allocated capital cap, strict 0.01-lot flooring, loss breakers, and manual override.', href: `${REPO_URL}/blob/main/docs/RISK_MANAGEMENT.md` },
-  { title: 'Clock Recovery Runbook', desc: 'Windows Time diagnostics, MetaQuotes-Demo probe evidence, and DST rules.', href: `${REPO_URL}/blob/main/docs/CLOCK_RECOVERY_RUNBOOK.md` },
+  { title: 'Clock Recovery Runbook', desc: 'Windows Time diagnostics, MetaQuotes-Demo winter policy, and DST rules.', href: `${REPO_URL}/blob/main/docs/CLOCK_RECOVERY_RUNBOOK.md` },
   { title: 'Local Operation Guide', desc: 'Headless Engine A & Engine B PowerShell supervision and clean shutdown.', href: `${REPO_URL}/blob/main/docs/LOCAL_OPERATION_GUIDE.md` },
-  { title: 'Changelog', desc: 'Versioned history of verified engineering milestones from V1.0 through V1.9.1.', href: `${REPO_URL}/blob/main/CHANGELOG.md` },
+  { title: 'Changelog', desc: 'Versioned history of verified engineering milestones from V1.0 through V2.0.0-rc1.', href: `${REPO_URL}/blob/main/CHANGELOG.md` },
   { title: 'Roadmap & Status', desc: 'Honest separation of implemented, verified, and pending-authorization work.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
 ];

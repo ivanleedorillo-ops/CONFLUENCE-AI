@@ -4,6 +4,36 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V2.0.0-rc1] — Integrated V1.9.3, V1.9.4, V1.9.5 & V2.0 Autonomous Research & Demo Laboratory Release Candidate (2026-12-30)
+
+### V1.9.2b Native Execution Infrastructure Verification Closure
+- Completed the first verified single-trade native MT5 demo infrastructure test (`XAUUSD SELL 0.01`, entry `3573.38`, initial SL `3588.42` → manually modified SL `3583.42`, TP `3550.92`, halt-first disable before manual client close at `3561.09`, realized `+$12.29`, distinct opening/closing order & deal tickets reconciled, manual-override detection confirmed in `~0.31s`, post-closure `0` open positions / `0` pending orders / `0` active grants / `0` unresolved intents, `0` research memory changes). Classified exclusively as `native_demo_infrastructure_test` (`infrastructure_test_trade = true`, `memory_eligible = false`, `autonomous_strategy_eligible = false`). Proves infrastructure reliability only, not strategy profitability.
+
+### V1.9.3 — Autonomous Dual-Engine Lifecycle, Passive Recovery, OS/Storage Isolation & Research Eligibility Guard
+- Added explicit 11-state `EngineALifecycleState` (`STOPPED` through `RECOVERING`) mapped cleanly onto `OperatingModeMachine` in `engine/execution/modes.py` and `engine/execution/engine_a_supervisor.py` with append-only incident logging (`checkpoints/engine_a_incidents.jsonl`).
+- Added fail-closed `PassiveRecoveryTracker` requiring `>= 3` consecutive advancing fresh EA heartbeats with verified demo account/terminal/protocol/clock/reconciliation state before restoring passive `MT5_OBSERVATION` only (never reissuing grants, replaying commands, extending sessions, resuming entries, or clearing uncertain quarantine).
+- Added real Engine B security isolation (`engine/execution/isolation.py`, CLI `v20-isolation-audit`): minimal environment allowlist (`CONFLUENCE_ENGINE_ROLE=engine_b_isolated`, `CONFLUENCE_EXECUTION_AUTHORITY=DENIED`), `EngineBStorageGuard` denying bridge secrets/inbox/grants/intents/frozen-strategy/holdouts, verified live restricted subprocess boundary probe (`8/8` denials, `2/2` approved writes, `bridge_secret.txt` NTFS owner-only verified), and transparent reporting of the remaining non-admin OS-user separation blocker.
+- Added strict post-trade `evaluate_post_trade_memory_eligibility()` gate (`memory_eligible is True`), idempotent `RejectedMemoryAdmissionLog` (`trade_journal/rejected_memory_admissions.jsonl`), and schema-versioned one-way `InterEngineEventPipeline` (`engine/execution/research_pipeline.py`) wired directly into Engine A and Engine B (`engine/execution/runtime_workers.py`).
+
+### V1.9.4 — Continuous Engine B Lifecycle, 16 GB Local Resource Guard, Curriculum & Causal Multi-Dimensional MTF
+- Added observable 13-state `EngineBWorkloadState`, durable `EngineBControlStore` (pause/resume/cancel/checkpoint via CLI `engine-b-control` and Laravel controller), and V1.9.4 provider governance ceilings (`5 req / 12k tok` per job, `25 req / 50k tok` per UTC day, `0` retries; external NVIDIA disabled by default) in `engine/execution/engine_b_runtime.py`.
+- Added real host RAM/disk `LocalHardwareResourceGuard` (`engine/execution/resource_guard.py`, Win32 `GlobalMemoryStatusEx` + POSIX fallback) prioritizing Engine A responsiveness by pausing Engine B under elevated pressure and rejecting new execution under critical pressure.
+- Added `HistoricalResearchCurriculum` (`engine/data/curriculum.py`, CLI `v20-curriculum-status`) supporting `1M`/`3M`/`6M`/`1Y`/`MULTI_YEAR` chronological windows across validated XAUUSD/EURUSD archives strictly clamped at sealed holdout cutoff `2026-09-28T00:00:00Z`.
+- Extended `engine/execution/market_intelligence.py` with causal confirmed break-of-structure (`confirmed_bos_state`), `trend_regime_phase`, `price_extension_atr`, `volatility_regime`, `abnormal_candle_flag`, `is_rollover_or_maintenance_window`, and explicitly labeled `broker_tick_volume_not_exchange_volume` liquidity proxy.
+- Added 4-domain trade failure attribution (`strategy_related`, `execution_related`, `infrastructure_related`, `human_related`) to `agents/failure_taxonomy.py` blocking single-trade automatic strategy modification or promotion.
+
+### Scientific Strategy Validation & V1.9.5 — Bounded Autonomous Demo Runtime & Broker Cost Calibration
+- Added V2.0 stage equivalence mapping, provenance metadata, and authoritative `NO_VALIDATED_STRATEGY_AVAILABLE` eligibility summary to `agents/strategy_lifecycle.py` plus consolidated `evaluate_candidate_evidence()` (DSR, Holm adjustment, `None` for undefined metrics, holdout guard) in `agents/candidate_evaluator.py`.
+- Added `BrokerCostCalibrationTracker` (`engine/execution/cost_calibration.py`) retaining conservative cost buffers until statistically sufficient observed fill samples (`>= 20`) exist.
+- Added `V195BoundedDemoPolicy`, `BoundedAutonomousDemoRuntime` (16-step deterministic workflow, UTC daily entry cap `3/day`, `>= 30m` post-stop-out cooldown, `NO_TRADE_INSUFFICIENT_RISK_BUDGET`, explicit non-liquidating `SessionEndExposurePolicy`), and Experiment 3 `compare_shadow_vs_deterministic_replay()` in `engine/execution/autonomous_session.py`.
+
+### V2.0 — Unified Intelligence Workspace Completion & Operations Consolidation
+- Upgraded `/api/v18/status` snapshot (`version: "2.0.0-rc1"`) with Engine A/B lifecycle telemetry, Resource Guard, OS Isolation Audit, Cost Calibration, Strategy Eligibility, V1.9.5 bounded policy state, and Section 16 Release Acceptance Matrix.
+- Updated `TradeJournalWorkspace.tsx` (6 isolated performance buckets including `Native Demo — Infrastructure Test`, Broker Cost Calibration card, fixed Python schema field bindings), `SystemHealthWorkspace.tsx` (12 subsystems + V2.0 Release Acceptance Matrix), `RiskSafetyWorkspace.tsx` (exact `80 pts` / risk limit alignment), `OverviewWorkspace.tsx`, `AdaptiveLearningWorkspace.tsx`, `AiResearchTeamWorkspace.tsx`, and consolidated PowerShell launchers (`scripts/start-lab.ps1`, `scripts/lab-status.ps1`).
+- Verified offline: `326` Python tests passing (`2` skipped), `48` Laravel tests (`711` assertions), `tsc --noEmit` `0` errors, `web/` & `website/` Vite builds green, `240/240` protected files SHA-256 identical before/after, and live localhost HTTP `200` API & HTML verified.
+
+---
+
 ## [V1.9.2b] — Live MT5 IPC Extension Repair, Mutually Authenticated Non-Trading Handshake & Evidence-Based Quarantine Reconciliation (2026-12-29)
 
 ### Root Cause Established Live & Fixed

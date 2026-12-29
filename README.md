@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-124c37?style=flat-square" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/Version-V1.9.2-146043?style=flat-square" alt="Version V1.9.2" />
+  <img src="https://img.shields.io/badge/Version-V2.0.0--rc1-146043?style=flat-square" alt="Version V2.0.0-rc1" />
   <img src="https://img.shields.io/badge/Python-3.12-287353?style=flat-square" alt="Python 3.12" />
   <img src="https://img.shields.io/badge/Laravel-13-124c37?style=flat-square" alt="Laravel 13" />
   <img src="https://img.shields.io/badge/React-19_%2B_TypeScript-146043?style=flat-square" alt="React 19 + TypeScript" />
@@ -67,10 +67,18 @@ Every output explicitly separates five epistemic categories:
 | **Deterministic Backtesting** | Reproducible `next-bar-open` execution, conservative intrabar SL/TP resolution, realized vs. mark-to-market curves, OOS benchmarks, and 1x–3x cost stress. |
 | **Five-Agent Research Team** | Five specialized roles (`Market Analyst`, `Strategy Researcher`, `Risk Analyst`, `Backtest Reviewer`, `Research Coordinator`) with zero arbitrary code generation. |
 | **Adaptive Research Memory** | Append-only JSONL memory with epistemic labels, holdout-leakage blocking, non-destructive correction overlays, and 2-axis failure classification. |
-| **Guarded MT5 Demo Bridge** | Zero-DLL compiled MQL5 EA (`confluence-mt5-bridge-v1.8.2`), 21-field HMAC-SHA256 local file IPC, single-instance lock, and 5 distinct broker identifiers. |
-| **Dual-Engine Local Runtime** | Independent OS processes separating live MT5 observation (`Engine A`) from offline research & post-trade review (`Engine B`). |
-| **Deterministic Risk Gate** | Independent allocated strategy capital cap, `<= 1.0%` risk ceiling, strict `0.01`-lot flooring, mandatory protective SL, and human MT5 override precedence. |
-| **Unified 14-Page Workspace** | Collapsible 3-group navigation, Light Editorial & Deep Pine Dark themes, `Ctrl+K` Global Search, 10-concept Operator Glossary, and interactive charts. |
+| **Guarded MT5 Demo Bridge** | Zero-DLL compiled MQL5 EA (`confluence-mt5-bridge-v1.9.2b`), `.cmd.txt` atomic IPC, canonical `bridge_secret.txt`, HMAC-SHA256 mutual handshakes, single-instance lock, and 5 distinct broker identifiers. |
+| **Dual-Engine Local Runtime** | Independent OS processes separating live MT5 supervision (`Engine A`, 11-state lifecycle & passive disconnect recovery) from isolated historical research (`Engine B`, 13-state workload lifecycle, env allowlist, storage path guard, and 16 GB hardware Resource Guard). |
+| **Deterministic Risk Gate** | Independent allocated strategy capital cap, `<= 1.0%` risk ceiling, strict `0.01`-lot flooring (`NO_TRADE_INSUFFICIENT_RISK_BUDGET`), mandatory protective SL, conservative cost-buffer retention, and human MT5 override precedence. |
+| **Unified 14-Page Workspace** | Collapsible 3-group navigation, Light Editorial & Deep Pine Dark themes, `Ctrl+K` Global Search, 10-concept Operator Glossary, 6 separated performance buckets, interactive charts, and V2.0 Release Acceptance Matrix. |
+
+### Why CONFLUENCE AI Is Not a Basic LLM-to-Broker Bot
+
+- **Deterministic execution authority:** Live strategy evaluation, position sizing, risk breakers, and order dispatch are 100% deterministic Python + MQL5 code; no LLM holds broker APIs or execution credentials.
+- **Persistent, leak-proof research memory:** Post-trade memory admission strictly requires `memory_eligible is True`; infrastructure tests and human-modified trades are logged in an idempotent rejection audit without contaminating learning memory.
+- **Historical experiments & matched validation:** Supports configurable chronological curricula (`1M`–`MULTI_YEAR`) clamped at the sealed `2026-09-28` holdout cutoff, preserving falsified findings and matched V1.6.2 Arms A/B/C definitions.
+- **Independent risk & human-override governance:** Human MT5 edits override AI within seconds (`MANUAL_TAKEOVER` / `MANUAL_OVERRIDE_SUSPENDED`), Emergency Stop revokes grants without silently auto-liquidating open exposure, and conservative broker cost buffers are never retired on small samples.
+- **Evidence-based strategy lifecycle:** When no candidate passes out-of-sample and shadow criteria, the system explicitly reports `NO_VALIDATED_STRATEGY_AVAILABLE` while remaining safely operational in observation and shadow modes. See [docs/V2_0_INTEGRATED_RELEASE_REPORT.md](docs/V2_0_INTEGRATED_RELEASE_REPORT.md).
 
 ---
 

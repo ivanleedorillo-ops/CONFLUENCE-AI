@@ -1,5 +1,26 @@
 # Implementation status
 
+## V2.0.0-rc1 — Integrated V1.9.3, V1.9.4, V1.9.5 & V2.0 Release Candidate
+
+**Status:** All non-restricted offline implementation phases (V1.9.3 Engine A lifecycle & passive recovery, Engine B process/storage isolation & strict `memory_eligible is True` gate; V1.9.4 13-state Engine B workload lifecycle, 16 GB local hardware Resource Guard, historical curriculum, extended causal MTF intelligence, 4-domain failure attribution; Scientific Strategy Validation & V1.9.5 bounded autonomous demo runtime, Broker Cost Calibration & Shadow Replay Comparator; V2.0 Unified Intelligence Workspace & PowerShell ops consolidation) are **Implemented and Offline Verified** (`326` Python tests passing / `2` skipped, `48` Laravel tests / `711` assertions passing, `tsc --noEmit` `0` errors, `web/` & `website/` production builds green, `240/240` protected data files SHA-256 preserved byte-for-byte).
+
+### Section 16 Release Acceptance Matrix
+
+| Capability | Verification Tier | Authoritative Evidence & Gate |
+|---|---|---|
+| V1.9.2b Native MT5 Demo Fill, 5-ID Reconciliation & Manual Override | `LIVE_DEMO_VERIFIED` | Single-trade `XAUUSD SELL 0.01` infrastructure test completed (`3573.38` → manual SL `3583.42` detected in `~0.31s` → halt-first manual close `3561.09`, `+$12.29`), classified strictly as `native_demo_infrastructure_test` (`memory_eligible = false`), `0` open exposure/grants/unresolved intents. Proves infrastructure only, not strategy profitability. |
+| V1.9.3 Periodic W32Time/NTP Clock Maintenance & Winter Policy | `LIVE_READ_ONLY_VERIFIED` | `6/6` live periodic read-only refreshes succeeded (`max |offset| <= 0.16s`); winter-only `UTC+2` policy expires `2027-03-28T00:00:00Z`; summer `UTC+3` unverified. |
+| V1.9.3 Engine A 11-State Lifecycle & Passive Disconnect Recovery | `OFFLINE_VERIFIED` | Multi-heartbeat passive recovery (`>= 3` heartbeats, observation-only, `0` grant reissue) verified in `test_v20_integrated_laboratory.py`; live 2-hour observation soak (Experiment 2) awaits separate authorization. |
+| V1.9.3 Engine B Security Isolation Boundary | `BLOCKED` *(OS-User Tier)* / `OFFLINE_VERIFIED` *(Process/Storage Tier)* | Env allowlist & `EngineBStorageGuard` verified via live restricted subprocess probe (`8/8` denials, `2/2` approved writes, `bridge_secret.txt` owner-only NTFS ACL); dedicated least-privilege Windows user account awaits explicit admin authorization. |
+| V1.9.3 Strict Post-Trade Memory Eligibility Gate & One-Way Event Queue | `OFFLINE_VERIFIED` | Hard `memory_eligible is True` gate & idempotent `rejected_memory_admissions.jsonl` verified; `$12.29` infrastructure trade permanently excluded (`65` records / `19` overlays untouched). |
+| V1.9.4 Engine B 13-State Lifecycle, 16 GB Resource Guard & Causal MTF | `OFFLINE_VERIFIED` | Pause/resume/cancel, RAM/disk backpressure, `1M`–`MULTI_YEAR` curriculum clamped at `2026-09-28`, causal BOS/ATR/volatility features, and 4-domain failure attribution verified offline. |
+| V1.9.5 Experiment 1 Offline Dual-Engine Simulation & Shadow Comparator | `MOCK_INTEGRATION_VERIFIED` | Complete 16-step deterministic bounded demo flow verified against HMAC-signed `MockBrokerTransport` (`0` live orders, `0` NVIDIA calls), including daily cap, 30m cooldown, `NO_TRADE_INSUFFICIENT_RISK_BUDGET`, and shadow-vs-replay audit. |
+| V1.9.5 Autonomous Demo Cohort (Experiment 4) | `NOT_AUTHORIZED` | Blocked on validated strategy promotion (`NO_VALIDATED_STRATEGY_AVAILABLE`) and per-session operator authorization. |
+| V1.6.2 Matched Learning-Effectiveness Comparison (Experiment 5) | `NOT_AUTHORIZED` | Original predeclared Arms A/B/C preserved untouched; production NVIDIA NIM run awaits separate budget authorization. |
+| Strategy Profitability / Empirical Learning Uplift | `BLOCKED` | `NO_VALIDATED_STRATEGY_AVAILABLE`; prior negative & falsified historical XAUUSD findings preserved honestly. |
+
+See [V2.0 Integrated Release Report](docs/V2_0_INTEGRATED_RELEASE_REPORT.md).
+
 ## V1.9.2 — Secure Publication, Winter Clock Activation & Production Normalization Validation
 
 **Status:**
