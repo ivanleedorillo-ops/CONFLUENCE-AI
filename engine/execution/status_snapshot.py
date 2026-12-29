@@ -298,11 +298,32 @@ def build_v18_laboratory_snapshot(
     windows_evidence_age_sec: float | None = None
     if run_live_clock_query:
         windows_clock_payload = capture_fresh_windows_clock_evidence(data_root=storage.root)
+        # Re-sample UTC timestamp & live EA heartbeat immediately after blocking NTP probe
+        now_dt = datetime.now(timezone.utc)
+        now_epoch = now_dt.timestamp()
+        eff_winter_policy = clock_policy_store.load_effective_policy(now_utc=now_dt)
+        if effective_bridge_root is not None and effective_bridge_root.is_dir():
+            try:
+                hb_post = LocalBridgeFilesystem(effective_bridge_root).read_heartbeat()
+                if hb_post is not None:
+                    heartbeat_data = hb_post.model_dump()
+                    heartbeat_age_sec = round(hb_post.age_seconds(), 2)
+                    heartbeat_fresh = -5.0 <= heartbeat_age_sec <= 15.0
+                    fresh_ea_connected = bool(heartbeat_fresh and heartbeat_data.get("terminal_connected"))
+                    if fresh_ea_connected and heartbeat_data.get("quote_time_msc") is not None:
+                        raw_q_msc = heartbeat_data.get("quote_time_msc")
+                        quote_shadow_winter_age_sec = round(now_epoch - ((float(raw_q_msc) / 1000.0) - 7200.0), 3)
+                        quote_fresh_shadow_eet = bool(-2.0 <= quote_shadow_winter_age_sec <= 10.0)
+                        market_likely_closed_or_quote_frozen = not quote_fresh_shadow_eet
+                        market_feed_continuous = quote_fresh_shadow_eet
+            except Exception:
+                pass
         windows_evidence_age_sec = 0.0
     else:
         cached_wc, cached_age = load_fresh_windows_clock_evidence(
             storage.root,
             max_age_seconds=eff_winter_policy.max_clock_evidence_age_seconds,
+            max_future_skew_seconds=2.0,
             now_utc=now_dt,
         )
         windows_clock_payload = cached_wc

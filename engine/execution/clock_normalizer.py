@@ -719,9 +719,11 @@ def load_fresh_windows_clock_evidence(
     data_root: Path,
     *,
     max_age_seconds: float = 900.0,
+    max_future_skew_seconds: float = 2.0,
     now_utc: datetime | None = None,
 ) -> tuple[dict[str, Any] | None, float | None]:
-    """Load persisted Windows Time + NTP evidence ONLY if strictly fresh (<= max_age_seconds)."""
+    """Load persisted Windows Time + NTP evidence ONLY if strictly fresh (<= max_age_seconds)
+    and not future-dated beyond max_future_skew_seconds (default 2.0s)."""
     target = Path(data_root) / WINDOWS_CLOCK_EVIDENCE_REL_PATH
     if not target.is_file():
         return None, None
@@ -735,8 +737,358 @@ def load_fresh_windows_clock_evidence(
         cap_dt = datetime.fromisoformat(cap_iso).astimezone(timezone.utc)
         now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         age = round((now - cap_dt).total_seconds(), 3)
-        if age < -5.0 or age > float(max_age_seconds):
+        if age < -abs(float(max_future_skew_seconds)) or age > float(max_age_seconds):
             return None, age
         return raw, max(0.0, age)
     except Exception:
         return None, None
+
+
+def validate_windows_clock_evidence(
+    evidence: dict[str, Any] | None,
+    *,
+    max_ntp_offset_seconds: float = 1.0,
+) -> dict[str, Any]:
+    """Strictly validate read-only Windows Time + independent NTP evidence without modifying OS time."""
+    if not isinstance(evidence, dict):
+        return {
+            "valid": False,
+            "windows_time_synchronized": False,
+            "ntp_offsets_within_1s": False,
+            "max_abs_offset_seconds": None,
+            "reason": "missing_or_invalid_clock_evidence",
+        }
+    if evidence.get("correction_applied", False) is not False:
+        return {
+            "valid": False,
+            "windows_time_synchronized": False,
+            "ntp_offsets_within_1s": False,
+            "max_abs_offset_seconds": None,
+            "reason": "clock_mutation_prohibited_in_evidence",
+        }
+    raw_offsets = evidence.get("offset_seconds")
+    offsets: list[float] = []
+    if isinstance(raw_offsets, list):
+        for val in raw_offsets:
+            try:
+                fval = float(val)
+                if fval == fval and abs(fval) != float("inf"):
+                    offsets.append(fval)
+            except (TypeError, ValueError):
+                return {
+                    "valid": False,
+                    "windows_time_synchronized": False,
+                    "ntp_offsets_within_1s": False,
+                    "max_abs_offset_seconds": None,
+                    "reason": "malformed_ntp_offset_value",
+                }
+    max_abs = round(max(abs(x) for x in offsets), 6) if offsets else None
+    ntp_ok = bool(offsets) and max_abs is not None and max_abs <= float(max_ntp_offset_seconds)
+    service_ok = str(evidence.get("service", "")).strip().lower() == "running"
+    source_str = str(evidence.get("source") or "").strip()
+    source_ok = bool(source_str) and "cmos" not in source_str.lower()
+    leap_ok = not str(evidence.get("leap") or "").strip().startswith("3")
+    sync_ok = service_ok and source_ok and leap_ok and ntp_ok
+    reason: str | None = None
+    if not service_ok:
+        reason = "w32time_service_not_running"
+    elif not source_ok:
+        reason = "w32time_source_invalid_or_local_cmos"
+    elif not leap_ok:
+        reason = "w32time_leap_unsynchronized"
+    elif not offsets:
+        reason = "independent_ntp_offsets_missing"
+    elif not ntp_ok:
+        reason = f"independent_ntp_offset_exceeds_{max_ntp_offset_seconds}s"
+    return {
+        "valid": sync_ok and ntp_ok,
+        "windows_time_synchronized": sync_ok,
+        "ntp_offsets_within_1s": ntp_ok,
+        "max_abs_offset_seconds": max_abs,
+        "reason": reason,
+    }
+
+
+class EngineAClockMaintenanceManager:
+    """Bounded periodic read-only W32Time/NTP evidence refresher for authorized MT5 sessions.
+
+    NON-NEGOTIABLE INVARIANTS:
+    - Refresh interval strictly <= 600s; evidence TTL strictly <= 900s; max NTP offset <= 1.0s.
+    - NEVER modifies the operating-system clock (`correction_applied = False`).
+    - NEVER renews, extends, or auto-activates an expired or inactive winter clock policy.
+    - NEVER issues execution grants, activates the EA, or touches historical quarantined samples.
+    - Always re-samples UTC and monotonic clocks immediately after a blocking refresh completes.
+    - Detects OS wall-clock jumps (> 5.0s divergence from monotonic elapsed) and forces immediate
+      read-only re-verification, failing closed if evidence is stale, future-dated, or invalid.
+    """
+
+    MAX_ALLOWED_REFRESH_INTERVAL_SECONDS = 600.0
+    MAX_ALLOWED_EVIDENCE_TTL_SECONDS = 900.0
+    MAX_ALLOWED_NTP_OFFSET_SECONDS = 1.0
+    MAX_ALLOWED_FUTURE_SKEW_SECONDS = 2.0
+
+    def __init__(
+        self,
+        *,
+        data_root: Path,
+        refresh_interval_seconds: float = 540.0,
+        evidence_ttl_seconds: float = 900.0,
+        max_ntp_offset_seconds: float = 1.0,
+        max_future_skew_seconds: float = 2.0,
+        retry_backoff_seconds: float = 30.0,
+        clock_jump_threshold_seconds: float = 5.0,
+        capture_fn: Any | None = None,
+        utc_now_fn: Any | None = None,
+        monotonic_fn: Any | None = None,
+    ) -> None:
+        if refresh_interval_seconds <= 0.0 or refresh_interval_seconds > self.MAX_ALLOWED_REFRESH_INTERVAL_SECONDS:
+            raise ValueError(
+                f"refresh_interval_seconds must be within (0, {self.MAX_ALLOWED_REFRESH_INTERVAL_SECONDS}] seconds."
+            )
+        if evidence_ttl_seconds <= 0.0 or evidence_ttl_seconds > self.MAX_ALLOWED_EVIDENCE_TTL_SECONDS:
+            raise ValueError(
+                f"evidence_ttl_seconds must be within (0, {self.MAX_ALLOWED_EVIDENCE_TTL_SECONDS}] seconds."
+            )
+        if max_ntp_offset_seconds <= 0.0 or max_ntp_offset_seconds > self.MAX_ALLOWED_NTP_OFFSET_SECONDS:
+            raise ValueError(
+                f"max_ntp_offset_seconds must be within (0, {self.MAX_ALLOWED_NTP_OFFSET_SECONDS}] seconds."
+            )
+        if max_future_skew_seconds < 0.0 or max_future_skew_seconds > self.MAX_ALLOWED_FUTURE_SKEW_SECONDS:
+            raise ValueError(
+                f"max_future_skew_seconds must be within [0, {self.MAX_ALLOWED_FUTURE_SKEW_SECONDS}] seconds."
+            )
+        if retry_backoff_seconds < 0.0:
+            raise ValueError("retry_backoff_seconds must be >= 0.")
+
+        self.data_root = Path(data_root)
+        self.refresh_interval_seconds = float(refresh_interval_seconds)
+        self.evidence_ttl_seconds = float(evidence_ttl_seconds)
+        self.max_ntp_offset_seconds = float(max_ntp_offset_seconds)
+        self.max_future_skew_seconds = float(max_future_skew_seconds)
+        self.retry_backoff_seconds = float(retry_backoff_seconds)
+        self.clock_jump_threshold_seconds = float(clock_jump_threshold_seconds)
+        self.capture_fn = capture_fn or (lambda: capture_fresh_windows_clock_evidence(data_root=self.data_root))
+        self.utc_now_fn = utc_now_fn or (lambda: datetime.now(timezone.utc))
+        self.monotonic_fn = monotonic_fn or __import__("time").monotonic
+
+        self._last_success_mono: float | None = None
+        self._last_attempt_mono: float | None = None
+        self._last_wall_utc: datetime | None = None
+        self._last_tick_mono: float | None = None
+        self._clock_jump_unverified: bool = False
+        self.refreshes_attempted = 0
+        self.refreshes_succeeded = 0
+        self.refreshes_failed = 0
+        self.clock_jumps_detected = 0
+        self.last_refresh_utc: str | None = None
+        self.last_refresh_duration_sec: float | None = None
+        self.last_error: str | None = None
+
+    def maybe_refresh_and_load(
+        self,
+        *,
+        policy_store: WinterClockPolicyAuthorizationStore | None = None,
+    ) -> dict[str, Any]:
+        """Run bounded read-only refresh if due, re-sample UTC/monotonic afterward, and return validated state."""
+        store = policy_store or WinterClockPolicyAuthorizationStore(self.data_root)
+        now_before = self.utc_now_fn().astimezone(timezone.utc)
+        mono_before = float(self.monotonic_fn())
+
+        # Detect unexpected OS wall-clock jump (forward or backward) against monotonic clock
+        clock_jump_detected = False
+        clock_jump_delta_sec = 0.0
+        if self._last_wall_utc is not None and self._last_tick_mono is not None:
+            wall_elapsed = (now_before - self._last_wall_utc).total_seconds()
+            mono_elapsed = mono_before - self._last_tick_mono
+            clock_jump_delta_sec = round(wall_elapsed - mono_elapsed, 3)
+            if abs(clock_jump_delta_sec) > self.clock_jump_threshold_seconds:
+                clock_jump_detected = True
+                self._clock_jump_unverified = True
+                self.clock_jumps_detected += 1
+
+        eff_pol_before = store.load_effective_policy(now_utc=now_before)
+        if not eff_pol_before.activated_in_production:
+            self._last_wall_utc = now_before
+            self._last_tick_mono = mono_before
+            return {
+                "now_utc": now_before,
+                "monotonic_sec": mono_before,
+                "policy_active": False,
+                "effective_policy": eff_pol_before,
+                "refreshed": False,
+                "refresh_attempted": False,
+                "refresh_duration_sec": None,
+                "clock_jump_detected": clock_jump_detected,
+                "clock_jump_delta_sec": clock_jump_delta_sec,
+                "evidence": None,
+                "evidence_age_seconds": None,
+                "validation": validate_windows_clock_evidence(None, max_ntp_offset_seconds=self.max_ntp_offset_seconds),
+                "fail_closed_reason": "winter_clock_policy_inactive_or_expired",
+                "telemetry": self.telemetry_snapshot(evidence_age_seconds=None, max_abs_offset_seconds=None, fail_closed_reason="winter_clock_policy_inactive_or_expired"),
+            }
+
+        ev_before, age_before = load_fresh_windows_clock_evidence(
+            self.data_root,
+            max_age_seconds=min(self.evidence_ttl_seconds, eff_pol_before.max_clock_evidence_age_seconds),
+            max_future_skew_seconds=self.max_future_skew_seconds,
+            now_utc=now_before,
+        )
+        val_before = validate_windows_clock_evidence(ev_before, max_ntp_offset_seconds=self.max_ntp_offset_seconds)
+
+        mono_due = (
+            self._last_success_mono is not None
+            and (mono_before - self._last_success_mono) >= self.refresh_interval_seconds
+        )
+        wall_due = age_before is None or age_before >= self.refresh_interval_seconds
+        evidence_unhealthy = ev_before is None or not val_before["valid"]
+        need_refresh = clock_jump_detected or self._clock_jump_unverified or evidence_unhealthy or wall_due or mono_due
+
+        backoff_allows = (
+            clock_jump_detected
+            or self._last_attempt_mono is None
+            or (mono_before - self._last_attempt_mono) >= self.retry_backoff_seconds
+        )
+
+        refreshed = False
+        refresh_attempted = False
+        refresh_duration_sec: float | None = None
+        if need_refresh and backoff_allows:
+            refresh_attempted = True
+            self.refreshes_attempted += 1
+            self._last_attempt_mono = mono_before
+            start_mono = mono_before
+            try:
+                captured = self.capture_fn()
+                end_mono = float(self.monotonic_fn())
+                refresh_duration_sec = round(max(0.0, end_mono - start_mono), 3)
+                self.last_refresh_duration_sec = refresh_duration_sec
+                if isinstance(captured, dict) and captured.get("correction_applied", False) is not False:
+                    raise RuntimeError("Clock evidence reported forbidden OS clock modification.")
+                # Persist returned payload ONLY if custom capture_fn did not already write it cleanly
+                # (default capture_fresh_windows_clock_evidence writes atomically itself).
+                cap_val = validate_windows_clock_evidence(captured if isinstance(captured, dict) else None, max_ntp_offset_seconds=self.max_ntp_offset_seconds)
+                if cap_val["valid"]:
+                    self.refreshes_succeeded += 1
+                    self._last_success_mono = end_mono
+                    self._clock_jump_unverified = False
+                    self.last_error = None
+                    refreshed = True
+                else:
+                    self.refreshes_failed += 1
+                    self.last_error = str(cap_val["reason"] or "invalid_clock_evidence_returned")
+            except Exception as exc:
+                end_mono = float(self.monotonic_fn())
+                refresh_duration_sec = round(max(0.0, end_mono - start_mono), 3)
+                self.last_refresh_duration_sec = refresh_duration_sec
+                self.refreshes_failed += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"
+
+        # CRITICAL: Always re-sample UTC & monotonic timestamps AFTER blocking refresh completes!
+        now_after = self.utc_now_fn().astimezone(timezone.utc)
+        mono_after = float(self.monotonic_fn())
+        if refreshed:
+            self.last_refresh_utc = now_after.isoformat()
+        self._last_wall_utc = now_after
+        self._last_tick_mono = mono_after
+
+        # Re-check policy expiration with post-refresh timestamp (NEVER extends or auto-renews!)
+        eff_pol_after = store.load_effective_policy(now_utc=now_after)
+        if not eff_pol_after.activated_in_production:
+            return {
+                "now_utc": now_after,
+                "monotonic_sec": mono_after,
+                "policy_active": False,
+                "effective_policy": eff_pol_after,
+                "refreshed": refreshed,
+                "refresh_attempted": refresh_attempted,
+                "refresh_duration_sec": refresh_duration_sec,
+                "clock_jump_detected": clock_jump_detected,
+                "clock_jump_delta_sec": clock_jump_delta_sec,
+                "evidence": None,
+                "evidence_age_seconds": None,
+                "validation": validate_windows_clock_evidence(None, max_ntp_offset_seconds=self.max_ntp_offset_seconds),
+                "fail_closed_reason": "winter_clock_policy_expired_during_refresh",
+                "telemetry": self.telemetry_snapshot(evidence_age_seconds=None, max_abs_offset_seconds=None, fail_closed_reason="winter_clock_policy_expired_during_refresh"),
+            }
+
+        ev_after, age_after = load_fresh_windows_clock_evidence(
+            self.data_root,
+            max_age_seconds=min(self.evidence_ttl_seconds, eff_pol_after.max_clock_evidence_age_seconds),
+            max_future_skew_seconds=self.max_future_skew_seconds,
+            now_utc=now_after,
+        )
+        val_after = validate_windows_clock_evidence(ev_after, max_ntp_offset_seconds=self.max_ntp_offset_seconds)
+        fail_closed_reason: str | None = None
+        if self._clock_jump_unverified:
+            fail_closed_reason = "unverified_clock_jump_fail_closed"
+        elif ev_after is None:
+            if age_after is not None and age_after < -self.max_future_skew_seconds:
+                fail_closed_reason = "future_dated_clock_evidence_rejected"
+            else:
+                fail_closed_reason = "clock_evidence_stale_or_missing"
+        elif not val_after["valid"]:
+            fail_closed_reason = str(val_after["reason"] or "clock_evidence_validation_failed")
+
+        if fail_closed_reason is not None:
+            effective_validation = {
+                "valid": False,
+                "windows_time_synchronized": False,
+                "ntp_offsets_within_1s": False,
+                "max_abs_offset_seconds": val_after.get("max_abs_offset_seconds"),
+                "reason": fail_closed_reason,
+            }
+            effective_evidence = None
+            effective_age: float | None = None
+        else:
+            effective_validation = val_after
+            effective_evidence = ev_after
+            effective_age = age_after
+
+        return {
+            "now_utc": now_after,
+            "monotonic_sec": mono_after,
+            "policy_active": True,
+            "effective_policy": eff_pol_after,
+            "refreshed": refreshed,
+            "refresh_attempted": refresh_attempted,
+            "refresh_duration_sec": refresh_duration_sec,
+            "clock_jump_detected": clock_jump_detected,
+            "clock_jump_delta_sec": clock_jump_delta_sec,
+            "evidence": effective_evidence,
+            "evidence_age_seconds": effective_age,
+            "validation": effective_validation,
+            "fail_closed_reason": fail_closed_reason,
+            "telemetry": self.telemetry_snapshot(
+                evidence_age_seconds=effective_age,
+                max_abs_offset_seconds=effective_validation.get("max_abs_offset_seconds"),
+                fail_closed_reason=fail_closed_reason,
+            ),
+        }
+
+    def telemetry_snapshot(
+        self,
+        *,
+        evidence_age_seconds: float | None,
+        max_abs_offset_seconds: float | None,
+        fail_closed_reason: str | None,
+    ) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "read_only": True,
+            "modifies_os_clock": False,
+            "auto_renews_policy": False,
+            "issues_execution_grants": False,
+            "refresh_interval_seconds": self.refresh_interval_seconds,
+            "evidence_ttl_seconds": self.evidence_ttl_seconds,
+            "max_ntp_offset_seconds": self.max_ntp_offset_seconds,
+            "refreshes_attempted": self.refreshes_attempted,
+            "refreshes_succeeded": self.refreshes_succeeded,
+            "refreshes_failed": self.refreshes_failed,
+            "clock_jumps_detected": self.clock_jumps_detected,
+            "last_refresh_utc": self.last_refresh_utc,
+            "last_refresh_duration_sec": self.last_refresh_duration_sec,
+            "last_error": self.last_error,
+            "evidence_age_seconds": evidence_age_seconds,
+            "max_abs_ntp_offset_seconds": max_abs_offset_seconds,
+            "fail_closed_reason": fail_closed_reason,
+        }

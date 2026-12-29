@@ -247,6 +247,10 @@ class MockBrokerTransport(BridgeTransport):
         self.ea_chart_id: int = 10001
         self.single_instance_locked: bool = True
         self.storage_fail_closed: bool = False
+        self.trade_exemode: str = "MARKET"
+        self.quote_age_seconds: float = 0.5
+        self.cash_per_price_unit_per_lot: float = 100.0
+        self.margin_rate_per_lot: float | None = None
         self.positions: dict[int, BrokerPositionState] = {}
         self.pending_orders: list[dict[str, Any]] = []
         self.closed_deals: list[dict[str, Any]] = []
@@ -293,11 +297,12 @@ class MockBrokerTransport(BridgeTransport):
         now = datetime.now(timezone.utc)
         return BridgeHeartbeat(
             protocol_version=BRIDGE_PROTOCOL_VERSION,
-            ea_version="1.8.2",
+            ea_version="1.9.2",
             ea_boot_id=self.ea_boot_id,
             ea_chart_id=self.ea_chart_id,
             single_instance_locked=self.single_instance_locked,
             storage_fail_closed=self.storage_fail_closed,
+            trade_exemode=self.trade_exemode,
             heartbeat_seq=self._hb_seq,
             session_id=self.synced_grant.session_id if self.synced_grant else "",
             active_grant_id=self.synced_grant.grant_id if self.synced_grant else "",
@@ -436,6 +441,17 @@ class MockBrokerTransport(BridgeTransport):
                     received_at_utc=now_iso,
                 )
             if env.action in ("market_buy", "market_sell"):
+                if env.volume > g.max_volume_lots + 1e-9:
+                    return BridgeAck(
+                        command_id=env.command_id,
+                        intent_id=env.intent_id,
+                        status="grant_rejected",
+                        broker_retcode=-15,
+                        broker_message=f"Submitted volume ({env.volume:.4f}) exceeds signed grant max_volume_lots ({g.max_volume_lots:.4f})",
+                        account_trade_mode=self.account.trade_mode.value,
+                        account_fingerprint=self.account.account_fingerprint,
+                        received_at_utc=now_iso,
+                    )
                 used = self.ea_grant_entries_used.get(g.grant_id, 0)
                 reserved = self.ea_grant_reserved_intents.setdefault(g.grant_id, set())
                 if (used + len(reserved)) >= g.max_entries:
@@ -527,6 +543,88 @@ class MockBrokerTransport(BridgeTransport):
         self.dispatched_commands.append(env)
 
         if env.action in ("market_buy", "market_sell"):
+            # Mirror MQL5 EA Gate 6B final execution-boundary checks immediately before broker fill!
+            if self.bid <= 0.0 or self.ask <= 0.0 or self.ask < self.bid or self.quote_age_seconds > 10.0 or self.quote_age_seconds < -2.0:
+                if self.synced_grant is not None:
+                    self.ea_grant_reserved_intents.get(self.synced_grant.grant_id, set()).discard(env.intent_id)
+                return BridgeAck(
+                    command_id=env.command_id,
+                    intent_id=env.intent_id,
+                    status="stale_quote_rejected",
+                    broker_retcode=-23,
+                    broker_message=f"EA final-boundary stale quote rejected ({self.quote_age_seconds:.2f}s)",
+                    account_trade_mode=self.account.trade_mode.value,
+                    account_fingerprint=self.account.account_fingerprint,
+                    received_at_utc=now_iso,
+                )
+            side: Literal["BUY", "SELL"] = "BUY" if env.action == "market_buy" else "SELL"
+            live_exec_price = self.ask if side == "BUY" else self.bid
+            live_spread = round(self.ask - self.bid, 6)
+            if env.max_price_drift_price > 0.0:
+                if env.signal_reference_price <= 0.0 or abs(live_exec_price - env.signal_reference_price) > env.max_price_drift_price + 1e-9:
+                    if self.synced_grant is not None:
+                        self.ea_grant_reserved_intents.get(self.synced_grant.grant_id, set()).discard(env.intent_id)
+                    return BridgeAck(
+                        command_id=env.command_id,
+                        intent_id=env.intent_id,
+                        status="drift_rejected",
+                        broker_retcode=-24,
+                        broker_message=f"EA final-boundary drift rejected: live={live_exec_price:.2f} vs ref={env.signal_reference_price:.2f} > max={env.max_price_drift_price:.2f}",
+                        account_trade_mode=self.account.trade_mode.value,
+                        account_fingerprint=self.account.account_fingerprint,
+                        received_at_utc=now_iso,
+                    )
+            if env.max_spread_price > 0.0 and live_spread > env.max_spread_price + 1e-9:
+                if self.synced_grant is not None:
+                    self.ea_grant_reserved_intents.get(self.synced_grant.grant_id, set()).discard(env.intent_id)
+                return BridgeAck(
+                    command_id=env.command_id,
+                    intent_id=env.intent_id,
+                    status="spread_rejected",
+                    broker_retcode=-25,
+                    broker_message=f"EA final-boundary spread rejected: liveSpread={live_spread:.2f} > max={env.max_spread_price:.2f}",
+                    account_trade_mode=self.account.trade_mode.value,
+                    account_fingerprint=self.account.account_fingerprint,
+                    received_at_utc=now_iso,
+                )
+            stop_dist = (live_exec_price - env.stop_loss) if side == "BUY" else (env.stop_loss - live_exec_price)
+            tp_invalid = env.take_profit > 0.0 and (
+                (side == "BUY" and env.take_profit <= live_exec_price)
+                or (side == "SELL" and env.take_profit >= live_exec_price)
+            )
+            live_planned_risk = ((stop_dist * self.cash_per_price_unit_per_lot) + env.cost_buffer_per_lot_usd) * env.volume
+            if stop_dist <= 0.0 or stop_dist + 1e-9 < live_spread or tp_invalid or (env.max_planned_risk_usd > 0.0 and live_planned_risk > env.max_planned_risk_usd + 1e-6):
+                if self.synced_grant is not None:
+                    self.ea_grant_reserved_intents.get(self.synced_grant.grant_id, set()).discard(env.intent_id)
+                return BridgeAck(
+                    command_id=env.command_id,
+                    intent_id=env.intent_id,
+                    status="risk_rejected",
+                    broker_retcode=-26,
+                    broker_message=f"EA final-boundary planned risk/SL rejected: livePlannedRisk=${live_planned_risk:.2f} > max=${env.max_planned_risk_usd:.2f}",
+                    account_trade_mode=self.account.trade_mode.value,
+                    account_fingerprint=self.account.account_fingerprint,
+                    received_at_utc=now_iso,
+                )
+            req_margin = (
+                self.margin_rate_per_lot * env.volume
+                if self.margin_rate_per_lot is not None
+                else (live_exec_price * self.cash_per_price_unit_per_lot * env.volume) / max(1, self.account.leverage)
+            )
+            if self.account.free_margin < req_margin * 1.20:
+                if self.synced_grant is not None:
+                    self.ea_grant_reserved_intents.get(self.synced_grant.grant_id, set()).discard(env.intent_id)
+                return BridgeAck(
+                    command_id=env.command_id,
+                    intent_id=env.intent_id,
+                    status="margin_rejected",
+                    broker_retcode=-27,
+                    broker_message=f"EA final-boundary insufficient free margin: free=${self.account.free_margin:.2f} < 1.2x reqMargin=${req_margin * 1.20:.2f}",
+                    account_trade_mode=self.account.trade_mode.value,
+                    account_fingerprint=self.account.account_fingerprint,
+                    received_at_utc=now_iso,
+                )
+
             ord_t = self._next_order_ticket
             self._next_order_ticket += 1
             deal_t = self._next_deal_ticket
@@ -557,8 +655,7 @@ class MockBrokerTransport(BridgeTransport):
                     received_at_utc=now_iso,
                 )
 
-            side: Literal["BUY", "SELL"] = "BUY" if env.action == "market_buy" else "SELL"
-            base_price = self.ask if side == "BUY" else self.bid
+            base_price = live_exec_price
             fill_price = round(base_price + (self.simulated_slippage_price if side == "BUY" else -self.simulated_slippage_price), 2)
             filled_vol = round(env.volume * self.partial_fill_ratio, 4) if mode == "partial_fill" else env.volume
             status = "partial_fill" if mode == "partial_fill" else "filled"
@@ -950,6 +1047,7 @@ class DemoExecutionGateway:
             risk_config_fingerprint=grant.risk_config_fingerprint,
             max_positions=grant.max_positions,
             max_entries=grant.max_entries,
+            max_volume_lots=grant.max_volume_lots,
             permitted_actions=grant.permitted_actions,
             status=grant.status,
             issued_at_utc=grant.issued_at_utc,
@@ -1104,6 +1202,11 @@ class DemoExecutionGateway:
         clock_verified: bool = False,
         max_deviation_points: int = 20,
         timeout_seconds: float = 10.0,
+        broker_margin_required_for_one_lot: float | None = None,
+        signal_reference_price: float | None = None,
+        max_price_drift_price: float = 5.0,
+        quote_age_seconds: float | None = None,
+        max_quote_age_seconds: float = 10.0,
     ) -> dict[str, Any]:
         """Submit ONE narrowly scoped market buy/sell demo intent through every V1.8.1 safety gate."""
         lock = GatewayExecutionLock(self.storage)
@@ -1222,6 +1325,41 @@ class DemoExecutionGateway:
             if netting_blocked:
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_NETTING_MANUAL_EXPOSURE", netting_msg)
 
+            # Phase D: Do NOT silently weaken existing EA deviation restriction (InpMaxDeviationPoints = 20)!
+            if max_deviation_points < 1 or max_deviation_points > 20:
+                return self._reject_intent(
+                    signal_id,
+                    idempotency_key,
+                    "BLOCKED_DEVIATION_CEILING_EXCEEDED",
+                    f"Requested max_deviation_points ({max_deviation_points}) exceeds strict EA ceiling (20).",
+                )
+
+            # Phase D: Quote freshness & immutable signal-to-dispatch price-drift enforcement ([-2s, +10s] & $5 cap!)
+            if quote_age_seconds is not None and (quote_age_seconds < -2.0 or quote_age_seconds > max_quote_age_seconds):
+                return self._reject_intent(
+                    signal_id,
+                    idempotency_key,
+                    "BLOCKED_STALE_QUOTE",
+                    f"Live quote age ({quote_age_seconds:.2f}s) outside allowed [-2.0s, {max_quote_age_seconds:.2f}s] window.",
+                )
+            live_exec_price = ask if side == "BUY" else bid
+            if signal_reference_price is not None:
+                if signal_reference_price <= 0.0 or max_price_drift_price <= 0.0:
+                    return self._reject_intent(
+                        signal_id,
+                        idempotency_key,
+                        "BLOCKED_INVALID_SIGNAL_REFERENCE",
+                        "Immutable signal_reference_price and max_price_drift_price must both be positive.",
+                    )
+                observed_drift = abs(live_exec_price - signal_reference_price)
+                if observed_drift > max_price_drift_price + 1e-9:
+                    return self._reject_intent(
+                        signal_id,
+                        idempotency_key,
+                        "BLOCKED_SIGNAL_PRICE_DRIFT_EXCEEDED",
+                        f"Signal-to-dispatch price drift (${observed_drift:.2f}: live={live_exec_price:.2f} vs signal_ref={signal_reference_price:.2f}) exceeds max allowed (${max_price_drift_price:.2f}).",
+                    )
+
             risk_decision: RiskDecision = evaluate_demo_entry_risk(
                 config=risk_config,
                 spec=spec,
@@ -1233,6 +1371,7 @@ class DemoExecutionGateway:
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 clock_verified=clock_verified,
+                broker_margin_required_for_one_lot=broker_margin_required_for_one_lot,
             )
             if not risk_decision.approved:
                 return self._reject_intent(
@@ -1240,6 +1379,14 @@ class DemoExecutionGateway:
                     idempotency_key,
                     risk_decision.decision_code,
                     risk_decision.reason,
+                    risk_decision=risk_decision.model_dump(),
+                )
+            if risk_decision.approved_volume > grant.max_volume_lots + 1e-9:
+                return self._reject_intent(
+                    signal_id,
+                    idempotency_key,
+                    "BLOCKED_VOLUME_EXCEEDS_GRANT_LIMIT",
+                    f"Sized volume ({risk_decision.approved_volume:.4f}) exceeds signed grant max_volume_lots ({grant.max_volume_lots:.4f}).",
                     risk_decision=risk_decision.model_dump(),
                 )
 
@@ -1253,6 +1400,18 @@ class DemoExecutionGateway:
             except PermissionError as exc:
                 self._revoke_and_sync_grants(f"pre_dispatch_account_check_failed:{exc}")
                 return self._reject_intent(signal_id, idempotency_key, "BLOCKED_PRE_DISPATCH_IDENTITY", str(exc))
+
+            # Authenticate immutable signal reference, $5 drift cap, spread cap, max planned risk & cost buffer per lot!
+            eff_sig_ref = float(signal_reference_price) if signal_reference_price is not None else float(live_exec_price)
+            eff_max_drift = float(max_price_drift_price) if signal_reference_price is not None else 0.0
+            cost_buf_per_lot = max(
+                0.0,
+                round(
+                    risk_decision.estimated_loss_per_lot
+                    - (risk_decision.stop_distance_price * spec.cash_per_price_unit_per_lot),
+                    6,
+                ),
+            )
 
             intent_id = f"int-{uuid.uuid4().hex[:12]}"
             command_id = f"cmd-{uuid.uuid4().hex[:12]}"
@@ -1272,6 +1431,11 @@ class DemoExecutionGateway:
                 stop_loss=risk_decision.stop_loss,
                 take_profit=risk_decision.take_profit or 0.0,
                 max_deviation_points=max_deviation_points,
+                signal_reference_price=eff_sig_ref,
+                max_price_drift_price=eff_max_drift,
+                max_spread_price=risk_config.max_spread_price,
+                max_planned_risk_usd=risk_decision.authorized_risk_budget,
+                cost_buffer_per_lot_usd=cost_buf_per_lot,
             )
 
             # PRE-DISPATCH ENTRY CAPACITY RESERVATION (covers accepted-but-unfilled & uncertain orders!)

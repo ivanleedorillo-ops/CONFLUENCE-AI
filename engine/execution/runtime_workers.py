@@ -31,9 +31,11 @@ from agents.worker import BackgroundResearchWorker
 from engine.execution.account import AccountIdentityMonitor, AccountMarginMode, AccountTradeMode, MT5AccountSnapshot
 from engine.execution.bridge_protocol import LocalBridgeFilesystem
 from engine.execution.clock_normalizer import (
+    EngineAClockMaintenanceManager,
     WinterClockPolicyAuthorizationStore,
     evaluate_winter_only_bounded_policy,
     load_fresh_windows_clock_evidence,
+    validate_windows_clock_evidence,
 )
 from engine.execution.dual_engine import DualEngineCoordinator
 from engine.execution.grants import DemoSessionGrantStore
@@ -84,6 +86,14 @@ def run_engine_a_process(
     poll_interval_seconds: float = 0.5,
     max_ticks: int = 0,
     max_heartbeat_age_seconds: float = 15.0,
+    conditional_controller: Any | None = None,
+    conditional_frames_fn: Any | None = None,
+    conditional_spec_fn: Any | None = None,
+    enable_periodic_clock_maintenance: bool = True,
+    clock_refresh_interval_seconds: float = 540.0,
+    clock_refresh_fn: Any | None = None,
+    utc_now_fn: Any | None = None,
+    monotonic_fn: Any | None = None,
 ) -> dict[str, Any]:
     """Run Engine A as an independent headless local process (zero browser required)."""
     storage.ensure_structure()
@@ -119,6 +129,18 @@ def run_engine_a_process(
     last_mtf_alignment: str = "unavailable"
     stop_reason = "completed_max_ticks"
     clock_policy_store = WinterClockPolicyAuthorizationStore(storage.root)
+    clock_maintainer: EngineAClockMaintenanceManager | None = None
+    if enable_periodic_clock_maintenance and bridge_root is not None and conditional_controller is None:
+        clock_maintainer = EngineAClockMaintenanceManager(
+            data_root=storage.root,
+            refresh_interval_seconds=clock_refresh_interval_seconds,
+            evidence_ttl_seconds=900.0,
+            max_ntp_offset_seconds=1.0,
+            max_future_skew_seconds=2.0,
+            capture_fn=clock_refresh_fn,
+            utc_now_fn=utc_now_fn,
+            monotonic_fn=monotonic_fn,
+        )
     normalized_ticks_permitted = 0
     normalized_ticks_rejected = 0
 
@@ -130,8 +152,17 @@ def run_engine_a_process(
                 break
 
             ticks_completed += 1
-            now_iso = datetime.now(timezone.utc).isoformat()
+            # Bounded periodic read-only W32Time/NTP maintenance BEFORE reading live EA heartbeat
+            # so UTC clock and heartbeat are both fresh and never suffer a blocking-refresh timestamp race.
+            maint_res: dict[str, Any] | None = None
+            if clock_maintainer is not None:
+                maint_res = clock_maintainer.maybe_refresh_and_load(policy_store=clock_policy_store)
+                now_dt_tick = maint_res["now_utc"]
+            else:
+                now_dt_tick = (utc_now_fn() if utc_now_fn is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
+            now_iso = now_dt_tick.isoformat()
             snap: MT5AccountSnapshot | None = None
+            hb = None
             positions: list[BrokerPositionState] = []
             deals: list[dict[str, Any]] = []
             frames: dict[str, list[dict[str, Any]]] = {}
@@ -212,23 +243,25 @@ def run_engine_a_process(
                 "blockers": [],
             }
             if bridge_root is not None and snap is not None:
-                now_dt = datetime.now(timezone.utc)
-                eff_pol = clock_policy_store.load_effective_policy(now_utc=now_dt)
-                if eff_pol.activated_in_production and hb is not None and hb.quote_time_msc is not None:
+                if maint_res is not None:
+                    now_dt = maint_res["now_utc"]
+                    eff_pol = maint_res["effective_policy"]
+                    wc_ev = maint_res["evidence"]
+                    wc_age = maint_res["evidence_age_seconds"]
+                    wc_val = maint_res["validation"]
+                else:
+                    now_dt = (utc_now_fn() if utc_now_fn is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
+                    eff_pol = clock_policy_store.load_effective_policy(now_utc=now_dt)
                     wc_ev, wc_age = load_fresh_windows_clock_evidence(
                         storage.root,
                         max_age_seconds=eff_pol.max_clock_evidence_age_seconds,
+                        max_future_skew_seconds=2.0,
                         now_utc=now_dt,
                     )
-                    wc_offs = (wc_ev or {}).get("offset_seconds") or []
-                    wc_ntp_ok = bool(wc_offs) and all(abs(float(x)) <= 1.0 for x in wc_offs)
-                    wc_sync_ok = (
-                        str((wc_ev or {}).get("service", "")).strip().lower() == "running"
-                        and "cmos" not in str((wc_ev or {}).get("source") or "").lower()
-                        and bool((wc_ev or {}).get("source"))
-                        and not str((wc_ev or {}).get("leap") or "").startswith("3")
-                        and wc_ntp_ok
-                    )
+                    wc_val = validate_windows_clock_evidence(wc_ev, max_ntp_offset_seconds=1.0)
+                if eff_pol.activated_in_production and hb is not None and hb.quote_time_msc is not None:
+                    wc_ntp_ok = bool(wc_val["ntp_offsets_within_1s"])
+                    wc_sync_ok = bool(wc_val["windows_time_synchronized"])
                     ev = evaluate_winter_only_bounded_policy(
                         raw_broker_epoch_seconds=float(hb.quote_time_msc) / 1000.0,
                         broker_server=hb.broker_server,
@@ -258,6 +291,18 @@ def run_engine_a_process(
                     else:
                         normalized_ticks_rejected += 1
 
+            conditional_smoke_summary: dict[str, Any] | None = None
+            if conditional_controller is not None and conditional_frames_fn is not None and conditional_spec_fn is not None:
+                c_frames = conditional_frames_fn()
+                c_spec = conditional_spec_fn()
+                c_state = conditional_controller.step(frames=c_frames, spec=c_spec)
+                conditional_smoke_summary = {
+                    "lifecycle_state": c_state.get("lifecycle_state"),
+                    "terminal_outcome": c_state.get("terminal_outcome"),
+                    "bars_evaluated_count": c_state.get("bars_evaluated_count"),
+                    "active_grant_id": c_state.get("active_grant_id"),
+                }
+
             checkpoint = {
                 "engine": "engine_a",
                 "pid": os.getpid(),
@@ -271,9 +316,15 @@ def run_engine_a_process(
                 "account_switches_detected": account_switches_detected,
                 "mtf_alignment": last_mtf_alignment,
                 "clock_normalization": clock_norm_status,
+                "clock_maintenance": maint_res["telemetry"] if maint_res is not None else None,
                 "normalized_ticks_permitted": normalized_ticks_permitted,
                 "normalized_ticks_rejected": normalized_ticks_rejected,
-                "broker_orders_submitted": 0,
+                "conditional_smoke": conditional_smoke_summary,
+                "broker_orders_submitted": (
+                    1
+                    if conditional_smoke_summary and conditional_smoke_summary.get("terminal_outcome") == "FILLED_INFRASTRUCTURE_TEST"
+                    else 0
+                ),
             }
             storage.atomic_write_json(Path("checkpoints/engine_a_checkpoint.json"), checkpoint, overwrite=True)
             coord.heartbeat(
@@ -283,6 +334,9 @@ def run_engine_a_process(
             )
             lock.refresh_heartbeat(token.owner_id)
 
+            if conditional_smoke_summary and conditional_smoke_summary.get("lifecycle_state") == "TERMINATED":
+                stop_reason = f"conditional_smoke_terminated:{conditional_smoke_summary.get('terminal_outcome')}"
+                break
             if max_ticks > 0 and ticks_completed >= max_ticks:
                 break
             time.sleep(max(0.05, poll_interval_seconds))

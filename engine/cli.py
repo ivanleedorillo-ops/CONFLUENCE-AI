@@ -315,9 +315,18 @@ def main(argv: list[str] | None = None) -> int:
     ea_run.add_argument("--fixture-json", default=None)
     ea_run.add_argument("--poll-interval", type=float, default=0.5)
     ea_run.add_argument("--max-ticks", type=int, default=0)
+    ea_run.add_argument("--clock-refresh-interval", type=float, default=540.0)
     eb_run = sub.add_parser("engine-b-run", help="Run Engine B (historical research, post-trade review & memory) as an independent headless process.")
     eb_run.add_argument("--poll-interval", type=float, default=0.5)
     eb_run.add_argument("--max-ticks", type=int, default=0)
+
+    sub.add_parser("v18-conditional-smoke-spec", help="Emit read-only frozen V1.9.2 conditional smoke policy and SHA-256 fingerprints.")
+    cs_run = sub.add_parser("v18-conditional-smoke-run", help="Launch bounded V1.9.2 conditional demo smoke test inside Engine A (explicit confirmation required).")
+    cs_run.add_argument("--confirm-conditional-smoke-phase-h", action="store_true")
+    cs_run.add_argument("--operator-note", default="")
+    cs_run.add_argument("--bridge-root", default=None)
+    cs_run.add_argument("--poll-interval", type=float, default=2.0)
+    cs_run.add_argument("--force-new-window", action="store_true")
 
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
@@ -1150,8 +1159,50 @@ def main(argv: list[str] | None = None) -> int:
             fixture_path=Path(args.fixture_json) if args.fixture_json else None,
             poll_interval_seconds=args.poll_interval,
             max_ticks=args.max_ticks,
+            clock_refresh_interval_seconds=args.clock_refresh_interval,
         )
         return _emit(res)
+
+    if args.command == "v18-conditional-smoke-spec":
+        from engine.execution.conditional_smoke import DEFAULT_CONDITIONAL_SMOKE_POLICY, ConditionalSmokeStateStore
+
+        pol = DEFAULT_CONDITIONAL_SMOKE_POLICY
+        st = ConditionalSmokeStateStore(storage).load()
+        return _emit(
+            {
+                "ok": True,
+                "policy": pol.model_dump(),
+                "strategy_fingerprint": pol.strategy_fingerprint(),
+                "risk_config_fingerprint": pol.risk_config_fingerprint(),
+                "current_durable_state": st,
+                "creates_grant_or_submits_order": False,
+            }
+        )
+
+    if args.command == "v18-conditional-smoke-run":
+        if not args.confirm_conditional_smoke_phase_h or len(str(args.operator_note or "").strip()) < 5:
+            return _emit(
+                {
+                    "ok": False,
+                    "error": "Refusing Phase H conditional smoke launch without --confirm-conditional-smoke-phase-h and explicit --operator-note.",
+                    "grants_issued": 0,
+                    "broker_orders_submitted": 0,
+                },
+                exit_code=1,
+            )
+        from engine.execution.conditional_smoke import launch_live_conditional_smoke_engine_a
+
+        try:
+            res = launch_live_conditional_smoke_engine_a(
+                storage=storage,
+                operator_approval_note=str(args.operator_note).strip(),
+                bridge_root=Path(args.bridge_root) if args.bridge_root else None,
+                poll_interval_seconds=float(args.poll_interval),
+                force_new_window=bool(args.force_new_window),
+            )
+            return _emit(res)
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"ok": False, "error": str(exc), "broker_orders_submitted": 0}, exit_code=1)
 
     if args.command == "engine-b-run":
         from engine.execution.runtime_workers import run_engine_b_process

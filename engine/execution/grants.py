@@ -63,6 +63,7 @@ class DemoSessionGrant(BaseModel):
     equity_allocation_usd: float = Field(gt=0.0)
     max_positions: int = Field(default=1, ge=1, le=5)
     max_entries: int = Field(default=1, ge=1, le=100)
+    max_volume_lots: float = Field(default=100.0, gt=0.0, le=100.0)
     entries_used: int = Field(default=0, ge=0)
     entries_reserved: int = Field(default=0, ge=0)
     reserved_intent_ids: list[str] = Field(default_factory=list)
@@ -146,6 +147,7 @@ class DemoSessionGrantStore:
         duration_seconds: int = 3600,
         max_positions: int = 1,
         max_entries: int = 1,
+        max_volume_lots: float = 100.0,
         ea_boot_id: str = "",
         require_bound_ea_boot_id: bool = False,
         permitted_actions: list[str] | None = None,
@@ -208,6 +210,7 @@ class DemoSessionGrantStore:
             equity_allocation_usd=round(float(equity_allocation_usd), 2),
             max_positions=max_positions,
             max_entries=max_entries,
+            max_volume_lots=round(float(max_volume_lots), 6),
             entries_used=0,
             entries_reserved=0,
             reserved_intent_ids=[],
@@ -235,6 +238,7 @@ class DemoSessionGrantStore:
         risk_config_fingerprint: str,
         emergency_stopped: bool = False,
         is_new_entry: bool = False,
+        requested_volume: float | None = None,
         expected_ea_boot_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> DemoSessionGrant:
@@ -294,6 +298,10 @@ class DemoSessionGrantStore:
             raise DemoGrantError(
                 f"BLOCKED: Grant [{grant_id}] reached maximum permitted entries "
                 f"(used={grant.entries_used} + reserved={grant.entries_reserved} >= max={grant.max_entries})."
+            )
+        if requested_volume is not None and float(requested_volume) > grant.max_volume_lots + 1e-9:
+            raise DemoGrantError(
+                f"BLOCKED: Requested volume ({float(requested_volume):.4f}) exceeds signed grant max_volume_lots ({grant.max_volume_lots:.4f})."
             )
         return grant
 

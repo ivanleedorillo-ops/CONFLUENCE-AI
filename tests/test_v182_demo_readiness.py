@@ -471,9 +471,29 @@ def test_mql5_bridge_v182_source_invariants():
     mq5_path = Path(__file__).resolve().parents[1] / "mql5" / "ConfluenceAI_ExecutionBridge.mq5"
     src = mq5_path.read_text(encoding="utf-8")
 
-    # 1. Protocol v1.8.2 & version 1.82
-    assert 'BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.8.2"' in src
-    assert '#property version   "1.82"' in src
+    # 1. Protocol v1.9.2 & version 1.92 (Phase D final execution-boundary hardening)
+    assert 'BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.9.2"' in src
+    assert '#property version   "1.92"' in src
+    # Phase D: 26-field HMAC & EA final execution-boundary checks (no 0.0 blind market price!)
+    for field in ("signal_reference_price", "max_price_drift_price", "max_spread_price", "max_planned_risk_usd", "cost_buffer_per_lot_usd"):
+        assert field in src
+    assert "drift_rejected" in src
+    assert "spread_rejected" in src
+    assert "risk_rejected" in src
+    assert "margin_rejected" in src
+    assert "stale_quote_rejected" in src
+    assert "OrderCalcMargin(" in src
+    assert "max_volume_lots" in src
+    assert "TERMINAL_CONNECTED" in src
+    assert "server_time_epoch" in src
+    assert "quote_age_server_sec" in src
+    assert "stale_inbox_commands_purged_on_ea_boot" in src
+    assert "tickAgeSec > 10 || tickAgeSec < -2" in src
+    assert "MathMin(devPts, InpMaxDeviationPoints)" in src
+    assert "g_trade.Buy(vol, symbol, liveExecPrice, sl, tp, comment)" in src
+    assert "g_trade.Sell(vol, symbol, liveExecPrice, sl, tp, comment)" in src
+    assert "g_trade.Buy(vol, symbol, 0.0" not in src
+    assert "g_trade.Sell(vol, symbol, 0.0" not in src
     # 2. NO temporary g_inAiMutation boolean flag anywhere in executable code!
     code_only = "\n".join(line for line in src.splitlines() if not line.lstrip().startswith("//"))
     assert "g_inAiMutation" not in code_only

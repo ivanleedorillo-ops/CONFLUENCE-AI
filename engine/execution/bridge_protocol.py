@@ -1,12 +1,17 @@
-"""Versioned, local-only HMAC-SHA256 IPC contract between Python gateway and MQL5 EA (V1.8.2 Hardened).
+"""Versioned, local-only HMAC-SHA256 IPC contract between Python gateway and MQL5 EA (V1.9.2 Hardened).
 
-V1.8.2 EXECUTION-INTEGRITY IMPROVEMENTS:
-- Protocol version `confluence-mt5-bridge-v1.8.2` strictly validated on both sides.
+V1.9.2 EXECUTION-BOUNDARY HARDENING:
+- Protocol version `confluence-mt5-bridge-v1.9.2` strictly validated on both sides.
+- Authenticates ALL 26 execution-relevant command fields including immutable `signal_reference_price`,
+  `max_price_drift_price`, `max_spread_price`, `max_planned_risk_usd`, and `cost_buffer_per_lot_usd`
+  so the MQL5 EA independently re-verifies refreshed quote freshness, $5 drift, spread cap, live
+  planned risk, and live broker `OrderCalcMargin` immediately before `OrderSend`.
 - Binds `ea_boot_id` inside `SignedGrantEnvelope` (and verifies it in HMAC-SHA256) so stale grants
   from prior EA or terminal restarts can NEVER resume execution.
 - Distinguishes ALL FIVE broker identifiers cleanly across commands, ACKs, heartbeats, and DB:
   `order_ticket`, `deal_ticket`, `position_ticket`, `position_identifier`, `deal_position_id`.
-- Adds `ea_boot_id`, `ea_chart_id`, `single_instance_locked`, `storage_fail_closed` to `BridgeHeartbeat`.
+- Adds `ea_boot_id`, `ea_chart_id`, `single_instance_locked`, `storage_fail_closed`, `trade_exemode`
+  to `BridgeHeartbeat`.
 """
 
 from __future__ import annotations
@@ -22,7 +27,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-BRIDGE_PROTOCOL_VERSION = "confluence-mt5-bridge-v1.8.2"
+BRIDGE_PROTOCOL_VERSION = "confluence-mt5-bridge-v1.9.2"
 
 _UNSAFE_FIELD_CHARS = re.compile(r"[\r\n\x00|]")
 
@@ -57,6 +62,11 @@ AckStatus = Literal[
     "netting_collision_rejected",
     "manual_takeover_rejected",
     "storage_fail_closed_rejected",
+    "stale_quote_rejected",
+    "drift_rejected",
+    "spread_rejected",
+    "risk_rejected",
+    "margin_rejected",
     "emergency_acknowledged",
     "uncertain_outcome",
     "unknown_outcome",
@@ -97,6 +107,11 @@ def canonical_signing_string(payload: dict[str, Any]) -> str:
         "position_ticket",
         "position_identifier",
         "max_deviation_points",
+        "signal_reference_price",
+        "max_price_drift_price",
+        "max_spread_price",
+        "max_planned_risk_usd",
+        "cost_buffer_per_lot_usd",
         "comment",
         "issued_at_utc",
         "expires_at_utc",
@@ -129,6 +144,7 @@ def canonical_grant_signing_string(payload: dict[str, Any]) -> str:
         "risk_config_fingerprint",
         "max_positions",
         "max_entries",
+        "max_volume_lots",
         "permitted_actions_csv",
         "status",
         "issued_at_utc",
@@ -138,7 +154,12 @@ def canonical_grant_signing_string(payload: dict[str, Any]) -> str:
     for k in keys:
         val = payload.get(k)
         _assert_safe_canonical_value(k, val)
-        parts.append(f"{k}={'' if val is None else val}")
+        if val is None:
+            parts.append(f"{k}=")
+        elif isinstance(val, float):
+            parts.append(f"{k}={val:.6f}")
+        else:
+            parts.append(f"{k}={val}")
     return "|".join(parts)
 
 
@@ -175,7 +196,7 @@ class BridgeCommandEnvelope(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    protocol_version: Literal["confluence-mt5-bridge-v1.8.2"] = BRIDGE_PROTOCOL_VERSION
+    protocol_version: Literal["confluence-mt5-bridge-v1.9.2"] = BRIDGE_PROTOCOL_VERSION
     command_id: str = Field(min_length=8, max_length=64)
     intent_id: str = Field(min_length=8, max_length=64)
     session_id: str = Field(min_length=4, max_length=64)
@@ -193,6 +214,11 @@ class BridgeCommandEnvelope(BaseModel):
     position_ticket: int = Field(default=0, ge=0)
     position_identifier: int = Field(default=0, ge=0)
     max_deviation_points: int = Field(default=20, ge=1, le=200)
+    signal_reference_price: float = Field(default=0.0, ge=0.0)
+    max_price_drift_price: float = Field(default=0.0, ge=0.0)
+    max_spread_price: float = Field(default=0.0, ge=0.0)
+    max_planned_risk_usd: float = Field(default=0.0, ge=0.0)
+    cost_buffer_per_lot_usd: float = Field(default=0.0, ge=0.0)
     comment: str = Field(default="", max_length=31)
     issued_at_utc: str
     expires_at_utc: str
@@ -200,6 +226,8 @@ class BridgeCommandEnvelope(BaseModel):
 
     @model_validator(mode="after")
     def validate_envelope_integrity(self) -> "BridgeCommandEnvelope":
+        if self.max_price_drift_price > 0.0 and self.signal_reference_price <= 0.0:
+            raise ValueError("signal_reference_price must be > 0 whenever max_price_drift_price > 0.")
         for fname in (
             "command_id",
             "intent_id",
@@ -266,7 +294,7 @@ class SignedGrantEnvelope(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    protocol_version: Literal["confluence-mt5-bridge-v1.8.2"] = BRIDGE_PROTOCOL_VERSION
+    protocol_version: Literal["confluence-mt5-bridge-v1.9.2"] = BRIDGE_PROTOCOL_VERSION
     grant_id: str = Field(min_length=4, max_length=64)
     session_id: str = Field(min_length=4, max_length=64)
     ea_boot_id: str = Field(min_length=4, max_length=96)
@@ -278,6 +306,7 @@ class SignedGrantEnvelope(BaseModel):
     risk_config_fingerprint: str = Field(min_length=64, max_length=64)
     max_positions: int = Field(ge=1, le=5)
     max_entries: int = Field(ge=1, le=100)
+    max_volume_lots: float = Field(default=100.0, gt=0.0, le=100.0)
     permitted_actions_csv: str = Field(min_length=3, max_length=256)
     status: Literal["active", "revoked", "expired", "completed"]
     issued_at_utc: str
@@ -289,7 +318,15 @@ class SignedGrantEnvelope(BaseModel):
 
     def to_pipe_record(self) -> str:
         data = self.model_dump()
-        return "\n".join(f"{k}={v}" for k, v in data.items()) + "\n"
+        lines: list[str] = []
+        for k, v in data.items():
+            if v is None:
+                lines.append(f"{k}=")
+            elif isinstance(v, float):
+                lines.append(f"{k}={v:.6f}")
+            else:
+                lines.append(f"{k}={v}")
+        return "\n".join(lines) + "\n"
 
 
 def build_signed_grant_envelope(
@@ -305,6 +342,7 @@ def build_signed_grant_envelope(
     risk_config_fingerprint: str,
     max_positions: int,
     max_entries: int,
+    max_volume_lots: float = 100.0,
     permitted_actions: list[str],
     status: Literal["active", "revoked", "expired", "completed"],
     issued_at_utc: str,
@@ -324,6 +362,7 @@ def build_signed_grant_envelope(
         "risk_config_fingerprint": risk_config_fingerprint,
         "max_positions": int(max_positions),
         "max_entries": int(max_entries),
+        "max_volume_lots": round(float(max_volume_lots), 6),
         "permitted_actions_csv": ",".join(sorted(set(permitted_actions))),
         "status": status,
         "issued_at_utc": issued_at_utc,
@@ -352,6 +391,11 @@ def build_signed_command(
     position_ticket: int = 0,
     position_identifier: int = 0,
     max_deviation_points: int = 20,
+    signal_reference_price: float = 0.0,
+    max_price_drift_price: float = 0.0,
+    max_spread_price: float = 0.0,
+    max_planned_risk_usd: float = 0.0,
+    cost_buffer_per_lot_usd: float = 0.0,
     comment: str | None = None,
     ttl_seconds: int = 30,
     now_utc: datetime | None = None,
@@ -361,6 +405,8 @@ def build_signed_command(
             raise ValueError("Market entry requires positive volume.")
         if stop_loss <= 0:
             raise ValueError("Mandatory protective stop_loss required for every demo market entry.")
+    if max_price_drift_price > 0.0 and signal_reference_price <= 0.0:
+        raise ValueError("signal_reference_price must be > 0 whenever max_price_drift_price > 0.")
     if ttl_seconds < 5 or ttl_seconds > 120:
         raise ValueError("Command TTL must be between 5s and 120s.")
 
@@ -386,6 +432,11 @@ def build_signed_command(
         "position_ticket": int(position_ticket),
         "position_identifier": int(position_identifier),
         "max_deviation_points": int(max_deviation_points),
+        "signal_reference_price": round(float(signal_reference_price), 6),
+        "max_price_drift_price": round(float(max_price_drift_price), 6),
+        "max_spread_price": round(float(max_spread_price), 6),
+        "max_planned_risk_usd": round(float(max_planned_risk_usd), 6),
+        "cost_buffer_per_lot_usd": round(float(cost_buffer_per_lot_usd), 6),
         "comment": safe_comment,
         "issued_at_utc": now.isoformat(),
         "expires_at_utc": exp.isoformat(),
@@ -431,11 +482,12 @@ class BridgeHeartbeat(BaseModel):
 
     protocol_version: str = BRIDGE_PROTOCOL_VERSION
     ea_name: str = "ConfluenceAI_ExecutionBridge"
-    ea_version: str = "1.8.2"
+    ea_version: str = "1.9.2"
     ea_boot_id: str = ""
     ea_chart_id: int = 0
     single_instance_locked: bool = False
     storage_fail_closed: bool = False
+    trade_exemode: str | None = None
     heartbeat_seq: int = Field(default=0, ge=0)
     session_id: str = ""
     active_grant_id: str = ""
@@ -464,6 +516,9 @@ class BridgeHeartbeat(BaseModel):
     spread_points: float | None = None
     quote_time_msc: int | None = None
     quote_time_utc: str | None = None
+    server_time_epoch: int | None = None
+    gmt_time_epoch: int | None = None
+    quote_age_server_sec: int | None = None
     open_positions: list[dict[str, Any]] = Field(default_factory=list)
     pending_orders: list[dict[str, Any]] = Field(default_factory=list)
     recent_deals: list[dict[str, Any]] = Field(default_factory=list)

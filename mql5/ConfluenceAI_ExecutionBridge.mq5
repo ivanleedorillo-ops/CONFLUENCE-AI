@@ -28,12 +28,12 @@
 //+------------------------------------------------------------------+
 #property copyright "CONFLUENCE AI — Ivan Lee Dorillo"
 #property link      "https://github.com/ivanleedorillo-ops/CONFLUENCE-AI"
-#property version   "1.82"
+#property version   "1.92"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.8.2"
+#define BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.9.2"
 
 //--- Operator-configured inputs (no passwords, no sockets, zero DLL imports)
 input string   InpBridgeSubdir       = "ConfluenceAI"; // Subfolder inside MQL5/Files
@@ -895,6 +895,7 @@ bool ValidateActiveSignedGrant(
    const string reqAction,
    const string reqSymbol,
    const string currentFp,
+   const double reqVolume,
    string &failReason,
    bool &outStaleBoot
 )
@@ -927,6 +928,7 @@ bool ValidateActiveSignedGrant(
    string riskFp    = LookupField(k, v, "risk_config_fingerprint", f);
    int    maxPos    = (int)StringToInteger(LookupField(k, v, "max_positions", f));
    int    maxEnt    = (int)StringToInteger(LookupField(k, v, "max_entries", f));
+   double maxVol    = StringToDouble(LookupField(k, v, "max_volume_lots", f));
    string actsCsv   = LookupField(k, v, "permitted_actions_csv", f);
    string status    = LookupField(k, v, "status", f);
    string issued    = LookupField(k, v, "issued_at_utc", f);
@@ -951,6 +953,7 @@ bool ValidateActiveSignedGrant(
       "|risk_config_fingerprint=" + riskFp +
       "|max_positions=" + IntegerToString(maxPos) +
       "|max_entries=" + IntegerToString(maxEnt) +
+      "|max_volume_lots=" + DoubleToString(maxVol, 6) +
       "|permitted_actions_csv=" + actsCsv +
       "|status=" + status +
       "|issued_at_utc=" + issued +
@@ -1002,6 +1005,11 @@ bool ValidateActiveSignedGrant(
    }
    if(reqAction == "market_buy" || reqAction == "market_sell")
    {
+      if(maxVol <= 0.0 || reqVolume > maxVol + 1e-9)
+      {
+         failReason = "Submitted volume (" + DoubleToString(reqVolume, 4) + ") exceeds signed grant max_volume_lots (" + DoubleToString(maxVol, 4) + ")";
+         return false;
+      }
       bool ioOk = true;
       int reservedOrUsed = CountGrantReservedAndUsedSlots(grantId, ioOk);
       if(!ioOk)
@@ -1273,11 +1281,17 @@ void WriteHeartbeat()
    string json = "{";
    json += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
    json += "\"ea_name\":\"ConfluenceAI_ExecutionBridge\",";
-   json += "\"ea_version\":\"1.8.2\",";
+   json += "\"ea_version\":\"1.9.2\",";
    json += "\"ea_boot_id\":\"" + JsonEscape(g_eaBootId) + "\",";
    json += "\"ea_chart_id\":" + IntegerToString(ChartID()) + ",";
    json += "\"single_instance_locked\":" + (VerifySingleInstanceStillOwned() ? "true" : "false") + ",";
    json += "\"storage_fail_closed\":" + (g_storageFailClosed ? "true" : "false") + ",";
+   long exeMode = SymbolInfoInteger(InpAuthorizedSymbol, SYMBOL_TRADE_EXEMODE);
+   string exeModeStr = (exeMode == SYMBOL_TRADE_EXECUTION_REQUEST) ? "REQUEST" :
+                       (exeMode == SYMBOL_TRADE_EXECUTION_INSTANT) ? "INSTANT" :
+                       (exeMode == SYMBOL_TRADE_EXECUTION_MARKET)  ? "MARKET"  :
+                       (exeMode == SYMBOL_TRADE_EXECUTION_EXCHANGE)? "EXCHANGE": "UNKNOWN";
+   json += "\"trade_exemode\":\"" + exeModeStr + "\",";
    json += "\"heartbeat_seq\":" + IntegerToString(g_heartbeatSeq) + ",";
    json += "\"session_id\":\"" + JsonEscape(g_activeSessionId) + "\",";
    json += "\"active_grant_id\":\"" + JsonEscape(g_activeGrantId) + "\",";
@@ -1306,6 +1320,11 @@ void WriteHeartbeat()
    json += "\"spread_points\":" + IntegerToString(spreadPts) + ",";
    json += "\"quote_time_msc\":" + (hasTick ? IntegerToString(latestTick.time_msc) : "null") + ",";
    json += "\"quote_time_utc\":" + (hasTick ? ("\"" + IsoUtcFromEpoch(latestTick.time) + "\"") : "null") + ",";
+   long srvEpoch = (long)TimeTradeServer();
+   long gmtEpoch = (long)TimeGMT();
+   json += "\"server_time_epoch\":" + IntegerToString(srvEpoch) + ",";
+   json += "\"gmt_time_epoch\":" + IntegerToString(gmtEpoch) + ",";
+   json += "\"quote_age_server_sec\":" + (hasTick ? IntegerToString(srvEpoch - (long)latestTick.time) : "null") + ",";
    json += "\"open_positions\":" + posJson + ",";
    json += "\"pending_orders\":" + ordJson + ",";
    json += "\"recent_deals\":" + dealJson + ",";
@@ -1396,6 +1415,11 @@ void ProcessCommandFile(const string fileName)
    ulong  ticket  = (ulong)StringToInteger(LookupField(k, v, "position_ticket", f));
    ulong  posIdIn = (ulong)StringToInteger(LookupField(k, v, "position_identifier", f));
    int    devPts  = (int)StringToInteger(LookupField(k, v, "max_deviation_points", f));
+   double sigRef  = StringToDouble(LookupField(k, v, "signal_reference_price", f));
+   double maxDrft = StringToDouble(LookupField(k, v, "max_price_drift_price", f));
+   double maxSprd = StringToDouble(LookupField(k, v, "max_spread_price", f));
+   double maxRisk = StringToDouble(LookupField(k, v, "max_planned_risk_usd", f));
+   double costBuf = StringToDouble(LookupField(k, v, "cost_buffer_per_lot_usd", f));
    string comment = LookupField(k, v, "comment", f);
    string issued  = LookupField(k, v, "issued_at_utc", f);
    string expires = LookupField(k, v, "expires_at_utc", f);
@@ -1449,7 +1473,7 @@ void ProcessCommandFile(const string fileName)
       return;
    }
 
-   // Gate 1: Full-field HMAC-SHA256 authentication (all 21 execution fields incl. position_identifier!)
+   // Gate 1: Full-field HMAC-SHA256 authentication (all 26 execution fields incl. Phase D boundary guards!)
    string canonical =
       "protocol_version=" + proto +
       "|command_id=" + cmdId +
@@ -1469,6 +1493,11 @@ void ProcessCommandFile(const string fileName)
       "|position_ticket=" + IntegerToString((long)ticket) +
       "|position_identifier=" + IntegerToString((long)posIdIn) +
       "|max_deviation_points=" + IntegerToString(devPts) +
+      "|signal_reference_price=" + DoubleToString(sigRef, 6) +
+      "|max_price_drift_price=" + DoubleToString(maxDrft, 6) +
+      "|max_spread_price=" + DoubleToString(maxSprd, 6) +
+      "|max_planned_risk_usd=" + DoubleToString(maxRisk, 6) +
+      "|cost_buffer_per_lot_usd=" + DoubleToString(costBuf, 6) +
       "|comment=" + comment +
       "|issued_at_utc=" + issued +
       "|expires_at_utc=" + expires;
@@ -1532,7 +1561,7 @@ void ProcessCommandFile(const string fileName)
 
    string grantErr = "";
    bool isStaleBoot = false;
-   if(!ValidateActiveSignedGrant(grantId, sessId, action, symbol, currentFp, grantErr, isStaleBoot))
+   if(!ValidateActiveSignedGrant(grantId, sessId, action, symbol, currentFp, vol, grantErr, isStaleBoot))
    {
       string stCode = isStaleBoot ? "stale_boot_grant_rejected" : "grant_rejected";
       int retCode   = isStaleBoot ? -20 : -15;
@@ -1630,6 +1659,127 @@ void ProcessCommandFile(const string fileName)
       }
    }
 
+   // Gate 6B: Phase D Final Execution-Boundary Live Revalidation Immediately Before Broker Send
+   // Refreshes executable bid/ask, verifies quote freshness, enforces $5 drift cap, enforces spread cap,
+   // recalculates live planned risk against protective SL, and verifies actual OrderCalcMargin!
+   double liveExecPrice = 0.0;
+   if(isEntryAction)
+   {
+      if(!TerminalInfoInteger(TERMINAL_CONNECTED))
+      {
+         RecordProcessedDurable(cmdId, intent, "stale_quote_rejected");
+         WriteAck(cmdId, intent, "stale_quote_rejected", -23,
+                  "EA final-boundary check failed: terminal disconnected",
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+      MqlTick liveTick;
+      if(!SymbolInfoTick(symbol, liveTick) || liveTick.bid <= 0.0 || liveTick.ask <= 0.0 || liveTick.ask < liveTick.bid || liveTick.time <= 0 || liveTick.time_msc <= 0)
+      {
+         RecordProcessedDurable(cmdId, intent, "stale_quote_rejected");
+         WriteAck(cmdId, intent, "stale_quote_rejected", -23,
+                  "EA final-boundary check failed: unable to refresh valid executable quote",
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+      long tickAgeSec = (long)TimeTradeServer() - (long)liveTick.time;
+      if(tickAgeSec > 10 || tickAgeSec < -2)
+      {
+         RecordProcessedDurable(cmdId, intent, "stale_quote_rejected");
+         WriteAck(cmdId, intent, "stale_quote_rejected", -23,
+                  "EA final-boundary check failed: live quote stale (>10s) or future-skewed (<-2s): " + IntegerToString(tickAgeSec) + "s",
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+      liveExecPrice = (action == "market_buy") ? liveTick.ask : liveTick.bid;
+      double liveSpread = liveTick.ask - liveTick.bid;
+
+      // Immutable signal_reference_price vs refreshed executable price drift guard ($5 cap preserved!)
+      if(maxDrft > 0.0)
+      {
+         if(sigRef <= 0.0 || MathAbs(liveExecPrice - sigRef) > maxDrft + 1e-9)
+         {
+            RecordProcessedDurable(cmdId, intent, "drift_rejected");
+            WriteAck(cmdId, intent, "drift_rejected", -24,
+                     "EA final-boundary drift rejected: liveExec=" + DoubleToString(liveExecPrice, _Digits) +
+                     " vs signalRef=" + DoubleToString(sigRef, _Digits) +
+                     " exceeds maxDrift=" + DoubleToString(maxDrft, 2),
+                     0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+            return;
+         }
+      }
+
+      // Live spread guard
+      if(maxSprd > 0.0 && liveSpread > maxSprd + 1e-9)
+      {
+         RecordProcessedDurable(cmdId, intent, "spread_rejected");
+         WriteAck(cmdId, intent, "spread_rejected", -25,
+                  "EA final-boundary spread rejected: liveSpread=" + DoubleToString(liveSpread, _Digits) +
+                  " exceeds maxSpread=" + DoubleToString(maxSprd, _Digits),
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+
+      // Protective SL/TP side, broker stops/freeze distance & live planned-risk recalculation
+      double stopDist = (action == "market_buy") ? (liveExecPrice - sl) : (sl - liveExecPrice);
+      double symPoint = SymbolInfoDouble(symbol, SYMBOL_POINT);
+      long stopsLvl   = SymbolInfoInteger(symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      long freezeLvl  = SymbolInfoInteger(symbol, SYMBOL_TRADE_FREEZE_LEVEL);
+      double minStopDist = MathMax((double)stopsLvl, (double)freezeLvl) * symPoint + liveSpread;
+      bool tpSideInvalid = (tp > 0.0) && ((action == "market_buy" && tp <= liveExecPrice) || (action == "market_sell" && tp >= liveExecPrice));
+      if(stopDist <= 0.0 || stopDist + 1e-9 < minStopDist || tpSideInvalid)
+      {
+         RecordProcessedDurable(cmdId, intent, "risk_rejected");
+         WriteAck(cmdId, intent, "risk_rejected", -26,
+                  "EA final-boundary protective SL/TP invalid against refreshed quote " + DoubleToString(liveExecPrice, _Digits),
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+      double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
+      double tickVal  = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_VALUE);
+      if(tickSize <= 0.0 || tickVal <= 0.0)
+      {
+         RecordProcessedDurable(cmdId, intent, "risk_rejected");
+         WriteAck(cmdId, intent, "risk_rejected", -26,
+                  "EA final-boundary risk check failed: invalid broker tick_size/tick_value",
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+      double cashPerUnit = tickVal / tickSize;
+      double livePlannedRisk = ((stopDist * cashPerUnit) + costBuf) * vol;
+      if(maxRisk > 0.0 && livePlannedRisk > maxRisk + 1e-6)
+      {
+         RecordProcessedDurable(cmdId, intent, "risk_rejected");
+         WriteAck(cmdId, intent, "risk_rejected", -26,
+                  "EA final-boundary planned risk exceeded: livePlannedRisk=$" + DoubleToString(livePlannedRisk, 2) +
+                  " > maxPlannedRisk=$" + DoubleToString(maxRisk, 2),
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+
+      // Live actual broker margin verification (OrderCalcMargin + 20% free-margin buffer)
+      ENUM_ORDER_TYPE mType = (action == "market_buy") ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+      double reqMargin = 0.0;
+      if(!OrderCalcMargin(mType, symbol, vol, liveExecPrice, reqMargin) || reqMargin <= 0.0)
+      {
+         RecordProcessedDurable(cmdId, intent, "margin_rejected");
+         WriteAck(cmdId, intent, "margin_rejected", -27,
+                  "EA final-boundary OrderCalcMargin failed",
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+      double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+      if(freeMargin < reqMargin * 1.20)
+      {
+         RecordProcessedDurable(cmdId, intent, "margin_rejected");
+         WriteAck(cmdId, intent, "margin_rejected", -27,
+                  "EA final-boundary insufficient free margin: free=$" + DoubleToString(freeMargin, 2) +
+                  " < 1.2x reqMargin=$" + DoubleToString(reqMargin * 1.20, 2),
+                  0, 0, 0, 0, 0, 0, 0, vol, sl, tp, false, 0, 0, 0);
+         return;
+      }
+   }
+
    // Gate 7: PRE-DISPATCH GRANT CAPACITY RESERVATION & DURABLE IN-FLIGHT MARKER (fail closed on write error!)
    if(isEntryAction)
    {
@@ -1652,17 +1802,21 @@ void ProcessCommandFile(const string fileName)
    }
 
    g_trade.SetExpertMagicNumber(InpStrategyMagic);
-   g_trade.SetDeviationInPoints(devPts);
+   // Preserve existing EA deviation ceiling (never silently widen past InpMaxDeviationPoints!)
+   int effectiveDevPts = MathMin(devPts, InpMaxDeviationPoints);
+   g_trade.SetDeviationInPoints(effectiveDevPts);
 
    bool ok = false;
    double targetSlForMut = sl;
    double targetTpForMut = tp;
    double targetVolForMut = vol;
 
+   // Submit explicit refreshed executable quote price (NOT 0.0!)
+   // NOTE: On SYMBOL_TRADE_EXECUTION_MARKET brokers, server fill matching may still experience slippage.
    if(action == "market_buy")
-      ok = g_trade.Buy(vol, symbol, 0.0, sl, tp, comment);
+      ok = g_trade.Buy(vol, symbol, liveExecPrice, sl, tp, comment);
    else if(action == "market_sell")
-      ok = g_trade.Sell(vol, symbol, 0.0, sl, tp, comment);
+      ok = g_trade.Sell(vol, symbol, liveExecPrice, sl, tp, comment);
    else if(action == "modify_sl" || action == "modify_tp")
    {
       double newSl = (action == "modify_sl") ? sl : PositionGetDouble(POSITION_SL);
@@ -1877,7 +2031,34 @@ int OnInit()
       invBody += "\"invalidated_at_utc\":\"" + IsoUtcNow() + "\"";
       invBody += "}";
       WriteTextFile(InpBridgeSubdir + "\\state\\grant_invalidated_on_restart.json", invBody);
-      Print("CONFLUENCE AI V1.8.2: Deleted pre-restart active_grant.txt; fresh boot authorization required.");
+      Print("CONFLUENCE AI V1.9.2: Deleted pre-restart active_grant.txt; fresh boot authorization required.");
+   }
+
+   // Purge any pre-boot stale IPC command files in inbox/ BEFORE timer starts so stale commands can NEVER execute after deployment/restart!
+   string staleCmd = "";
+   long staleSearch = FileFindFirst(InpBridgeSubdir + "\\inbox\\*.cmd", staleCmd);
+   int purgedCount = 0;
+   if(staleSearch != INVALID_HANDLE)
+   {
+      do
+      {
+         FileDelete(InpBridgeSubdir + "\\inbox\\" + staleCmd);
+         purgedCount++;
+      }
+      while(FileFindNext(staleSearch, staleCmd));
+      FileFindClose(staleSearch);
+   }
+   if(purgedCount > 0)
+   {
+      string purgeBody = "{";
+      purgeBody += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
+      purgeBody += "\"event\":\"stale_inbox_commands_purged_on_ea_boot\",";
+      purgeBody += "\"new_ea_boot_id\":\"" + JsonEscape(g_eaBootId) + "\",";
+      purgeBody += "\"purged_count\":" + IntegerToString(purgedCount) + ",";
+      purgeBody += "\"purged_at_utc\":\"" + IsoUtcNow() + "\"";
+      purgeBody += "}";
+      WriteTextFile(InpBridgeSubdir + "\\state\\stale_commands_purged_on_boot.json", purgeBody);
+      Print("CONFLUENCE AI V1.9.2: Purged ", purgedCount, " pre-boot stale inbox command(s).");
    }
 
    LoadBridgeSecret();
@@ -1886,7 +2067,7 @@ int OnInit()
    CheckAccountIdentityContinuity();
    EventSetMillisecondTimer(MathMax(250, InpPollMilliseconds));
    WriteHeartbeat();
-   Print("CONFLUENCE AI V1.8.2 Bridge initialized. BootID=", g_eaBootId,
+   Print("CONFLUENCE AI V1.9.2 Bridge initialized. BootID=", g_eaBootId,
          " TradeMode=", TradeModeString(AccountInfoInteger(ACCOUNT_TRADE_MODE)),
          " ExecutionEnabled=", InpExecutionEnabled ? "true" : "false",
          " EmergencyStop=", g_emergencyStop ? "true" : "false",
