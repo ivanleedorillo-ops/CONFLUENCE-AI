@@ -13,13 +13,19 @@ const BUCKET_META: Array<{ key: string; label: string; description: string; tone
     {
         key: 'native_demo_pure_ai',
         label: 'Native Demo — Pure AI',
-        description: 'MT5 demo executions managed end-to-end without human edits.',
+        description: 'MT5 demo executions managed end-to-end without human edits or infra-test tags.',
         tone: 'success',
+    },
+    {
+        key: 'native_demo_infrastructure_test',
+        label: 'Native Demo — Infrastructure Test',
+        description: 'Isolated broker plumbing verification fills (strictly excluded from strategy performance & learning memory).',
+        tone: 'info',
     },
     {
         key: 'native_demo_manually_modified',
         label: 'Native Demo — Manually Modified',
-        description: 'Trades altered or closed manually inside MT5 (separated from pure AI metrics).',
+        description: 'Strategy trades altered or closed manually inside MT5 (separated from pure AI metrics).',
         tone: 'warning',
     },
     {
@@ -30,17 +36,26 @@ const BUCKET_META: Array<{ key: string; label: string; description: string; tone
     },
     {
         key: 'shadow_signal',
-        label: 'Shadow Signals',
-        description: 'Non-executing live signal evaluations logged in MT5_SHADOW mode.',
+        label: 'MT5 Shadow Signals',
+        description: 'Non-executing hypothetical signal evaluations logged in MT5_SHADOW mode.',
         tone: 'neutral',
     },
     {
         key: 'historical_simulation',
-        label: 'Journaled Historical Simulation',
-        description: 'Journal-scoped entries only (does not aggregate MariaDB Historical Backtesting runs).',
+        label: 'Historical Backtest (Journaled)',
+        description: 'Journal-scoped entries only (see Historical Backtesting for all MariaDB runs).',
         tone: 'neutral',
     },
 ];
+
+function entryBucketKey(entry: V19JournalEntry): string {
+    if (entry.record_class === 'native_demo_fill') {
+        if (entry.after_exit?.infrastructure_test_trade) return 'native_demo_infrastructure_test';
+        if (entry.after_exit?.manual_intervention_status || entry.after_exit?.manually_modified) return 'native_demo_manually_modified';
+        return 'native_demo_pure_ai';
+    }
+    return entry.record_class;
+}
 
 export default function TradeJournalWorkspace({
     v19,
@@ -56,35 +71,49 @@ export default function TradeJournalWorkspace({
 
     const perf = v19?.trade_journal.separated_performance ?? {};
     const entries = v19?.trade_journal.entries ?? [];
+    const costCal = v19?.cost_calibration;
     const filtered = selectedBucket === 'all'
         ? entries
-        : entries.filter((e) => e.record_class === selectedBucket);
+        : entries.filter((e) => entryBucketKey(e) === selectedBucket);
+
+    const fmtPrice = (v: number | undefined | null) =>
+        v !== undefined && v !== null && Number.isFinite(Number(v)) ? Number(v).toFixed(2) : 'N/A';
 
     const buildTimeline = (entry: V19JournalEntry) => {
+        const plannedEntry = entry.before_entry.planned_entry ?? entry.before_entry.planned_entry_price;
+        const plannedSl = entry.before_entry.stop_loss ?? entry.before_entry.planned_stop_loss;
+        const plannedVol = entry.before_entry.intended_volume ?? entry.before_entry.planned_volume ?? 0;
+        const plannedRisk = entry.before_entry.planned_risk_cash ?? entry.before_entry.planned_cash_risk;
         const items: Array<{ id: string; timestamp: string; title: string; detail: string; tone?: 'success' | 'warning' | 'info' | 'neutral' }> = [
             {
                 id: `${entry.journal_id}-sig`,
                 timestamp: `Rev ${entry.revision}`,
                 title: `Signal & Planned Entry (${entry.before_entry.intended_direction} ${entry.symbol})`,
-                detail: `${entry.before_entry.strategy_version} · Planned Entry ${entry.before_entry.planned_entry_price.toFixed(2)}, SL ${entry.before_entry.planned_stop_loss.toFixed(2)}, Vol ${entry.before_entry.planned_volume}, Planned Risk ${formatMoney(entry.before_entry.planned_cash_risk)}`,
+                detail: `${entry.before_entry.strategy_version} · Planned Entry ${fmtPrice(plannedEntry)}, SL ${fmtPrice(plannedSl)}, Vol ${plannedVol}, Planned Risk ${formatMoney(plannedRisk)}`,
                 tone: 'info',
             },
         ];
         if (entry.after_exit) {
+            const exitPrice = entry.after_exit.actual_closing_price ?? entry.after_exit.exit_price;
+            const netPnl = entry.after_exit.net_realized_pnl ?? entry.after_exit.net_pnl_after_costs ?? 0;
+            const comm = entry.after_exit.commission_cash ?? entry.after_exit.commission ?? 0;
+            const swap = entry.after_exit.swap_financing_cash ?? entry.after_exit.swap ?? 0;
+            const isManual = Boolean(entry.after_exit.manual_intervention_status ?? entry.after_exit.manually_modified);
+            const isInfra = Boolean(entry.after_exit.infrastructure_test_trade);
             items.push({
                 id: `${entry.journal_id}-exit`,
                 timestamp: entry.after_exit.exit_reason,
-                title: `Trade Closed @ ${entry.after_exit.exit_price.toFixed(2)}`,
-                detail: `Net P&L after costs: ${formatMoney(entry.after_exit.net_pnl_after_costs, true)} (Comm ${formatMoney(entry.after_exit.commission)}, Swap ${formatMoney(entry.after_exit.swap)})${entry.after_exit.manually_modified ? ' · Manually modified in MT5' : ''}`,
-                tone: entry.after_exit.manually_modified ? 'warning' : entry.after_exit.net_pnl_after_costs >= 0 ? 'success' : 'neutral',
+                title: `Trade Closed @ ${fmtPrice(exitPrice)}`,
+                detail: `Net P&L after costs: ${formatMoney(netPnl, true)} (Comm ${formatMoney(comm)}, Swap ${formatMoney(swap)})${isManual ? ' · Manual MT5 intervention' : ''}${isInfra ? ' · Infrastructure Test Only' : ''}`,
+                tone: isInfra ? 'info' : isManual ? 'warning' : netPnl >= 0 ? 'success' : 'neutral',
             });
             items.push({
                 id: `${entry.journal_id}-rev`,
-                timestamp: entry.memory_eligible ? 'Memory Eligible' : 'Quarantined',
+                timestamp: entry.memory_eligible ? 'Memory Eligible' : 'Excluded from Memory',
                 title: `Outcome Classification: ${entry.after_exit.failure_category ?? 'Normal Strategy Outcome'}`,
                 detail: entry.memory_eligible
                     ? 'Eligible for post-trade deterministic review and verified research memory.'
-                    : `Ineligible for memory admission: ${entry.memory_ineligibility_reasons.join(', ') || 'policy boundary'}`,
+                    : `Excluded from autonomous learning memory: ${entry.memory_ineligibility_reasons.join(', ') || 'policy boundary'}`,
                 tone: entry.memory_eligible ? 'success' : 'warning',
             });
         }
@@ -105,13 +134,13 @@ export default function TradeJournalWorkspace({
                 }
             />
 
-            {/* Separated Performance Overview Grid */}
+            {/* Separated Performance Overview Grid (6 Strict Buckets) */}
             <section>
                 <SectionHeader
-                    title="Separated Performance Buckets"
-                    subtitle="Historical simulated profits are never merged with native MT5 demo performance."
+                    title="Separated Performance Buckets (6 Isolated Categories)"
+                    subtitle="Infrastructure-test profit, historical simulations, and manual interventions are NEVER merged with pure autonomous AI strategy performance."
                 />
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
                     {BUCKET_META.map((b) => {
                         const row = perf[b.key];
                         const count = row?.trade_count ?? 0;
@@ -217,7 +246,12 @@ export default function TradeJournalWorkspace({
                                         </div>
                                         <div className="flex items-center gap-2">
                                             <span className="font-mono text-xs font-bold tabular-nums">
-                                                {entry.after_exit ? formatMoney(entry.after_exit.net_pnl_after_costs, true) : entry.status}
+                                                {entry.after_exit
+                                                    ? formatMoney(
+                                                          entry.after_exit.net_realized_pnl ?? entry.after_exit.net_pnl_after_costs,
+                                                          true
+                                                      )
+                                                    : entry.status}
                                             </span>
                                             <StatusBadge
                                                 label={entry.memory_eligible ? 'Memory Eligible' : 'Quarantined'}
@@ -229,7 +263,7 @@ export default function TradeJournalWorkspace({
                                     {isOpen && (
                                         <div className="border-t p-4 space-y-4" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
                                             <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                                                <strong>Rationale:</strong> {entry.before_entry.rationale_summary}
+                                                <strong>Rationale:</strong> {entry.before_entry.entry_rationale ?? entry.before_entry.rationale_summary ?? 'Deterministic trade entry'}
                                             </p>
                                             <TimelineList items={buildTimeline(entry)} />
                                         </div>
@@ -240,6 +274,50 @@ export default function TradeJournalWorkspace({
                     </div>
                 )}
             </section>
+
+            {/* V1.9.5 Broker Cost Calibration & Buffer Retention */}
+            {costCal && (
+                <section className="cf-card p-5 space-y-3">
+                    <SectionHeader
+                        title="Broker Cost Calibration & Conservative Buffer Retention"
+                        subtitle="Distinguishes verified broker deal costs from retained conservative buffers; small zero-commission samples never retire safety buffers."
+                        actions={
+                            <StatusBadge
+                                label={costCal.conservative_buffers_retained ? 'Conservative Buffers Retained' : 'Operator Calibrated'}
+                                tone="warning"
+                                compact
+                            />
+                        }
+                    />
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 font-mono text-xs tabular-nums">
+                        <div className="cf-card-soft p-3">
+                            <div className="font-sans text-[11px]" style={{ color: 'var(--text-muted)' }}>Observed Native Fills</div>
+                            <div className="mt-1 font-bold">{costCal.total_closed_native_demo_fills} / {costCal.min_sample_required_for_calibration} min</div>
+                        </div>
+                        <div className="cf-card-soft p-3">
+                            <div className="font-sans text-[11px]" style={{ color: 'var(--text-muted)' }}>Mean Commission / Swap / Fee</div>
+                            <div className="mt-1 font-bold">
+                                {formatMoney(costCal.verified_actual_broker_costs.observed_commission_mean_usd)} / {formatMoney(costCal.verified_actual_broker_costs.observed_swap_mean_usd)} / {formatMoney(costCal.verified_actual_broker_costs.observed_fee_mean_usd)}
+                            </div>
+                        </div>
+                        <div className="cf-card-soft p-3">
+                            <div className="font-sans text-[11px]" style={{ color: 'var(--text-muted)' }}>Mean Observed Entry Slippage</div>
+                            <div className="mt-1 font-bold">
+                                {costCal.observed_execution_friction.observed_entry_slippage_mean_price !== null
+                                    ? `$${costCal.observed_execution_friction.observed_entry_slippage_mean_price.toFixed(4)}`
+                                    : 'N/A'}
+                            </div>
+                        </div>
+                        <div className="cf-card-soft p-3">
+                            <div className="font-sans text-[11px]" style={{ color: 'var(--text-muted)' }}>Infra Test vs Strategy Fills</div>
+                            <div className="mt-1 font-bold">{costCal.infrastructure_test_fills_count} infra · {costCal.strategy_demo_fills_count} strategy</div>
+                        </div>
+                    </div>
+                    <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                        {costCal.calibration_policy_note}
+                    </p>
+                </section>
+            )}
         </div>
     );
 }

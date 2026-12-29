@@ -901,6 +901,20 @@ class PythonEngineBridge
     }
 
     /**
+     * V2.0 durable Engine B workload control (pause | resume | status). Never triggers external inference.
+     *
+     * @return array<string, mixed>
+     */
+    public function v20EngineBControl(string $action, string $reason = 'operator_ui'): array
+    {
+        return $this->invokeCli(
+            ['engine-b-control', '--action', $action, '--reason', $reason],
+            timeoutSeconds: 20,
+            forwardNimEnv: false,
+        );
+    }
+
+    /**
      * Validate whether an explicit single-job external grant is active, unexpired, unstarted, and within budget
      * BEFORE forwarding NVIDIA_NIM_API_KEY to a background worker tick subprocess (Checkpoint 2).
      * Fails CLOSED on missing grant, revoked/expired grant, emergency stop, or corrupted ledger/grant store.

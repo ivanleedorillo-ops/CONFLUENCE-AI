@@ -128,13 +128,13 @@ export default function AiResearchTeamWorkspace({
                 <MetricCard
                     label="Runtime Workforce State"
                     value={currentJobId ? 'Executing' : workerEnabled ? 'Standby' : 'Offline (Idle)'}
-                    sublabel={currentJobId ? `Active Job: ${currentJobId}` : `Engine B: ${String(engineB?.status ?? 'idle')}`}
+                    sublabel={currentJobId ? `Active Job: ${currentJobId}` : `Engine B: ${v19?.engine_b_runtime?.workload_state ?? String(engineB?.status ?? 'IDLE')}`}
                     tone={currentJobId ? 'success' : workerEnabled ? 'brand' : 'neutral'}
                 />
                 <MetricCard
                     label="External Provider Policy"
                     value={props.labState.nvidia_nim.enabled ? 'NVIDIA NIM Ready' : 'Local Deterministic'}
-                    sublabel={`Model: ${props.labState.nvidia_nim.default_model} · Broker API access: PROHIBITED`}
+                    sublabel={`Ceiling: 5 req / 12k tok per job · 25 req / 50k tok/UTC day · 0 retries`}
                     tone="info"
                 />
                 <MetricCard

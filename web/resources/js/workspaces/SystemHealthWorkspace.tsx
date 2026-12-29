@@ -37,6 +37,10 @@ export default function SystemHealthWorkspace({
     const engineB = dual?.engine_b as Record<string, unknown> | undefined;
     const nim = props.labState.nvidia_nim;
     const extGrant = props.labState.worker.external_authorization?.active_grant;
+    const resGuard = v19?.resource_guard;
+    const ebIso = v19?.engine_b_runtime?.isolation_audit;
+    const eaLifecycle = v19?.engine_a_lifecycle;
+    const acceptanceMatrix = v19?.release_acceptance_matrix ?? [];
 
     const subsystems: SubsystemCard[] = [
         {
@@ -103,10 +107,12 @@ export default function SystemHealthWorkspace({
         },
         {
             name: '7. Market Feed & Clock Gate',
-            stateLabel: clock?.gate_passed ? 'Verified UTC' : 'Blocked (Quarantined)',
+            stateLabel: clock?.gate_passed ? 'Verified Winter UTC+2 Policy' : 'Blocked (Quarantined)',
             tone: clock?.gate_passed ? 'success' : 'warning',
-            summary: clock?.live_ea_feed?.connected
-                ? `Live EA quotes arriving (${clock.live_ea_feed.live_spread_points ?? '—'} pts), but broker UTC mapping & W32Time remain blocked.`
+            summary: clock?.gate_passed
+                ? `Active winter-only MetaQuotes-Demo mapping (+7200s, hard expires 2027-03-28T00:00:00Z; summer UTC+3 unverified). Live spread: ${clock.live_ea_feed?.live_spread_points ?? '—'} pts.`
+                : clock?.live_ea_feed?.connected
+                ? `Live EA quotes arriving (${clock.live_ea_feed.live_spread_points ?? '—'} pts), but broker UTC mapping or W32Time check is blocked.`
                 : 'Legacy quarantined feed state; live EA heartbeat required.',
             detail: `${clock?.quarantined_samples_count ?? 2721} quarantined legacy samples preserved untouched.`,
         },
@@ -114,15 +120,15 @@ export default function SystemHealthWorkspace({
             name: '8. Isolated Execution Gateway',
             stateLabel: v19?.demo_execution_currently_active ? 'Authorized (Demo)' : 'Blocked / Disabled',
             tone: v19?.demo_execution_currently_active ? 'info' : 'brand',
-            summary: 'Real-money orders permanently prohibited. Zero live broker orders submitted.',
-            detail: `Active demo grants: ${v19?.grants.active_count ?? 0} · Readiness: ${v19?.phase18_readiness.passed_count ?? 0}/10 gates`,
+            summary: 'Real-money orders permanently prohibited. Emergency Stop revokes grants without auto-liquidating broker positions.',
+            detail: `Active demo grants: ${v19?.grants.active_count ?? 0} · Pre-Grant: ${v19?.phase18_readiness.pre_grant_gates_passed_count ?? 0}/${v19?.phase18_readiness.pre_grant_gates_total ?? 9} · All Gates: ${v19?.phase18_readiness.passed_count ?? 0}/10`,
         },
         {
-            name: '9. Dual-Engine Research Monitor',
-            stateLabel: engineA?.pid || engineB?.pid ? 'Running (Non-Executing)' : 'Standby / Stopped',
+            name: '9. Dual-Engine Runtime Supervision',
+            stateLabel: engineA?.pid || engineB?.pid ? `${eaLifecycle?.lifecycle_state ?? 'Running'}` : 'Standby / Stopped',
             tone: engineA?.pid ? 'success' : 'neutral',
-            summary: `Engine A: ${String(engineA?.status ?? 'idle')} (PID ${engineA?.pid ?? '—'}) · Engine B: ${String(engineB?.status ?? 'idle')} (PID ${engineB?.pid ?? '—'}).`,
-            detail: `Background worker enabled: ${props.labState.worker.state.enabled ? 'Yes' : 'No (Disabled by default)'} · Queue: ${props.labState.worker.queue_depth}`,
+            summary: `Engine A: ${eaLifecycle?.lifecycle_state ?? String(engineA?.status ?? 'idle')} (PID ${engineA?.pid ?? '—'}) · Engine B: ${v19?.engine_b_runtime?.workload_state ?? String(engineB?.status ?? 'idle')} (PID ${engineB?.pid ?? '—'}).`,
+            detail: `Background worker enabled: ${props.labState.worker.state.enabled ? 'Yes' : 'No (Disabled by default)'} · Queue: ${props.labState.worker.queue_depth} · Rejected memory admissions: ${v19?.engine_b_runtime?.rejected_memory_admissions_count ?? 0}`,
         },
         {
             name: '10. External Inference (NVIDIA NIM)',
@@ -132,8 +138,24 @@ export default function SystemHealthWorkspace({
                 ? 'Configured (Not Authorized)'
                 : 'Not Configured',
             tone: extGrant ? 'info' : nim.api_key_configured ? 'brand' : 'neutral',
-            summary: `Key configured server-side: ${nim.api_key_configured ? 'Yes (hidden)' : 'No'} · Default model: ${nim.default_model}.`,
+            summary: `Key configured server-side: ${nim.api_key_configured ? 'Yes (hidden)' : 'No'} · Governance ceiling: 5 req / 12k tok per job · 25 req / 50k tok per UTC day.`,
             detail: 'A configured API key does NOT mean external inference is authorized or running. 0 automatic retries.',
+        },
+        {
+            name: '11. Local 16 GB Hardware Resource Guard',
+            stateLabel: resGuard ? `Pressure: ${resGuard.pressure_level.toUpperCase()}` : 'Monitoring',
+            tone: resGuard?.pressure_level === 'critical' ? 'error' : resGuard?.pressure_level === 'elevated' ? 'warning' : 'success',
+            summary: resGuard?.ram_used_pct !== null && resGuard?.ram_used_pct !== undefined
+                ? `RAM used: ${resGuard.ram_used_pct}% (${resGuard.available_ram_mb?.toLocaleString() ?? '—'} MB free / ${resGuard.total_ram_mb?.toLocaleString() ?? '—'} MB total) · ${resGuard.cpu_logical_cores} logical cores.`
+                : 'Host memory telemetry sampling active; prioritizes Engine A responsiveness over Engine B research.',
+            detail: resGuard?.local_pc_sleep_caveat ?? 'Local engines pause when PC sleeps or shuts down.',
+        },
+        {
+            name: '12. Engine B Security Isolation Boundary',
+            stateLabel: ebIso?.dedicated_low_privilege_os_account_active ? 'Full OS-User Isolation' : 'Process + Storage Guard (OS User Pending)',
+            tone: ebIso?.dedicated_low_privilege_os_account_active ? 'success' : 'warning',
+            summary: `Env allowlist: ${ebIso?.process_env_allowlist_enforced ? 'Enforced' : 'Unverified'} · Path guard: ${ebIso?.storage_path_guard_enforced ? 'Enforced' : 'Unverified'} · Bridge secret owner-only ACL: ${ebIso?.bridge_secret_ntfs_owner_only === true ? 'Verified' : ebIso?.bridge_secret_ntfs_owner_only === false ? 'Review Needed' : 'N/A'}.`,
+            detail: ebIso?.operational_blockers?.[0] ?? 'Engine B cannot access bridge secrets, command inbox, demo grants, or sealed holdouts.',
         },
     ];
 
@@ -172,9 +194,55 @@ export default function SystemHealthWorkspace({
                 ))}
             </div>
 
+            {/* Section 16 V2.0 Release Acceptance Matrix */}
+            {acceptanceMatrix.length > 0 && (
+                <section className="cf-card p-5 space-y-3">
+                    <SectionHeader
+                        title="V2.0 Release Acceptance Matrix"
+                        subtitle="Strictly separates offline-verified, live-read-only, live-demo, blocked, and unauthorized capabilities."
+                    />
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                            <thead>
+                                <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                                    <th className="py-2 pr-3 font-semibold">Capability</th>
+                                    <th className="py-2 pr-3 font-semibold">Verification Tier</th>
+                                    <th className="py-2 font-semibold">Authoritative Evidence</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {acceptanceMatrix.map((row) => {
+                                    const tone: StatusTone =
+                                        row.status === 'LIVE_DEMO_VERIFIED' || row.status === 'EMPIRICALLY_VALIDATED'
+                                            ? 'success'
+                                            : row.status === 'LIVE_READ_ONLY_VERIFIED' || row.status === 'OFFLINE_VERIFIED'
+                                            ? 'info'
+                                            : row.status === 'BLOCKED'
+                                            ? 'warning'
+                                            : 'neutral';
+                                    return (
+                                        <tr key={row.capability} className="border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                                            <td className="py-2.5 pr-3 font-medium" style={{ color: 'var(--text-primary)' }}>
+                                                {row.capability}
+                                            </td>
+                                            <td className="py-2.5 pr-3 whitespace-nowrap">
+                                                <StatusBadge label={row.status.replace(/_/g, ' ')} tone={tone} compact />
+                                            </td>
+                                            <td className="py-2.5 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                                                {row.evidence}
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+            )}
+
             <TechnicalDetails summary="Raw Localhost System Health Snapshot">
                 <pre className="overflow-x-auto font-mono text-[11px]">
-                    {JSON.stringify({ systemHealth: sh, dualEngine: dual, bridge }, null, 2)}
+                    {JSON.stringify({ systemHealth: sh, dualEngine: dual, bridge, resourceGuard: resGuard, isolation: ebIso }, null, 2)}
                 </pre>
             </TechnicalDetails>
         </div>

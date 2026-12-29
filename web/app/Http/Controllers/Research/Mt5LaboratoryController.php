@@ -199,6 +199,10 @@ final class Mt5LaboratoryController extends Controller
                 $latest->update(['entries_paused' => true, 'status' => 'paused']);
             } elseif ($action === 'pause_research') {
                 $latest->update(['research_paused' => true]);
+                try {
+                    $this->engineBridge->v20EngineBControl('pause', $reason);
+                } catch (Throwable) {
+                }
             } elseif ($action === 'resume') {
                 if ($latest->emergency_stopped) {
                     return response()->json([
@@ -207,6 +211,10 @@ final class Mt5LaboratoryController extends Controller
                     ], 409);
                 }
                 $latest->update(['research_paused' => false, 'status' => 'observing']);
+                try {
+                    $this->engineBridge->v20EngineBControl('resume', $reason);
+                } catch (Throwable) {
+                }
             } elseif ($action === 'stop_session') {
                 $latest->update(['entries_paused' => true, 'research_paused' => true, 'status' => 'stopped', 'ended_at' => now()]);
             }

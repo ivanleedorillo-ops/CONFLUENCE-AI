@@ -297,21 +297,36 @@ export interface V19JournalEntry {
     before_entry: {
         strategy_version: string;
         intended_direction: string;
-        planned_entry_price: number;
-        planned_stop_loss: number;
+        planned_entry?: number;
+        planned_entry_price?: number;
+        stop_loss?: number;
+        planned_stop_loss?: number;
+        take_profit?: number | null;
         planned_take_profit?: number | null;
-        planned_volume: number;
-        planned_cash_risk: number;
-        rationale_summary: string;
+        intended_volume?: number;
+        planned_volume?: number;
+        planned_risk_cash?: number;
+        planned_cash_risk?: number;
+        entry_rationale?: string;
+        rationale_summary?: string;
     };
     after_exit?: {
-        exit_price: number;
+        actual_closing_price?: number;
+        exit_price?: number;
         exit_reason: string;
-        realized_pnl: number;
-        net_pnl_after_costs: number;
-        commission: number;
-        swap: number;
-        manually_modified: boolean;
+        gross_realized_pnl?: number;
+        realized_pnl?: number;
+        net_realized_pnl?: number;
+        net_pnl_after_costs?: number;
+        commission_cash?: number;
+        commission?: number;
+        broker_fee_cash?: number | null;
+        swap_financing_cash?: number;
+        swap?: number;
+        manual_intervention_status?: boolean;
+        manually_modified?: boolean;
+        infrastructure_test_trade?: boolean;
+        holding_duration_seconds?: number;
         failure_category?: string | null;
     } | null;
 }
@@ -325,7 +340,8 @@ export interface V19PerfBucket {
     average_loss: number | null;
     expectancy: number | null;
     total_costs: number | null;
-    manual_interventions: number;
+    manual_intervention_count?: number;
+    manual_interventions?: number;
 }
 
 export interface V19StatusPayload {
@@ -468,11 +484,15 @@ export interface V19StatusPayload {
         aggregate_open_risk_pct: number;
         daily_loss_limit_pct: number;
         weekly_loss_limit_pct: number;
-        peak_equity_drawdown_limit_pct: number;
-        max_consecutive_losses: number;
-        max_open_positions: number;
+        peak_session_drawdown_limit_pct?: number;
+        peak_equity_drawdown_limit_pct?: number;
+        consecutive_loss_limit?: number;
+        max_consecutive_losses?: number;
+        max_concurrent_ai_positions?: number;
+        max_open_positions?: number;
         allocated_strategy_budget_usd: number;
-        max_spread_points: number;
+        max_spread_price?: number;
+        max_spread_points?: number;
     };
     grants: {
         active_count: number;
@@ -492,8 +512,21 @@ export interface V19StatusPayload {
         stage: string;
         falsified: boolean;
         execution_semantics: string;
-        strategy_fingerprint: string;
+        strategy_fingerprint?: string;
+        parameter_fingerprint?: string;
     }>;
+    strategy_eligibility?: {
+        eligibility_status: string;
+        total_registered: number;
+        eligible_for_demo_count: number;
+        shadow_candidate_count: number;
+        falsified_count: number;
+        eligible_strategy_versions: string[];
+        falsified_strategy_versions: string[];
+        frozen_active_strategy_version: string | null;
+        observation_and_shadow_permitted: boolean;
+        autonomous_demo_entry_permitted: boolean;
+    };
     v162_status: {
         production_status: string;
         predeclared_tasks: string[];
@@ -526,8 +559,87 @@ export interface V19StatusPayload {
         open_tracked_positions: number;
         auto_startup_enabled: boolean;
     };
+    engine_a_lifecycle?: {
+        lifecycle_state: string;
+        operating_mode: string;
+        passive_recovery?: Record<string, unknown> | null;
+        clock_maintenance?: Record<string, unknown> | null;
+        recent_incidents?: Array<Record<string, unknown>>;
+    };
+    engine_b_runtime?: {
+        workload_state: string;
+        paused: boolean;
+        pause_reason: string | null;
+        active_task_id: string | null;
+        last_completed_task_id: string | null;
+        isolation_audit?: {
+            isolation_tier: string;
+            process_env_allowlist_enforced: boolean;
+            storage_path_guard_enforced: boolean;
+            separate_os_process_architecture: boolean;
+            bridge_secret_ntfs_owner_only: boolean | null;
+            dedicated_low_privilege_os_account_active: boolean;
+            operational_blockers: string[];
+        };
+        provider_governance?: Record<string, unknown>;
+        rejected_memory_admissions_count: number;
+        recent_rejected_memory_admissions: Array<Record<string, unknown>>;
+        inter_engine_pipeline?: Record<string, unknown>;
+        curriculum_summary?: {
+            holdout_cutoff_utc: string;
+            supported_windows: string[];
+            eligible_archive_count: number;
+        };
+    };
+    resource_guard?: {
+        checked_at_utc: string;
+        cpu_logical_cores: number;
+        total_ram_mb: number | null;
+        available_ram_mb: number | null;
+        ram_used_pct: number | null;
+        disk_free_mb: number | null;
+        pressure_level: 'normal' | 'elevated' | 'critical';
+        pause_engine_b_recommended: boolean;
+        reject_new_execution: boolean;
+        engine_b_pause_reasons: string[];
+        execution_rejection_reasons: string[];
+        local_pc_sleep_caveat: string;
+    };
+    cost_calibration?: {
+        total_closed_native_demo_fills: number;
+        infrastructure_test_fills_count: number;
+        strategy_demo_fills_count: number;
+        min_sample_required_for_calibration: number;
+        sufficient_sample_for_buffer_retirement: boolean;
+        conservative_buffers_retained: boolean;
+        buffer_retirement_permitted: boolean;
+        verified_actual_broker_costs: {
+            observed_commission_mean_usd: number | null;
+            observed_swap_mean_usd: number | null;
+            observed_fee_mean_usd: number | null;
+            unknown_cost_trade_count: number;
+        };
+        observed_execution_friction: {
+            observed_spread_cost_mean_usd: number | null;
+            observed_entry_slippage_mean_price: number | null;
+        };
+        calibration_policy_note: string;
+    };
+    v195_demo_policy?: {
+        policy: Record<string, unknown>;
+        entries_today_utc: number;
+        cooldown_remaining_seconds: number;
+        recent_decisions: Array<Record<string, unknown>>;
+    };
+    release_acceptance_matrix?: Array<{
+        capability: string;
+        status: string;
+        evidence: string;
+    }>;
     phase18_readiness: {
         ready_for_controlled_smoke_test_request: boolean;
+        pre_grant_gates_passed_count?: number;
+        pre_grant_gates_total?: number;
         passed_count?: number;
         total_gates?: number;
         status_badge: string;

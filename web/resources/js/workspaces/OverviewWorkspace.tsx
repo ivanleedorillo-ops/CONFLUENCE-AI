@@ -155,6 +155,30 @@ export default function OverviewWorkspace({
                                     ? 'Demo Execution Authorized'
                                     : 'Execution Disabled (Safe Default)'}
                             </span>
+                            {v19?.engine_a_lifecycle?.lifecycle_state && (
+                                <span
+                                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-mono font-semibold"
+                                    style={{ background: 'rgba(255,255,255,0.10)', color: 'var(--bg-insight-heading)' }}
+                                >
+                                    Engine A: {v19.engine_a_lifecycle.lifecycle_state} · Engine B: {v19.engine_b_runtime?.workload_state ?? 'IDLE'}
+                                </span>
+                            )}
+                            {v19?.strategy_eligibility && (
+                                <span
+                                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold"
+                                    style={{ background: 'rgba(255,255,255,0.10)', color: 'var(--accent-gold)' }}
+                                >
+                                    {v19.strategy_eligibility.eligibility_status.replace(/_/g, ' ')}
+                                </span>
+                            )}
+                            {v19?.resource_guard?.ram_used_pct !== null && v19?.resource_guard?.ram_used_pct !== undefined && (
+                                <span
+                                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-mono"
+                                    style={{ background: 'rgba(255,255,255,0.08)', color: 'var(--bg-insight-text)' }}
+                                >
+                                    RAM {v19.resource_guard.ram_used_pct}% ({v19.resource_guard.pressure_level})
+                                </span>
+                            )}
                         </div>
                         <h2 className="font-editorial text-xl sm:text-2xl break-words" style={{ color: 'var(--bg-insight-heading)' }}>
                             {nextActionGate

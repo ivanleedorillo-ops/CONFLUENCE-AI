@@ -147,7 +147,7 @@ export default function AdaptiveLearningWorkspace({
                         <MetricCard
                             label="Correction Overlays"
                             value={props.overview.correction_overlays_total ?? 19}
-                            sublabel="Non-destructive audit annotations"
+                            sublabel={`Rejected memory admissions: ${v19?.engine_b_runtime?.rejected_memory_admissions_count ?? 0}`}
                             tone="info"
                         />
                     </div>

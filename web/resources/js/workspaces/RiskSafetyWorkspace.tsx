@@ -102,19 +102,19 @@ export default function RiskSafetyWorkspace({
                     />
                     <MetricCard
                         label="Daily / Weekly Loss Cap"
-                        value={`${rd?.daily_loss_limit_pct ?? 1.5}% / ${rd?.weekly_loss_limit_pct ?? 3.5}%`}
-                        sublabel={`Peak DD halt: ${rd?.peak_equity_drawdown_limit_pct ?? 5.0}%`}
+                        value={`${rd?.daily_loss_limit_pct ?? 2.0}% / ${rd?.weekly_loss_limit_pct ?? 4.0}%`}
+                        sublabel={`Peak DD halt: ${rd?.peak_session_drawdown_limit_pct ?? rd?.peak_equity_drawdown_limit_pct ?? 5.0}%`}
                         tone="warning"
                     />
                     <MetricCard
                         label="Consecutive Loss Halt"
-                        value={`${rd?.max_consecutive_losses ?? 3} losses`}
-                        sublabel={`Max open positions: ${rd?.max_open_positions ?? 1}`}
+                        value={`${rd?.consecutive_loss_limit ?? rd?.max_consecutive_losses ?? 3} losses`}
+                        sublabel={`Max open positions: ${rd?.max_concurrent_ai_positions ?? rd?.max_open_positions ?? 1}`}
                     />
                     <MetricCard
                         label="Max Spread / Stop Rule"
-                        value={`${rd?.max_spread_points ?? 45} pts`}
-                        sublabel="Mandatory protective SL required"
+                        value={`${rd?.max_spread_price ? Math.round(rd.max_spread_price * 100) : (rd?.max_spread_points ?? 80)} pts`}
+                        sublabel="Mandatory protective SL · Emergency Stop never auto-liquidates"
                         tone="info"
                     />
                 </div>
