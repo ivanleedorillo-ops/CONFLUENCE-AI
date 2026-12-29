@@ -591,6 +591,41 @@ export interface V19StatusPayload {
             eligible_archive_count: number;
         };
     };
+    storage_reliability?: {
+        atomic_replace_max_attempts: number;
+        atomic_replace_max_sleep_budget_ms: number;
+        atomic_replace_retries_total: number;
+        atomic_replace_retry_recoveries_total: number;
+        atomic_replace_retry_exhausted_total: number;
+        atomic_replace_max_retry_delay_ms: number;
+        checkpoint_write_failures_total: number;
+        checkpoint_read_failures_total: number;
+        last_successful_checkpoint_utc: string | null;
+        fail_closed_triggered: boolean;
+        engine_a_checkpoint?: {
+            available: boolean;
+            status: string;
+            degraded: boolean;
+            age_seconds: number | null;
+            last_known_good_utc: string | null;
+            last_known_good_age_seconds: number | null;
+            attempts: number;
+            retries_used: number;
+            error_category: string | null;
+        };
+        engine_b_checkpoint?: {
+            available: boolean;
+            status: string;
+            degraded: boolean;
+            age_seconds: number | null;
+            last_known_good_utc: string | null;
+            last_known_good_age_seconds: number | null;
+            attempts: number;
+            retries_used: number;
+            error_category: string | null;
+        };
+        recent_events?: Array<Record<string, unknown>>;
+    };
     resource_guard?: {
         checked_at_utc: string;
         cpu_logical_cores: number;

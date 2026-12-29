@@ -77,18 +77,86 @@ class _StopFlag:
 
 
 def _is_emergency_stopped(storage: ResearchStorage) -> bool:
-    estop_path = storage.resolve_safe_path(Path("checkpoints/gateway_emergency_stop.json"))
-    if estop_path.is_file():
-        try:
-            raw = json.loads(estop_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or raw.get("emergency_stop_active") is not False:
-                return True
-        except Exception:
+    estop_res = storage.read_json_safe(Path("checkpoints/gateway_emergency_stop.json"))
+    if estop_res["status"] != "missing":
+        if not estop_res["ok"] or not isinstance(estop_res["data"], dict):
+            return True
+        if estop_res["data"].get("emergency_stop_active") is not False:
             return True
     stop_flag = storage.resolve_safe_path(Path("checkpoints/supervisor_stop.flag"))
     if stop_flag.is_file():
         return True
     return False
+
+
+def _halt_execution_authority_on_storage_failure(
+    *,
+    storage: ResearchStorage,
+    grants: DemoSessionGrantStore,
+    mode_machine: OperatingModeMachine,
+    incident_log: EngineAIncidentLog,
+    exc: BaseException,
+    stage: str,
+) -> dict[str, Any]:
+    """Fail-closed halt when a critical Engine A checkpoint cannot be persisted after bounded retries.
+
+    Revokes any active demo grants, forces OperatingModeMachine fail-closed, attempts to
+    persist durable emergency stop & sanitized incident evidence, and returns structured
+    failure evidence so Engine A NEVER silently continues with uncertain durable state.
+    """
+    grants_revoked = 0
+    grant_revoke_error: str | None = None
+    try:
+        grants_revoked = int(grants.revoke_all_active(f"critical_checkpoint_write_failure:{stage}"))
+    except Exception as revoke_exc:
+        grant_revoke_error = f"{type(revoke_exc).__name__}"
+
+    mode_machine.fail_closed(reason=f"critical_checkpoint_write_failure:{stage}", actor="engine_a")
+
+    emergency_stop_persisted = False
+    try:
+        storage.atomic_write_json(
+            Path("checkpoints/gateway_emergency_stop.json"),
+            {
+                "emergency_stop_active": True,
+                "reason": f"critical_checkpoint_write_failure:{stage}",
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            },
+            overwrite=True,
+        )
+        emergency_stop_persisted = True
+    except Exception:
+        emergency_stop_persisted = False
+
+    evidence: dict[str, Any] = {
+        "occurred_at_utc": datetime.now(timezone.utc).isoformat(),
+        "stage": stage,
+        "error_class": type(exc).__name__,
+        "winerror": getattr(exc, "winerror", None),
+        "errno": getattr(exc, "errno", None),
+        "execution_authority_halted": True,
+        "grants_revoked": grants_revoked,
+        "grant_revoke_error": grant_revoke_error,
+        "operating_mode_after_halt": mode_machine.current_mode.value,
+        "emergency_stop_persisted": emergency_stop_persisted,
+        "storage_reliability": storage.storage_telemetry_snapshot(),
+    }
+    try:
+        incident_log.record(
+            event_type="engine_a_critical_checkpoint_write_failure",
+            severity="critical",
+            lifecycle_to=EngineALifecycleState.EXECUTION_HALTED.value,
+            operating_mode=mode_machine.current_mode.value,
+            reason=f"critical_checkpoint_write_failure:{stage}:{type(exc).__name__}",
+            details={
+                "winerror": getattr(exc, "winerror", None),
+                "grants_revoked": grants_revoked,
+                "emergency_stop_persisted": emergency_stop_persisted,
+            },
+        )
+    except Exception:
+        pass
+    return evidence
 
 
 def run_engine_a_process(
@@ -163,6 +231,7 @@ def run_engine_a_process(
     normalized_ticks_permitted = 0
     normalized_ticks_rejected = 0
     events_published_total = 0
+    critical_storage_failure: dict[str, Any] | None = None
 
     try:
         while not stop_flag.triggered:
@@ -438,24 +507,37 @@ def run_engine_a_process(
                 "normalized_ticks_permitted": normalized_ticks_permitted,
                 "normalized_ticks_rejected": normalized_ticks_rejected,
                 "conditional_smoke": conditional_smoke_summary,
+                "storage_reliability": storage.storage_telemetry_snapshot(),
                 "broker_orders_submitted": (
                     1
                     if conditional_smoke_summary and conditional_smoke_summary.get("terminal_outcome") == "FILLED_INFRASTRUCTURE_TEST"
                     else 0
                 ),
             }
-            storage.atomic_write_json(Path("checkpoints/engine_a_checkpoint.json"), checkpoint, overwrite=True)
-            coord.heartbeat(
-                engine="engine_a",
-                activity_label=f"observing_{mode_machine.current_mode.value.lower()}",
-                extra={
-                    "pid": os.getpid(),
-                    "ticks_completed": ticks_completed,
-                    "operating_mode": mode_machine.current_mode.value,
-                    "lifecycle_state": lc_snap["lifecycle_state"],
-                },
-            )
-            lock.refresh_heartbeat(token.owner_id)
+            try:
+                storage.atomic_write_json(Path("checkpoints/engine_a_checkpoint.json"), checkpoint, overwrite=True)
+                coord.heartbeat(
+                    engine="engine_a",
+                    activity_label=f"observing_{mode_machine.current_mode.value.lower()}",
+                    extra={
+                        "pid": os.getpid(),
+                        "ticks_completed": ticks_completed,
+                        "operating_mode": mode_machine.current_mode.value,
+                        "lifecycle_state": lc_snap["lifecycle_state"],
+                    },
+                )
+                lock.refresh_heartbeat(token.owner_id)
+            except Exception as exc:
+                stop_reason = "critical_checkpoint_write_failure"
+                critical_storage_failure = _halt_execution_authority_on_storage_failure(
+                    storage=storage,
+                    grants=grants,
+                    mode_machine=mode_machine,
+                    incident_log=incident_log,
+                    exc=exc,
+                    stage="engine_a_checkpoint_persist",
+                )
+                break
 
             if conditional_smoke_summary and conditional_smoke_summary.get("lifecycle_state") == "TERMINATED":
                 stop_reason = f"conditional_smoke_terminated:{conditional_smoke_summary.get('terminal_outcome')}"
@@ -464,11 +546,25 @@ def run_engine_a_process(
                 break
             time.sleep(max(0.05, poll_interval_seconds))
     finally:
-        coord.heartbeat(engine="engine_a", activity_label=f"stopped:{stop_reason}", extra={"pid": os.getpid(), "ticks_completed": ticks_completed})
-        lock.release(token.owner_id)
+        try:
+            coord.heartbeat(
+                engine="engine_a",
+                activity_label=f"stopped:{stop_reason}",
+                extra={
+                    "pid": os.getpid(),
+                    "ticks_completed": ticks_completed,
+                    "execution_authority_halted": critical_storage_failure is not None,
+                },
+            )
+        except Exception:
+            pass
+        try:
+            lock.release(token.owner_id)
+        except Exception:
+            pass
 
     return {
-        "ok": True,
+        "ok": critical_storage_failure is None,
         "engine": "engine_a",
         "pid": os.getpid(),
         "operating_mode": mode_machine.current_mode.value,
@@ -478,6 +574,9 @@ def run_engine_a_process(
         "last_account_mode": last_account_mode,
         "mtf_alignment": last_mtf_alignment,
         "stop_reason": stop_reason,
+        "execution_authority_halted": critical_storage_failure is not None,
+        "critical_storage_failure": critical_storage_failure,
+        "storage_reliability": storage.storage_telemetry_snapshot(),
         "broker_orders_submitted": 0,
     }
 
@@ -514,9 +613,12 @@ def run_engine_b_process(
     reviewed_path = storage.resolve_safe_path(Path("checkpoints/engine_b_reviewed_journals.json"))
 
     def load_reviewed() -> set[str]:
-        if not reviewed_path.is_file():
+        res = storage.read_json_safe(Path("checkpoints/engine_b_reviewed_journals.json"))
+        if res["status"] == "missing":
             return set()
-        return set(json.loads(reviewed_path.read_text(encoding="utf-8")).get("reviewed_journal_ids", []))
+        if not res["ok"] or not isinstance(res["data"], dict):
+            raise RuntimeError(f"Unable to read engine_b_reviewed_journals.json safely: {res['status']}")
+        return set(res["data"].get("reviewed_journal_ids", []))
 
     def save_reviewed(ids: set[str]) -> None:
         storage_guard.write_json_approved(
@@ -530,6 +632,7 @@ def run_engine_b_process(
     memory_records_appended = 0
     rejected_memory_admissions = 0
     stop_reason = "completed_max_ticks"
+    critical_storage_failure: dict[str, Any] | None = None
 
     try:
         while not stop_flag.triggered:
@@ -674,32 +777,51 @@ def run_engine_b_process(
                 "memory_records_appended": memory_records_appended,
                 "rejected_memory_admissions": rejected_memory_admissions,
                 "inter_engine_pipeline": event_pipeline.stats(),
+                "storage_reliability": storage.storage_telemetry_snapshot(),
                 "external_nvidia_requests_used": 0,
             }
-            storage_guard.write_json_approved(Path("checkpoints/engine_b_checkpoint.json"), checkpoint)
-            coord.heartbeat(
-                engine="engine_b",
-                activity_label=activity,
-                extra={
-                    "pid": os.getpid(),
-                    "workload_state": workload_state.value,
-                    "ticks_completed": ticks_completed,
-                    "research_jobs_processed": research_jobs_processed,
-                    "post_trade_reviews_completed": post_trade_reviews_completed,
-                    "rejected_memory_admissions": rejected_memory_admissions,
-                },
-            )
-            lock.refresh_heartbeat(token.owner_id)
+            try:
+                storage_guard.write_json_approved(Path("checkpoints/engine_b_checkpoint.json"), checkpoint)
+                coord.heartbeat(
+                    engine="engine_b",
+                    activity_label=activity,
+                    extra={
+                        "pid": os.getpid(),
+                        "workload_state": workload_state.value,
+                        "ticks_completed": ticks_completed,
+                        "research_jobs_processed": research_jobs_processed,
+                        "post_trade_reviews_completed": post_trade_reviews_completed,
+                        "rejected_memory_admissions": rejected_memory_admissions,
+                    },
+                )
+                lock.refresh_heartbeat(token.owner_id)
+            except Exception as exc:
+                stop_reason = "critical_checkpoint_write_failure"
+                critical_storage_failure = {
+                    "occurred_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "stage": "engine_b_checkpoint_persist",
+                    "error_class": type(exc).__name__,
+                    "winerror": getattr(exc, "winerror", None),
+                    "errno": getattr(exc, "errno", None),
+                    "storage_reliability": storage.storage_telemetry_snapshot(),
+                }
+                break
 
             if max_ticks > 0 and ticks_completed >= max_ticks:
                 break
             time.sleep(max(0.05, poll_interval_seconds))
     finally:
-        coord.heartbeat(engine="engine_b", activity_label=f"stopped:{stop_reason}", extra={"pid": os.getpid(), "ticks_completed": ticks_completed})
-        lock.release(token.owner_id)
+        try:
+            coord.heartbeat(engine="engine_b", activity_label=f"stopped:{stop_reason}", extra={"pid": os.getpid(), "ticks_completed": ticks_completed})
+        except Exception:
+            pass
+        try:
+            lock.release(token.owner_id)
+        except Exception:
+            pass
 
     return {
-        "ok": True,
+        "ok": critical_storage_failure is None,
         "engine": "engine_b",
         "pid": os.getpid(),
         "ticks_completed": ticks_completed,
@@ -708,5 +830,7 @@ def run_engine_b_process(
         "memory_records_appended": memory_records_appended,
         "rejected_memory_admissions": rejected_memory_admissions,
         "external_nvidia_requests_used": 0,
+        "critical_storage_failure": critical_storage_failure,
+        "storage_reliability": storage.storage_telemetry_snapshot(),
         "stop_reason": stop_reason,
     }

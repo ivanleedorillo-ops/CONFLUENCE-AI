@@ -54,28 +54,32 @@ class DualEngineCoordinator:
         self._state_path = self.storage.resolve_safe_path(self.STATE_REL_PATH)
 
     def _load(self) -> dict[str, Any]:
-        if not self._state_path.exists():
-            return {
-                "schema_version": 1,
-                "engine_a": {
-                    "status": "idle_waiting_for_authorization",
-                    "priority": "high",
-                    "operating_mode": OperatingMode.HISTORICAL_RESEARCH.value,
-                    "frozen_strategy": None,
-                    "last_heartbeat_utc": None,
-                    "entries_paused": True,
-                },
-                "engine_b": {
-                    "status": "stopped_disabled",
-                    "priority": "normal",
-                    "research_paused": True,
-                    "active_job_id": None,
-                    "last_heartbeat_utc": None,
-                },
-                "shutdown_clean": True,
-                "last_startup_reconciliation_utc": None,
-            }
-        return json.loads(self._state_path.read_text(encoding="utf-8"))
+        default_state = {
+            "schema_version": 1,
+            "engine_a": {
+                "status": "idle_waiting_for_authorization",
+                "priority": "high",
+                "operating_mode": OperatingMode.HISTORICAL_RESEARCH.value,
+                "frozen_strategy": None,
+                "last_heartbeat_utc": None,
+                "entries_paused": True,
+            },
+            "engine_b": {
+                "status": "stopped_disabled",
+                "priority": "normal",
+                "research_paused": True,
+                "active_job_id": None,
+                "last_heartbeat_utc": None,
+            },
+            "shutdown_clean": True,
+            "last_startup_reconciliation_utc": None,
+        }
+        res = self.storage.read_json_safe(self.STATE_REL_PATH)
+        if res["status"] == "missing":
+            return default_state
+        if not res["ok"] or not isinstance(res["data"], dict):
+            raise RuntimeError(f"Unable to load dual_engine_state.json safely: {res['status']}")
+        return res["data"]
 
     def _save(self, state: dict[str, Any]) -> None:
         state["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
@@ -166,8 +170,8 @@ class DualEngineCoordinator:
             raise ValueError("engine must be 'engine_a' or 'engine_b'.")
         now_iso = datetime.now(timezone.utc).isoformat()
         hb_rel = Path(f"checkpoints/{engine}_heartbeat.json")
-        hb_path = self.storage.resolve_safe_path(hb_rel)
-        existing = json.loads(hb_path.read_text(encoding="utf-8")) if hb_path.is_file() else {}
+        read_res = self.storage.read_json_safe(hb_rel)
+        existing = dict(read_res["data"]) if read_res["ok"] and isinstance(read_res["data"], dict) else {}
         existing["status"] = activity_label
         existing["last_heartbeat_utc"] = now_iso
         if extra:
@@ -178,12 +182,9 @@ class DualEngineCoordinator:
     def runtime_health_snapshot(self) -> dict[str, Any]:
         state = self._load()
         for eng in ("engine_a", "engine_b"):
-            hb_path = self.storage.resolve_safe_path(Path(f"checkpoints/{eng}_heartbeat.json"))
-            if hb_path.is_file():
-                try:
-                    state[eng].update(json.loads(hb_path.read_text(encoding="utf-8")))
-                except Exception:
-                    pass
+            read_res = self.storage.read_json_safe(Path(f"checkpoints/{eng}_heartbeat.json"))
+            if read_res["ok"] and isinstance(read_res["data"], dict):
+                state[eng].update(read_res["data"])
         disk = shutil.disk_usage(self.storage.root)
         return {
             "checked_at_utc": datetime.now(timezone.utc).isoformat(),

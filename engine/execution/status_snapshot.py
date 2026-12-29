@@ -34,7 +34,7 @@ from engine.execution.intervention import BrokerPositionState, PositionOwnership
 from engine.execution.isolation import audit_engine_b_os_isolation
 from engine.execution.journal import TradeJournalStore
 from engine.execution.market_intelligence import ClockIntegrityGate, analyze_multi_timeframe_xauusd
-from engine.execution.modes import OperatingMode, derive_engine_a_lifecycle_state, derive_status_badge
+from engine.execution.modes import EngineALifecycleState, OperatingMode, derive_engine_a_lifecycle_state, derive_status_badge
 from engine.execution.research_pipeline import InterEngineEventPipeline, RejectedMemoryAdmissionLog
 from engine.execution.resource_guard import LocalHardwareResourceGuard
 from engine.execution.risk_gate import DemoRiskConfig
@@ -156,34 +156,79 @@ def _authoritative_account_from_fresh_heartbeat(
 
 
 def _count_unresolved_gateway_intents(storage: ResearchStorage) -> tuple[int, bool]:
-    """Read unresolved/uncertain gateway intents & emergency-stop state fail-closed."""
+    """Read unresolved/uncertain gateway intents & emergency-stop state fail-closed with bounded retry."""
     unresolved = 0
-    intents_path = storage.root / "execution_events" / "execution_intents.json"
-    if intents_path.is_file():
-        try:
-            raw = json.loads(intents_path.read_text(encoding="utf-8"))
-            for rec in (raw.get("intents") or {}).values():
-                if rec.get("status") in ("unknown_outcome_quarantined", "uncertain_outcome", "dispatched"):
-                    unresolved += 1
-        except Exception:
+    intents_res = storage.read_json_safe(Path("execution_events/execution_intents.json"))
+    if intents_res["status"] != "missing":
+        if not intents_res["ok"] or not isinstance(intents_res["data"], dict):
             unresolved += 1
-    q_path = storage.root / "checkpoints" / "gateway_uncertain_quarantine.json"
-    if q_path.is_file():
-        try:
-            q = json.loads(q_path.read_text(encoding="utf-8"))
-            if bool(q.get("quarantine_active")):
-                unresolved = max(1, unresolved)
-        except Exception:
+        else:
+            for rec in (intents_res["data"].get("intents") or {}).values():
+                if isinstance(rec, dict) and rec.get("status") in (
+                    "unknown_outcome_quarantined",
+                    "uncertain_outcome",
+                    "dispatched",
+                ):
+                    unresolved += 1
+    q_res = storage.read_json_safe(Path("checkpoints/gateway_uncertain_quarantine.json"))
+    if q_res["status"] != "missing":
+        if not q_res["ok"] or not isinstance(q_res["data"], dict) or "quarantine_active" not in q_res["data"]:
+            unresolved = max(1, unresolved)
+        elif bool(q_res["data"].get("quarantine_active")):
             unresolved = max(1, unresolved)
     estop_active = False
-    es_path = storage.root / "checkpoints" / "gateway_emergency_stop.json"
-    if es_path.is_file():
-        try:
-            es = json.loads(es_path.read_text(encoding="utf-8"))
-            estop_active = bool(es.get("emergency_stop_active", True))
-        except Exception:
+    es_res = storage.read_json_safe(Path("checkpoints/gateway_emergency_stop.json"))
+    if es_res["status"] != "missing":
+        if not es_res["ok"] or not isinstance(es_res["data"], dict) or "emergency_stop_active" not in es_res["data"]:
             estop_active = True
+        else:
+            estop_active = bool(es_res["data"].get("emergency_stop_active", True))
     return unresolved, estop_active
+
+
+def _build_checkpoint_availability_meta(
+    read_res: dict[str, Any],
+    *,
+    fallback_heartbeat_res: dict[str, Any] | None = None,
+    now_dt: datetime,
+) -> dict[str, Any]:
+    """Build honest checkpoint availability metadata without presenting stale data as current."""
+    available = bool(read_res["ok"] and isinstance(read_res["data"], dict))
+    status = str(read_res["status"])
+    lkg_utc: str | None = None
+    lkg_age: float | None = None
+    if available:
+        data = read_res["data"]
+        lkg_utc = data.get("last_tick_utc") or data.get("updated_at_utc") or read_res.get("file_mtime_utc")
+        lkg_age = read_res.get("age_seconds")
+    else:
+        # Expose age of any last-known-good snapshot separately without presenting it as current!
+        hb_data = (
+            fallback_heartbeat_res["data"]
+            if fallback_heartbeat_res and fallback_heartbeat_res.get("ok") and isinstance(fallback_heartbeat_res.get("data"), dict)
+            else None
+        )
+        if hb_data and hb_data.get("last_heartbeat_utc"):
+            lkg_utc = str(hb_data["last_heartbeat_utc"])
+            try:
+                dt = datetime.fromisoformat(lkg_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
+                lkg_age = round(max(0.0, (now_dt - dt).total_seconds()), 3)
+            except Exception:
+                lkg_age = fallback_heartbeat_res.get("age_seconds") if fallback_heartbeat_res else None
+        elif read_res.get("file_mtime_utc"):
+            lkg_utc = str(read_res["file_mtime_utc"])
+            lkg_age = read_res.get("age_seconds")
+    return {
+        "available": available,
+        "status": status,
+        "degraded": status in ("corrupted_json", "transient_read_exhausted", "io_error"),
+        "age_seconds": read_res.get("age_seconds") if available else None,
+        "last_known_good_utc": lkg_utc,
+        "last_known_good_age_seconds": lkg_age,
+        "attempts": int(read_res.get("attempts") or 0),
+        "retries_used": int(read_res.get("retries_used") or 0),
+        "error_category": read_res.get("error_category"),
+    }
 
 
 def _load_latest_clock_probe_artifact(storage: ResearchStorage) -> dict[str, Any] | None:
@@ -482,6 +527,19 @@ def build_v18_laboratory_snapshot(
     hb_emergency = bool(heartbeat_data.get("emergency_stop_active")) if heartbeat_data else False
     effective_emergency = hb_emergency or gateway_estop
 
+    # V2.0.0-rc2 safe bounded checkpoint reads BEFORE readiness evaluation so corrupted/unreadable
+    # checkpoints fail closed for execution-critical state and NEVER fabricate healthy status.
+    ea_cp_read = storage.read_json_safe(Path("checkpoints/engine_a_checkpoint.json"), now_utc=now_dt)
+    eb_cp_read = storage.read_json_safe(Path("checkpoints/engine_b_checkpoint.json"), now_utc=now_dt)
+    ea_hb_read = storage.read_json_safe(Path("checkpoints/engine_a_heartbeat.json"), now_utc=now_dt)
+    eb_hb_read = storage.read_json_safe(Path("checkpoints/engine_b_heartbeat.json"), now_utc=now_dt)
+    ea_cp_meta = _build_checkpoint_availability_meta(ea_cp_read, fallback_heartbeat_res=ea_hb_read, now_dt=now_dt)
+    eb_cp_meta = _build_checkpoint_availability_meta(eb_cp_read, fallback_heartbeat_res=eb_hb_read, now_dt=now_dt)
+    ea_cp: dict[str, Any] = dict(ea_cp_read["data"]) if ea_cp_meta["available"] and isinstance(ea_cp_read["data"], dict) else {}
+    eb_cp: dict[str, Any] = dict(eb_cp_read["data"]) if eb_cp_meta["available"] and isinstance(eb_cp_read["data"], dict) else {}
+    ea_checkpoint_fail_closed = bool(ea_cp_meta["degraded"])
+    effective_storage_fail_closed = bool(ea_storage_fail_closed or ea_checkpoint_fail_closed)
+
     hb_trade_mode = (
         heartbeat_data.get("account_trade_mode")
         if heartbeat_data and heartbeat_fresh
@@ -494,7 +552,7 @@ def build_v18_laboratory_snapshot(
     )
 
     badge = derive_status_badge(
-        emergency_stopped=effective_emergency,
+        emergency_stopped=effective_emergency or ea_checkpoint_fail_closed,
         connected=hb_connected,
         account_trade_mode=hb_trade_mode,
         feed_quarantined=not bool(clock_gate["gate_passed"]),
@@ -529,7 +587,7 @@ def build_v18_laboratory_snapshot(
         fresh_ea_connected
         and heartbeat_data is not None
         and isinstance(heartbeat_data.get("open_positions"), list)
-        and not ea_storage_fail_closed
+        and not effective_storage_fail_closed
         and not ea_uncertain
         and ownership.new_entries_suspension_reason() is None
     ):
@@ -569,7 +627,7 @@ def build_v18_laboratory_snapshot(
         and ea_exec_enabled
         and unresolved_intents == 0
         and not ea_uncertain
-        and not ea_storage_fail_closed
+        and not effective_storage_fail_closed
         and not effective_emergency
     )
 
@@ -587,7 +645,7 @@ def build_v18_laboratory_snapshot(
         heartbeat_fresh=heartbeat_fresh,
         ea_execution_enabled=ea_exec_enabled,
         emergency_stop_active=effective_emergency,
-        storage_fail_closed=ea_storage_fail_closed,
+        storage_fail_closed=effective_storage_fail_closed,
         account_evidence_source=(
             "mt5_ea_heartbeat"
             if authoritative_ea_account is not None
@@ -598,24 +656,20 @@ def build_v18_laboratory_snapshot(
 
     # Cross-check Python-verified mutual IPC handshake for the CURRENT live EA boot identity
     # (NEVER treat bridge_secret_loaded=True alone as proof that both sides hold matching keys!)
-    hs_state_path = storage.root / "checkpoints" / "ipc_handshake_state.json"
+    hs_res = storage.read_json_safe(Path("checkpoints/ipc_handshake_state.json"), now_utc=now_dt)
     py_hs_verified = False
     py_hs_last_utc: str | None = None
     py_hs_consecutive = 0
-    if hs_state_path.is_file() and heartbeat_data is not None and bridge_protocol_compatible:
-        try:
-            hs_raw = json.loads(hs_state_path.read_text(encoding="utf-8"))
-            if (
-                isinstance(hs_raw, dict)
-                and hs_raw.get("verified") is True
-                and hs_raw.get("protocol_version") == BRIDGE_PROTOCOL_VERSION
-                and hs_raw.get("ea_boot_id") == heartbeat_data.get("ea_boot_id")
-            ):
-                py_hs_verified = True
-                py_hs_last_utc = hs_raw.get("last_successful_handshake_utc")
-                py_hs_consecutive = int(hs_raw.get("consecutive_successes") or 0)
-        except Exception:
-            py_hs_verified = False
+    if hs_res["ok"] and isinstance(hs_res["data"], dict) and heartbeat_data is not None and bridge_protocol_compatible:
+        hs_raw = hs_res["data"]
+        if (
+            hs_raw.get("verified") is True
+            and hs_raw.get("protocol_version") == BRIDGE_PROTOCOL_VERSION
+            and hs_raw.get("ea_boot_id") == heartbeat_data.get("ea_boot_id")
+        ):
+            py_hs_verified = True
+            py_hs_last_utc = hs_raw.get("last_successful_handshake_utc")
+            py_hs_consecutive = int(hs_raw.get("consecutive_successes") or 0)
 
     ea_secret_loaded = bool(heartbeat_data.get("bridge_secret_loaded")) if heartbeat_data else False
     ea_hs_verified = bool(heartbeat_data.get("ipc_handshake_verified")) if heartbeat_data else False
@@ -625,28 +679,93 @@ def build_v18_laboratory_snapshot(
         bridge_protocol_compatible and ea_secret_loaded and ea_hs_verified and py_hs_verified
     )
 
-    # V2.0 telemetry: Engine A 11-state lifecycle, Engine B 13-state runtime, ResourceGuard,
-    # OS isolation audit, rejected memory admissions, cost calibration, strategy eligibility, & acceptance matrix
-    ea_cp_path = storage.root / "checkpoints" / "engine_a_checkpoint.json"
-    ea_cp = json.loads(ea_cp_path.read_text(encoding="utf-8")) if ea_cp_path.is_file() else {}
-    eb_cp_path = storage.root / "checkpoints" / "engine_b_checkpoint.json"
-    eb_cp = json.loads(eb_cp_path.read_text(encoding="utf-8")) if eb_cp_path.is_file() else {}
-
+    # V2.0.0-rc2 telemetry: fail closed when Engine A checkpoint is degraded/unreadable; never fabricate healthy state.
     open_pos_list = ownership.list_positions(only_open=True)
     manual_override_open = any(p.ownership == "MANUAL_TAKEOVER" for p in open_pos_list)
-    ea_running = bool(runtime_health["engine_a"].get("pid"))
-    ea_lifecycle_state = ea_cp.get("lifecycle_state") or derive_engine_a_lifecycle_state(
-        running=ea_running,
-        operating_mode=op_mode,
-        emergency_stopped=effective_emergency,
-        uncertain_quarantine=bool(ea_uncertain or unresolved_intents > 0),
-        feed_quarantined=not bool(clock_gate["gate_passed"]),
-        recovering=bool((ea_cp.get("passive_recovery") or {}).get("in_disconnect_recovery")),
-        manual_override_active=manual_override_open,
-        open_positions_count=len(open_pos_list),
-        active_demo_grant=len(active_grants) > 0,
-        demo_session_active=len(active_grants) > 0 and op_mode is OperatingMode.MT5_DEMO,
-    ).value
+    ea_running = bool(runtime_health["engine_a"].get("pid")) and not ea_checkpoint_fail_closed
+    if ea_checkpoint_fail_closed:
+        ea_lifecycle_state = EngineALifecycleState.EXECUTION_HALTED.value
+    elif ea_cp_meta["available"] and ea_cp.get("lifecycle_state"):
+        ea_lifecycle_state = str(ea_cp["lifecycle_state"])
+    else:
+        ea_lifecycle_state = derive_engine_a_lifecycle_state(
+            running=ea_running,
+            operating_mode=op_mode,
+            emergency_stopped=effective_emergency,
+            uncertain_quarantine=bool(ea_uncertain or unresolved_intents > 0),
+            feed_quarantined=not bool(clock_gate["gate_passed"]),
+            recovering=False,
+            manual_override_active=manual_override_open,
+            open_positions_count=len(open_pos_list),
+            active_demo_grant=len(active_grants) > 0,
+            demo_session_active=len(active_grants) > 0 and op_mode is OperatingMode.MT5_DEMO,
+        ).value
+
+    # Aggregate sanitized storage reliability telemetry across Engine A, Engine B, and durable retry/failure log
+    persisted_sr = storage.load_persisted_telemetry_summary(max_recent_events=10)
+    local_sr = storage.storage_telemetry_snapshot()
+    ea_sr = ea_cp.get("storage_reliability") if isinstance(ea_cp.get("storage_reliability"), dict) else {}
+    eb_sr = eb_cp.get("storage_reliability") if isinstance(eb_cp.get("storage_reliability"), dict) else {}
+    cp_ts_candidates = [
+        ts
+        for ts in (
+            local_sr.get("last_successful_checkpoint_utc"),
+            ea_sr.get("last_successful_checkpoint_utc"),
+            eb_sr.get("last_successful_checkpoint_utc"),
+            ea_cp.get("last_tick_utc") if ea_cp_meta["available"] else None,
+            eb_cp.get("last_tick_utc") if eb_cp_meta["available"] else None,
+        )
+        if isinstance(ts, str) and ts.strip()
+    ]
+    last_successful_cp_utc = max(cp_ts_candidates) if cp_ts_candidates else None
+    storage_reliability = {
+        "atomic_replace_max_attempts": local_sr["atomic_replace_max_attempts"],
+        "atomic_replace_max_sleep_budget_ms": local_sr["atomic_replace_max_sleep_budget_ms"],
+        "atomic_replace_retries_total": max(
+            int(persisted_sr.get("atomic_replace_retries_total") or 0),
+            int(local_sr.get("atomic_replace_retries_total") or 0),
+            int(ea_sr.get("atomic_replace_retries_total") or 0),
+            int(eb_sr.get("atomic_replace_retries_total") or 0),
+        ),
+        "atomic_replace_retry_recoveries_total": max(
+            int(persisted_sr.get("atomic_replace_retry_recoveries_total") or 0),
+            int(local_sr.get("atomic_replace_retry_recoveries_total") or 0),
+            int(ea_sr.get("atomic_replace_retry_recoveries_total") or 0),
+            int(eb_sr.get("atomic_replace_retry_recoveries_total") or 0),
+        ),
+        "atomic_replace_retry_exhausted_total": max(
+            int(persisted_sr.get("atomic_replace_retry_exhausted_total") or 0),
+            int(local_sr.get("atomic_replace_retry_exhausted_total") or 0),
+            int(ea_sr.get("atomic_replace_retry_exhausted_total") or 0),
+            int(eb_sr.get("atomic_replace_retry_exhausted_total") or 0),
+        ),
+        "atomic_replace_max_retry_delay_ms": round(
+            max(
+                float(persisted_sr.get("atomic_replace_max_retry_delay_ms") or 0.0),
+                float(local_sr.get("atomic_replace_max_retry_delay_ms") or 0.0),
+                float(ea_sr.get("atomic_replace_max_retry_delay_ms") or 0.0),
+                float(eb_sr.get("atomic_replace_max_retry_delay_ms") or 0.0),
+            ),
+            3,
+        ),
+        "checkpoint_write_failures_total": max(
+            int(persisted_sr.get("checkpoint_write_failures_total") or 0),
+            int(local_sr.get("checkpoint_write_failures_total") or 0),
+            int(ea_sr.get("checkpoint_write_failures_total") or 0),
+            int(eb_sr.get("checkpoint_write_failures_total") or 0),
+        ),
+        "checkpoint_read_failures_total": max(
+            int(persisted_sr.get("checkpoint_read_failures_total") or 0),
+            int(local_sr.get("checkpoint_read_failures_total") or 0),
+            int(ea_sr.get("checkpoint_read_failures_total") or 0),
+            int(eb_sr.get("checkpoint_read_failures_total") or 0),
+        ),
+        "last_successful_checkpoint_utc": last_successful_cp_utc,
+        "engine_a_checkpoint": ea_cp_meta,
+        "engine_b_checkpoint": eb_cp_meta,
+        "fail_closed_triggered": effective_storage_fail_closed,
+        "recent_events": persisted_sr.get("recent_events") or [],
+    }
 
     incident_log = EngineAIncidentLog(storage)
     eb_control = EngineBControlStore(storage).load()
@@ -717,7 +836,7 @@ def build_v18_laboratory_snapshot(
     ]
 
     return {
-        "version": "2.0.0-rc1",
+        "version": "2.0.0-rc2",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
@@ -821,12 +940,18 @@ def build_v18_laboratory_snapshot(
         "engine_a_lifecycle": {
             "lifecycle_state": ea_lifecycle_state,
             "operating_mode": op_mode.value,
-            "passive_recovery": ea_cp.get("passive_recovery"),
-            "clock_maintenance": ea_cp.get("clock_maintenance"),
+            "checkpoint_availability": ea_cp_meta,
+            "passive_recovery": ea_cp.get("passive_recovery") if ea_cp_meta["available"] else None,
+            "clock_maintenance": ea_cp.get("clock_maintenance") if ea_cp_meta["available"] else None,
             "recent_incidents": incident_log.tail(15),
         },
         "engine_b_runtime": {
-            "workload_state": eb_cp.get("workload_state") or eb_control.get("workload_state", "IDLE"),
+            "workload_state": (
+                "CHECKPOINT_UNAVAILABLE"
+                if eb_cp_meta["degraded"]
+                else (eb_cp.get("workload_state") or eb_control.get("workload_state", "IDLE"))
+            ),
+            "checkpoint_availability": eb_cp_meta,
             "paused": bool(eb_control.get("paused", False)),
             "pause_reason": eb_control.get("pause_reason"),
             "active_task_id": eb_control.get("active_task_id"),
@@ -842,6 +967,7 @@ def build_v18_laboratory_snapshot(
                 "eligible_archive_count": curriculum_summary["eligible_archive_count"],
             },
         },
+        "storage_reliability": storage_reliability,
         "resource_guard": resource_health,
         "cost_calibration": cost_calibration,
         "v195_demo_policy": {

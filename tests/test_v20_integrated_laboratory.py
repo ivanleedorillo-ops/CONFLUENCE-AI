@@ -814,10 +814,11 @@ def test_v195_strategy_eligibility_cost_calibration_and_experiment1_e2e(tmp_path
 
     # Verify V2.0 status snapshot exposes all new sections cleanly with zero secrets
     snap = build_v18_laboratory_snapshot(storage)
-    assert snap["version"] == "2.0.0-rc1"
+    assert snap["version"] == "2.0.0-rc2"
     for key in (
         "engine_a_lifecycle",
         "engine_b_runtime",
+        "storage_reliability",
         "resource_guard",
         "strategy_eligibility",
         "cost_calibration",

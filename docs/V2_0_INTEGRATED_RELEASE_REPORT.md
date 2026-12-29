@@ -1,8 +1,10 @@
 # CONFLUENCE AI — V2.0 Integrated Architecture, Security Boundaries & Release Criteria
 
-**Version:** `2.0.0-rc1` (Integrating V1.9.3, V1.9.4, V1.9.5, and V2.0)  
+**Version:** `2.0.0-rc2` (Integrating V1.9.3, V1.9.4, V1.9.5, V2.0, and V2.0.0-rc2 Windows NTFS Concurrency Hardening)  
 **Motto:** Imagine. Plan. Build.  
 **Scope:** Local-first adaptive market research and guarded MetaTrader 5 demo trading laboratory (`REAL_ACCOUNT_READ_ONLY` permanently enforced).
+
+> **V2.0.0-rc2 Hardening Note:** `ResearchStorage.atomic_write_bytes()` and `atomic_write_parquet()` now enforce bounded Windows transient sharing/access retry (`<= 8` attempts, `<= 500 ms` total sleep, pure `os.replace()` atomicity, `.tmp` cleanup, previous checkpoint preservation, and permanent error propagation). `status_snapshot.py` performs bounded safe checkpoint reads (`read_json_safe`), exposes `storage_reliability` telemetry without fabricating health on unreadable/corrupted checkpoints, and `runtime_workers.py` halts execution authority (revoking active grants and persisting emergency stop) if critical checkpoint persistence exhausts bounded retries.
 
 ---
 

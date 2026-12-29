@@ -38,6 +38,7 @@ export default function SystemHealthWorkspace({
     const nim = props.labState.nvidia_nim;
     const extGrant = props.labState.worker.external_authorization?.active_grant;
     const resGuard = v19?.resource_guard;
+    const storageRel = v19?.storage_reliability;
     const ebIso = v19?.engine_b_runtime?.isolation_audit;
     const eaLifecycle = v19?.engine_a_lifecycle;
     const acceptanceMatrix = v19?.release_acceptance_matrix ?? [];
@@ -66,10 +67,18 @@ export default function SystemHealthWorkspace({
         },
         {
             name: '4. Local Storage (E: Drive)',
-            stateLabel: sh.storage_accessible ? 'Healthy & Writable' : 'Blocked',
-            tone: sh.storage_accessible ? 'success' : 'error',
-            summary: `${sh.data_root} · Research usage: ${props.marketLibrary.disk_usage.used_mb} MB / ${props.marketLibrary.disk_usage.quota_mb} MB quota.`,
-            detail: dual ? `Free disk space: ${dual.disk_free_mb.toLocaleString()} MB` : 'Persistent Parquet + JSONL archives',
+            stateLabel: !sh.storage_accessible
+                ? 'Blocked'
+                : storageRel?.fail_closed_triggered
+                ? 'Degraded (Fail-Closed)'
+                : 'Healthy & Writable',
+            tone: !sh.storage_accessible || storageRel?.fail_closed_triggered ? 'error' : 'success',
+            summary: `${sh.data_root} · Research usage: ${props.marketLibrary.disk_usage.used_mb} MB / ${props.marketLibrary.disk_usage.quota_mb} MB quota.${storageRel ? ` Atomic retries: ${storageRel.atomic_replace_retries_total} (recovered: ${storageRel.atomic_replace_retry_recoveries_total}, exhausted: ${storageRel.atomic_replace_retry_exhausted_total}).` : ''}`,
+            detail: storageRel
+                ? `Free disk: ${dual ? `${dual.disk_free_mb.toLocaleString()} MB` : '—'} · CP write/read fails: ${storageRel.checkpoint_write_failures_total}/${storageRel.checkpoint_read_failures_total} · Max delay: ${storageRel.atomic_replace_max_retry_delay_ms} ms · Last CP: ${formatUtcDate(storageRel.last_successful_checkpoint_utc)}`
+                : dual
+                ? `Free disk space: ${dual.disk_free_mb.toLocaleString()} MB`
+                : 'Persistent Parquet + JSONL archives',
         },
         {
             name: '5. MetaTrader 5 Terminal',

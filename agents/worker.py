@@ -93,7 +93,7 @@ from engine.data.protocol import (
     build_evaluation_manifest_and_slice,
     parse_strict_utc_timestamp,
 )
-from engine.storage import ResearchStorage
+from engine.storage import ResearchStorage, is_transient_windows_storage_error
 
 WorkerJobStatus = Literal[
     "queued",
@@ -609,10 +609,14 @@ class BackgroundResearchWorker:
         try:
             yield
         finally:
-            try:
-                lp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            for _attempt in range(8):
+                try:
+                    lp.unlink(missing_ok=True)
+                    break
+                except OSError as exc:
+                    if not is_transient_windows_storage_error(exc):
+                        break
+                    time.sleep(0.02)
 
     def _read_queue_unlocked(self) -> list[QueuedResearchJob]:
         """Load worker_queue.json failing CLOSED on corruption (never resets historical jobs!)."""
