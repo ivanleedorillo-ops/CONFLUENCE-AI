@@ -328,6 +328,29 @@ def main(argv: list[str] | None = None) -> int:
     cs_run.add_argument("--poll-interval", type=float, default=2.0)
     cs_run.add_argument("--force-new-window", action="store_true")
 
+    hs_cmd = sub.add_parser(
+        "v18-ipc-handshake",
+        help="Run bounded non-trading mutually authenticated IPC handshake(s) with live MT5 EA (0 orders, 0 grants).",
+    )
+    hs_cmd.add_argument("--bridge-root", default=None)
+    hs_cmd.add_argument("--count", type=int, default=1)
+    hs_cmd.add_argument("--run-sandbox-probe", action="store_true")
+    hs_cmd.add_argument("--include-history-audit", action="store_true")
+    hs_cmd.add_argument("--timeout", type=float, default=8.0)
+
+    qrec_cmd = sub.add_parser(
+        "v18-reconcile-quarantine",
+        help="Explicit audit-logged reconciliation of an unexecuted uncertain-outcome quarantine (requires live broker history proof).",
+    )
+    qrec_cmd.add_argument("--confirm-evidence-reconciliation", action="store_true")
+    qrec_cmd.add_argument("--intent-id", required=True)
+    qrec_cmd.add_argument("--grant-id", required=True)
+    qrec_cmd.add_argument("--command-id", required=True)
+    qrec_cmd.add_argument("--operator-note", required=True)
+    qrec_cmd.add_argument("--bridge-root", default=None)
+    qrec_cmd.add_argument("--archive-dir", default=None)
+    qrec_cmd.add_argument("--stale-inbox-filename", default=None)
+
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
     storage = ResearchStorage(cfg.data_root)
@@ -1203,6 +1226,137 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(res)
         except Exception as exc:  # noqa: BLE001
             return _emit({"ok": False, "error": str(exc), "broker_orders_submitted": 0}, exit_code=1)
+
+    if args.command == "v18-ipc-handshake":
+        from engine.execution.bridge_protocol import (
+            BRIDGE_PROTOCOL_VERSION,
+            LocalBridgeFilesystem,
+            load_canonical_bridge_secret,
+        )
+        from engine.execution.status_snapshot import _discover_configured_bridge_root
+
+        broot = Path(args.bridge_root) if args.bridge_root else _discover_configured_bridge_root(storage)
+        if broot is None or not broot.is_dir():
+            return _emit({"ok": False, "error": "MT5 bridge root unavailable.", "broker_order_api_called": False}, exit_code=1)
+        try:
+            secret = load_canonical_bridge_secret(broot)
+        except ValueError as exc:
+            return _emit({"ok": False, "error": str(exc), "broker_order_api_called": False}, exit_code=1)
+
+        fs = LocalBridgeFilesystem(broot)
+        count = max(1, min(20, int(args.count)))
+        results: list[dict[str, Any]] = []
+        consecutive_ok = 0
+        last_boot_id: str | None = None
+        last_ok_utc: str | None = None
+
+        for idx in range(count):
+            # If requested on the first iteration, place synthetic harmless probe files for direct MT5 sandbox test
+            run_probe = bool(args.run_sandbox_probe) and (idx == 0)
+            if run_probe:
+                probe_dir = broot / "state" / "diag_probe"
+                probe_dir.mkdir(parents=True, exist_ok=True)
+                (probe_dir / "probe_ext.cmd").write_text("CONFLUENCE_SANDBOX_PROBE_CMD_ONLY\n", encoding="utf-8")
+                (probe_dir / "probe_ext.cmd.txt").write_text("CONFLUENCE_SANDBOX_PROBE_CMD_TXT_OK\n", encoding="utf-8")
+            res = fs.run_authenticated_handshake(
+                secret=secret,
+                run_sandbox_probe=run_probe,
+                include_history_audit=bool(args.include_history_audit) and (idx == count - 1),
+                timeout_seconds=float(args.timeout),
+            )
+            results.append(res)
+            if res.get("ok"):
+                consecutive_ok += 1
+                last_boot_id = res.get("ea_boot_id")
+                last_ok_utc = res.get("responded_at_utc")
+            else:
+                consecutive_ok = 0
+                break
+
+        all_passed = consecutive_ok == count
+        if all_passed and last_boot_id:
+            storage.atomic_write_json(
+                Path("checkpoints/ipc_handshake_state.json"),
+                {
+                    "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                    "verified": True,
+                    "ea_boot_id": last_boot_id,
+                    "consecutive_successes": consecutive_ok,
+                    "last_successful_handshake_utc": last_ok_utc,
+                    "broker_order_api_called": False,
+                    "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+                },
+                overwrite=True,
+            )
+        return _emit(
+            {
+                "ok": all_passed,
+                "requested_count": count,
+                "consecutive_successes": consecutive_ok,
+                "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                "broker_order_api_called": False,
+                "grants_issued": 0,
+                "results": results,
+            },
+            exit_code=0 if all_passed else 1,
+        )
+
+    if args.command == "v18-reconcile-quarantine":
+        if not args.confirm_evidence_reconciliation:
+            return _emit(
+                {"ok": False, "quarantine_retained": True, "error": "Explicit --confirm-evidence-reconciliation flag required."},
+                exit_code=1,
+            )
+        from engine.execution.account import AccountIdentityMonitor
+        from engine.execution.bridge_protocol import LocalBridgeFilesystem, load_canonical_bridge_secret
+        from engine.execution.gateway import DemoExecutionGateway, LocalFileBridgeTransport
+        from engine.execution.grants import DemoSessionGrantStore
+        from engine.execution.intervention import PositionOwnershipRegistry
+        from engine.execution.modes import OperatingModeMachine
+        from engine.execution.status_snapshot import _discover_configured_bridge_root
+
+        broot = Path(args.bridge_root) if args.bridge_root else _discover_configured_bridge_root(storage)
+        if broot is None or not broot.is_dir():
+            return _emit({"ok": False, "quarantine_retained": True, "error": "MT5 bridge root unavailable."}, exit_code=1)
+        try:
+            secret = load_canonical_bridge_secret(broot)
+        except ValueError as exc:
+            return _emit({"ok": False, "quarantine_retained": True, "error": str(exc)}, exit_code=1)
+
+        fs = LocalBridgeFilesystem(broot)
+        hs_audit = fs.run_authenticated_handshake(secret=secret, include_history_audit=True, timeout_seconds=8.0)
+        if not hs_audit.get("ok") or not hs_audit.get("history_audit"):
+            return _emit(
+                {
+                    "ok": False,
+                    "quarantine_retained": True,
+                    "error": "Authenticated live EA broker-history audit failed; quarantine retained fail-closed.",
+                    "handshake": hs_audit,
+                },
+                exit_code=1,
+            )
+
+        gw = DemoExecutionGateway(
+            storage=storage,
+            transport=LocalFileBridgeTransport(broot),
+            grant_store=DemoSessionGrantStore(storage),
+            ownership_registry=PositionOwnershipRegistry(storage),
+            mode_machine=OperatingModeMachine(),
+            account_monitor=AccountIdentityMonitor(),
+            bridge_secret=secret,
+        )
+        stale_path = (broot / "inbox" / args.stale_inbox_filename) if args.stale_inbox_filename else (broot / "inbox" / f"{args.command_id}.cmd")
+        arch_dir = Path(args.archive_dir) if args.archive_dir else (storage.root / "archives" / f"reconciled_{args.intent_id}")
+        rec_res = gw.reconcile_uncertain_quarantine_unexecuted(
+            intent_id=args.intent_id,
+            grant_id=args.grant_id,
+            command_id=args.command_id,
+            broker_history_audit=hs_audit["history_audit"],
+            operator_note=args.operator_note,
+            stale_command_inbox_path=stale_path,
+            private_archive_dir=arch_dir,
+        )
+        return _emit(rec_res, exit_code=0 if rec_res.get("ok") else 1)
 
     if args.command == "engine-b-run":
         from engine.execution.runtime_workers import run_engine_b_process

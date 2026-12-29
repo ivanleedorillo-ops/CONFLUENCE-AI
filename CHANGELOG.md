@@ -4,6 +4,19 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V1.9.2b] — Live MT5 IPC Extension Repair, Mutually Authenticated Non-Trading Handshake & Evidence-Based Quarantine Reconciliation (2026-12-29)
+
+### Root Cause Established Live & Fixed
+- **MT5 File Sandbox `.cmd` Restriction Directly Reproduced Live:** During controlled live infrastructure testing, MetaTrader 5 Build 6416 failed every MQL5 file operation (`FileFindFirst` exact, `FileFindFirst` wildcard `*.cmd`, `FileOpen`, `FileDelete`) on `.cmd` files with **`GetLastError() = 5002` (`ERR_WRONG_FILENAME`)**, while `.cmd.txt` in the identical sandbox directory succeeded across all five operations with **`GetLastError() = 0`**.
+- **Protocol Bump (`confluence-mt5-bridge-v1.9.2b`):** Explicitly bumped the Python/MQL5 bridge protocol version so incompatible binaries fail closed (`bridge_protocol_compatible = false`) and can never communicate silently.
+- **Canonical Command & Secret Paths:** Migrated command transport to atomic `.tmp` → **`inbox/<command_id>.cmd.txt`** (legacy `.cmd` files are never processed) and migrated the local shared HMAC secret to unambiguous **`bridge_secret.txt`** with restrictive owner-only filesystem permissions (strictly excluded from Git, `.gitignore`, CI scans, heartbeats, and API responses).
+- **Mutually Authenticated Non-Trading IPC Handshake:** Added `DiagnosticHandshakeEnvelope` / `DiagnosticHandshakeAck` (`engine/execution/bridge_protocol.py`, CLI `v18-ipc-handshake`) and `ProcessNonTradingHandshake` (`mql5/ConfluenceAI_ExecutionBridge.mq5`, `#property version "1.93"`, `ea_version = "1.9.2b"`), structurally incapable of invoking broker order APIs, bound to fresh random nonces, live `ea_boot_id`, short TTL expiration, and replay protection. Verified **`10 / 10` consecutive live handshakes** (`203–610 ms`) while Global Algo Trading was OFF, `InpExecutionEnabled = false`, `0` grants existed, and execution quarantine remained active.
+- **Non-Secret IPC Observability & Dashboard Health:** Added bounded sanitized IPC diagnostics (`LogIpcDiagnostic`) and surfaced `bridge_secret_loaded`, `bridge_protocol_compatible`, `ipc_handshake_verified` (requiring Python verification of an EA-signed ACK for the current live `ea_boot_id`, never `bridge_secret_loaded` alone), `ipc_last_error_code`, and `ipc_last_successful_handshake_utc` in `status_snapshot.py` and `SystemHealthWorkspace.tsx`.
+- **Evidence-Based Durable Quarantine Reconciliation:** Added fail-closed `DemoExecutionGateway.reconcile_uncertain_quarantine_unexecuted()` and CLI `v18-reconcile-quarantine` requiring live 24-hour broker order & deal history confirmation (`0` matching orders/deals, `0` positions, `0` pending orders), revoked original grant verification, SHA-256 archival of stale inbox commands prior to removal, immutable preservation of the original uncertain-outcome record, and append-only reconciliation audit logging (`reconciled_unexecuted_ipc_sandbox_blocked`).
+- **Clock Maintenance & Phase H Closure (prior commit `13bf84b`):** Fixed blocking NTP timestamp race with post-refresh UTC + monotonic re-sampling and added bounded periodic read-only W32Time/NTP maintenance (`EngineAClockMaintenanceManager`, `<= 600s` interval, `900s` TTL, clock-jump fail-closed) to Engine A.
+
+---
+
 ## [V1.9.2] — Secure Publication, Winter Clock Activation & Production Normalization Validation (2026-12-29)
 
 ### Verified (Distinct Remote CI & Pages SHAs, Clock Recovery, Shadow & Production Normalization)

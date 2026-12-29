@@ -155,6 +155,7 @@ jobs:
               name = pathlib.PurePosixPath(low).name
               if (
                   (name == ".env" or (name.startswith(".env.") and name != ".env.example"))
+                  or name in ("bridge_secret.txt", "mt5_bridge_secret.txt", "bridge.key", "mt5_bridge.key")
                   or low.endswith((".parquet", ".pem", ".key", ".sqlite", ".sqlite3", ".sql", ".dump"))
                   or low.startswith(("data/", "market_data/", "research_memory/", "checkpoints/"))
               ):

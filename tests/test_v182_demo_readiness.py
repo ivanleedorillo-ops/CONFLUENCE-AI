@@ -471,9 +471,22 @@ def test_mql5_bridge_v182_source_invariants():
     mq5_path = Path(__file__).resolve().parents[1] / "mql5" / "ConfluenceAI_ExecutionBridge.mq5"
     src = mq5_path.read_text(encoding="utf-8")
 
-    # 1. Protocol v1.9.2 & version 1.92 (Phase D final execution-boundary hardening)
-    assert 'BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.9.2"' in src
-    assert '#property version   "1.92"' in src
+    # 1. Protocol v1.9.2b & version 1.93 (Phase D boundary + V1.9.2b IPC hardening)
+    assert 'BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.9.2b"' in src
+    assert 'BRIDGE_EA_VERSION   "1.9.2b"' in src
+    assert '#property version   "1.93"' in src
+    # V1.9.2b: Canonical .cmd.txt & bridge_secret.txt, zero legacy bridge.key or *.cmd execution!
+    assert 'inbox\\\\*.cmd.txt' in src
+    assert 'inbox\\\\*.cmd"' not in src
+    assert 'bridge_secret.txt' in src
+    assert 'bridge.key' not in src
+    assert "ProcessNonTradingHandshake" in src
+    assert "RunIpcSandboxDiagnosticJson" in src
+    assert "RunReadOnlyHistoryAuditJson" in src
+    assert "bridge_secret_loaded" in src
+    assert "ipc_handshake_verified" in src
+    assert "ipc_last_error_code" in src
+    assert "ipc_last_successful_handshake_utc" in src
     # Phase D: 26-field HMAC & EA final execution-boundary checks (no 0.0 blind market price!)
     for field in ("signal_reference_price", "max_price_drift_price", "max_spread_price", "max_planned_risk_usd", "cost_buffer_per_lot_usd"):
         assert field in src

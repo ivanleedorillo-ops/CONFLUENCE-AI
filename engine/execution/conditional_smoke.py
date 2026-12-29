@@ -1273,7 +1273,11 @@ def launch_live_conditional_smoke_engine_a(
     """
     from engine.adapters.mt5_readonly import MT5ReadOnlyAdapter
     from engine.execution.account import AccountIdentityMonitor
-    from engine.execution.bridge_protocol import BRIDGE_PROTOCOL_VERSION, LocalBridgeFilesystem
+    from engine.execution.bridge_protocol import (
+        BRIDGE_PROTOCOL_VERSION,
+        LocalBridgeFilesystem,
+        load_canonical_bridge_secret,
+    )
     from engine.execution.gateway import LocalFileBridgeTransport
     from engine.execution.intervention import PositionOwnershipRegistry
     from engine.execution.modes import OperatingModeMachine
@@ -1284,10 +1288,7 @@ def launch_live_conditional_smoke_engine_a(
     if broot is None or not broot.is_dir():
         raise RuntimeError("MT5 bridge root unavailable; cannot launch conditional smoke Engine A.")
 
-    key_path = broot / "bridge.key"
-    if not key_path.is_file():
-        raise RuntimeError("Local bridge.key missing; cannot authenticate IPC commands.")
-    bridge_secret = key_path.read_text(encoding="utf-8").strip()
+    bridge_secret = load_canonical_bridge_secret(broot)
 
     fs = LocalBridgeFilesystem(broot)
     hb = fs.read_heartbeat(max_age_seconds=15.0)

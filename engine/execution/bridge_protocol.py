@@ -1,17 +1,17 @@
-"""Versioned, local-only HMAC-SHA256 IPC contract between Python gateway and MQL5 EA (V1.9.2 Hardened).
+"""Versioned, local-only HMAC-SHA256 IPC contract between Python gateway and MQL5 EA (V1.9.2b Hardened).
 
-V1.9.2 EXECUTION-BOUNDARY HARDENING:
-- Protocol version `confluence-mt5-bridge-v1.9.2` strictly validated on both sides.
-- Authenticates ALL 26 execution-relevant command fields including immutable `signal_reference_price`,
-  `max_price_drift_price`, `max_spread_price`, `max_planned_risk_usd`, and `cost_buffer_per_lot_usd`
-  so the MQL5 EA independently re-verifies refreshed quote freshness, $5 drift, spread cap, live
-  planned risk, and live broker `OrderCalcMargin` immediately before `OrderSend`.
-- Binds `ea_boot_id` inside `SignedGrantEnvelope` (and verifies it in HMAC-SHA256) so stale grants
-  from prior EA or terminal restarts can NEVER resume execution.
-- Distinguishes ALL FIVE broker identifiers cleanly across commands, ACKs, heartbeats, and DB:
-  `order_ticket`, `deal_ticket`, `position_ticket`, `position_identifier`, `deal_position_id`.
-- Adds `ea_boot_id`, `ea_chart_id`, `single_instance_locked`, `storage_fail_closed`, `trade_exemode`
-  to `BridgeHeartbeat`.
+V1.9.2b IPC TRANSPORT & HANDSHAKE HARDENING:
+- Protocol version bumped explicitly to `confluence-mt5-bridge-v1.9.2b` so incompatible Python
+  and EA binaries can NEVER communicate silently.
+- Canonical command transport uses MT5-sandbox-safe `.cmd.txt` (`inbox/<command_id>.cmd.txt`)
+  with atomic `.tmp` -> `.cmd.txt` publication; legacy `.cmd` files are NEVER processed.
+- Canonical local shared secret migrated to `bridge_secret.txt` (unambiguous single source,
+  strictly excluded from Git/telemetry/API, fail-closed on absence or mismatch).
+- Adds a dedicated, mutually authenticated non-trading IPC handshake (`DiagnosticHandshakeEnvelope`
+  / `DiagnosticHandshakeAck`) structurally incapable of representing a trading intent or calling
+  broker order APIs, with fresh nonces, boot-ID binding, expiration, and replay protection.
+- Preserves all 26 signed command fields, signed `max_volume_lots` grant enforcement, boot-bound
+  grants, and independent 5-ID broker reconciliation.
 """
 
 from __future__ import annotations
@@ -19,15 +19,21 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-BRIDGE_PROTOCOL_VERSION = "confluence-mt5-bridge-v1.9.2"
+BRIDGE_PROTOCOL_VERSION = "confluence-mt5-bridge-v1.9.2b"
+CANONICAL_COMMAND_EXTENSION = ".cmd.txt"
+CANONICAL_BRIDGE_SECRET_FILENAME = "bridge_secret.txt"
+CANONICAL_HANDSHAKE_MESSAGE_TYPE = "non_trading_ipc_handshake"
+CANONICAL_HANDSHAKE_ACK_MESSAGE_TYPE = "non_trading_ipc_handshake_ack"
 
 _UNSAFE_FIELD_CHARS = re.compile(r"[\r\n\x00|]")
 
@@ -76,6 +82,75 @@ AckStatus = Literal[
 def generate_bridge_secret() -> str:
     """Generate a cryptographically random 64-hex-character local shared secret."""
     return secrets.token_hex(32)
+
+
+def load_canonical_bridge_secret(bridge_root: str | Path) -> str:
+    """Load the unambiguous canonical local bridge secret from `bridge_secret.txt` (fail-closed)."""
+    secret_path = Path(bridge_root).resolve() / CANONICAL_BRIDGE_SECRET_FILENAME
+    if not secret_path.is_file():
+        raise ValueError(
+            f"Canonical bridge secret file [{CANONICAL_BRIDGE_SECRET_FILENAME}] is missing; failing closed without legacy fallback."
+        )
+    raw = secret_path.read_text(encoding="utf-8").strip()
+    if len(raw) < 32 or any(ch.isspace() for ch in raw) or _UNSAFE_FIELD_CHARS.search(raw):
+        raise ValueError(
+            f"Canonical bridge secret [{CANONICAL_BRIDGE_SECRET_FILENAME}] is malformed or shorter than 32 characters."
+        )
+    return raw
+
+
+def canonical_handshake_signing_string(payload: dict[str, Any]) -> str:
+    """Deterministic canonical signing string for non-trading authenticated IPC handshake."""
+    keys = (
+        "protocol_version",
+        "message_type",
+        "handshake_id",
+        "nonce",
+        "expected_ea_boot_id",
+        "run_sandbox_probe",
+        "include_history_audit",
+        "issued_at_utc",
+        "expires_at_utc",
+    )
+    parts: list[str] = []
+    for k in keys:
+        val = payload.get(k)
+        _assert_safe_canonical_value(k, val)
+        if isinstance(val, bool):
+            parts.append(f"{k}={'true' if val else 'false'}")
+        elif val is None:
+            parts.append(f"{k}=")
+        else:
+            parts.append(f"{k}={val}")
+    return "|".join(parts)
+
+
+def canonical_handshake_ack_signing_string(payload: dict[str, Any]) -> str:
+    """Deterministic canonical signing string verified by Python on EA-signed handshake ACKs."""
+    keys = (
+        "protocol_version",
+        "message_type",
+        "handshake_id",
+        "nonce",
+        "ea_boot_id",
+        "ea_version",
+        "status",
+        "error_code",
+        "bridge_secret_loaded",
+        "broker_order_api_called",
+        "responded_at_utc",
+    )
+    parts: list[str] = []
+    for k in keys:
+        val = payload.get(k)
+        _assert_safe_canonical_value(k, val)
+        if isinstance(val, bool):
+            parts.append(f"{k}={'true' if val else 'false'}")
+        elif val is None:
+            parts.append(f"{k}=")
+        else:
+            parts.append(f"{k}={val}")
+    return "|".join(parts)
 
 
 def _assert_safe_canonical_value(field_name: str, val: Any) -> None:
@@ -191,12 +266,147 @@ def verify_grant_signature(payload: dict[str, Any], signature: str, secret: str)
     return hmac.compare_digest(expected.lower(), signature.strip().lower())
 
 
+def sign_handshake_payload(payload: dict[str, Any], secret: str) -> str:
+    return _hmac_hex(canonical_handshake_signing_string(payload), secret)
+
+
+def verify_handshake_signature(payload: dict[str, Any], signature: str, secret: str) -> bool:
+    if not signature or not secret or len(secret.strip()) < 32:
+        return False
+    expected = sign_handshake_payload(payload, secret)
+    return hmac.compare_digest(expected.lower(), signature.strip().lower())
+
+
+def sign_handshake_ack_payload(payload: dict[str, Any], secret: str) -> str:
+    return _hmac_hex(canonical_handshake_ack_signing_string(payload), secret)
+
+
+def verify_handshake_ack_signature(payload: dict[str, Any], signature: str, secret: str) -> bool:
+    if not signature or not secret or len(secret.strip()) < 32:
+        return False
+    expected = sign_handshake_ack_payload(payload, secret)
+    return hmac.compare_digest(expected.lower(), signature.strip().lower())
+
+
+class DiagnosticHandshakeEnvelope(BaseModel):
+    """Dedicated authenticated non-trading IPC handshake (structurally incapable of trading).
+
+    Contains ZERO trading fields (no action, symbol, volume, SL, TP, grant, or magic).
+    Bound to fresh nonce, live `expected_ea_boot_id`, short expiration, and HMAC-SHA256.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    protocol_version: Literal["confluence-mt5-bridge-v1.9.2b"] = BRIDGE_PROTOCOL_VERSION
+    message_type: Literal["non_trading_ipc_handshake"] = CANONICAL_HANDSHAKE_MESSAGE_TYPE
+    handshake_id: str = Field(min_length=8, max_length=64)
+    nonce: str = Field(min_length=16, max_length=128)
+    expected_ea_boot_id: str = Field(min_length=4, max_length=96)
+    run_sandbox_probe: bool = False
+    include_history_audit: bool = False
+    issued_at_utc: str
+    expires_at_utc: str
+    hmac_sha256: str = Field(min_length=64, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_handshake_envelope(self) -> "DiagnosticHandshakeEnvelope":
+        for fname in ("handshake_id", "nonce", "expected_ea_boot_id", "issued_at_utc", "expires_at_utc"):
+            _assert_safe_canonical_value(fname, getattr(self, fname))
+        issued = datetime.fromisoformat(self.issued_at_utc)
+        expires = datetime.fromisoformat(self.expires_at_utc)
+        if issued.tzinfo is None or expires.tzinfo is None:
+            raise ValueError("Handshake timestamps must be timezone-aware UTC ISO-8601.")
+        if expires <= issued:
+            raise ValueError("expires_at_utc must be strictly after issued_at_utc.")
+        return self
+
+    def verify_hmac(self, secret: str) -> bool:
+        return verify_handshake_signature(self.model_dump(), self.hmac_sha256, secret)
+
+    def to_pipe_record(self) -> str:
+        data = self.model_dump()
+        lines: list[str] = []
+        for k, v in data.items():
+            if isinstance(v, bool):
+                lines.append(f"{k}={'true' if v else 'false'}")
+            elif v is None:
+                lines.append(f"{k}=")
+            else:
+                lines.append(f"{k}={v}")
+        return "\n".join(lines) + "\n"
+
+
+def build_signed_handshake(
+    *,
+    expected_ea_boot_id: str,
+    secret: str,
+    handshake_id: str | None = None,
+    nonce: str | None = None,
+    run_sandbox_probe: bool = False,
+    include_history_audit: bool = False,
+    ttl_seconds: int = 20,
+    now_utc: datetime | None = None,
+) -> DiagnosticHandshakeEnvelope:
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    exp = now + timedelta(seconds=max(5, min(60, int(ttl_seconds))))
+    base = {
+        "protocol_version": BRIDGE_PROTOCOL_VERSION,
+        "message_type": CANONICAL_HANDSHAKE_MESSAGE_TYPE,
+        "handshake_id": handshake_id or f"hs-{secrets.token_hex(6)}",
+        "nonce": nonce or secrets.token_hex(16),
+        "expected_ea_boot_id": expected_ea_boot_id.strip(),
+        "run_sandbox_probe": bool(run_sandbox_probe),
+        "include_history_audit": bool(include_history_audit),
+        "issued_at_utc": now.isoformat(),
+        "expires_at_utc": exp.isoformat(),
+    }
+    sig = sign_handshake_payload(base, secret)
+    return DiagnosticHandshakeEnvelope(**base, hmac_sha256=sig)
+
+
+HandshakeAckStatus = Literal[
+    "handshake_ok",
+    "protocol_rejected",
+    "auth_rejected",
+    "boot_id_rejected",
+    "expired_rejected",
+    "replay_rejected",
+    "malformed_rejected",
+    "secret_unloaded_rejected",
+]
+
+
+class DiagnosticHandshakeAck(BaseModel):
+    """Mutually authenticated non-trading ACK written by the EA to `outbox/<id>.handshake.ack.json`."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore", allow_inf_nan=False)
+
+    protocol_version: str
+    message_type: Literal["non_trading_ipc_handshake_ack"] = CANONICAL_HANDSHAKE_ACK_MESSAGE_TYPE
+    handshake_id: str
+    nonce: str
+    ea_boot_id: str
+    ea_version: str
+    status: HandshakeAckStatus
+    error_code: int = 0
+    message: str = ""
+    bridge_secret_loaded: bool = False
+    broker_order_api_called: Literal[False] = False
+    responded_at_utc: str
+    hmac_sha256: str = ""
+    sandbox_probe: dict[str, Any] | None = None
+    history_audit: dict[str, Any] | None = None
+
+    def verify_hmac(self, secret: str) -> bool:
+        return verify_handshake_ack_signature(self.model_dump(), self.hmac_sha256, secret)
+
+
 class BridgeCommandEnvelope(BaseModel):
     """Signed local IPC command sent from Python DemoExecutionGateway to MQL5 EA."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    protocol_version: Literal["confluence-mt5-bridge-v1.9.2"] = BRIDGE_PROTOCOL_VERSION
+    protocol_version: Literal["confluence-mt5-bridge-v1.9.2b"] = BRIDGE_PROTOCOL_VERSION
     command_id: str = Field(min_length=8, max_length=64)
     intent_id: str = Field(min_length=8, max_length=64)
     session_id: str = Field(min_length=4, max_length=64)
@@ -294,7 +504,7 @@ class SignedGrantEnvelope(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    protocol_version: Literal["confluence-mt5-bridge-v1.9.2"] = BRIDGE_PROTOCOL_VERSION
+    protocol_version: Literal["confluence-mt5-bridge-v1.9.2b"] = BRIDGE_PROTOCOL_VERSION
     grant_id: str = Field(min_length=4, max_length=64)
     session_id: str = Field(min_length=4, max_length=64)
     ea_boot_id: str = Field(min_length=4, max_length=96)
@@ -524,6 +734,10 @@ class BridgeHeartbeat(BaseModel):
     recent_deals: list[dict[str, Any]] = Field(default_factory=list)
     emergency_stop_active: bool = False
     uncertain_quarantine_active: bool = False
+    bridge_secret_loaded: bool = False
+    ipc_handshake_verified: bool = False
+    ipc_last_error_code: int = 0
+    ipc_last_successful_handshake_utc: str | None = None
 
     def age_seconds(self, now_utc: datetime | None = None) -> float:
         ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -544,19 +758,138 @@ class LocalBridgeFilesystem:
             d.mkdir(parents=True, exist_ok=True)
         self._last_seen_seq: int = -1
 
-    def write_command(self, env: BridgeCommandEnvelope) -> Path:
-        target = self.inbox / f"{env.command_id}.cmd"
-        tmp = self.inbox / f".{env.command_id}.tmp"
-        tmp.write_text(env.to_pipe_record(), encoding="utf-8")
+    def _atomic_write_text(self, target: Path, content: str) -> Path:
+        tmp = target.parent / f".{target.name}.tmp"
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp.replace(target)
         return target
 
+    def write_command(self, env: BridgeCommandEnvelope) -> Path:
+        """Atomically publish signed command using MT5-sandbox-safe `.cmd.txt` extension."""
+        target = self.inbox / f"{env.command_id}{CANONICAL_COMMAND_EXTENSION}"
+        return self._atomic_write_text(target, env.to_pipe_record())
+
+    def write_handshake(self, env: DiagnosticHandshakeEnvelope) -> Path:
+        """Atomically publish signed non-trading diagnostic handshake to `inbox/<id>.cmd.txt`."""
+        target = self.inbox / f"{env.handshake_id}{CANONICAL_COMMAND_EXTENSION}"
+        return self._atomic_write_text(target, env.to_pipe_record())
+
+    def read_handshake_ack(self, handshake_id: str) -> DiagnosticHandshakeAck | None:
+        ack_path = self.outbox / f"{handshake_id}.handshake.ack.json"
+        if not ack_path.exists():
+            return None
+        raw = json.loads(ack_path.read_text(encoding="utf-8"))
+        return DiagnosticHandshakeAck(**raw)
+
+    def run_authenticated_handshake(
+        self,
+        *,
+        secret: str,
+        expected_ea_boot_id: str | None = None,
+        run_sandbox_probe: bool = False,
+        include_history_audit: bool = False,
+        timeout_seconds: float = 8.0,
+        poll_interval: float = 0.2,
+    ) -> dict[str, Any]:
+        """Execute ONE mutually authenticated non-trading IPC handshake against live/mock EA.
+
+        NEVER invokes broker order APIs, NEVER creates execution grants, NEVER requires Algo Trading ON.
+        """
+        t0 = time.monotonic()
+        hb = self.read_heartbeat(max_age_seconds=15.0)
+        if hb is None:
+            return {
+                "ok": False,
+                "status": "heartbeat_missing",
+                "reason": "No fresh EA heartbeat available for boot-bound handshake.",
+                "broker_order_api_called": False,
+            }
+        boot_id = (expected_ea_boot_id or hb.ea_boot_id or "").strip()
+        if not boot_id:
+            return {
+                "ok": False,
+                "status": "boot_id_missing",
+                "reason": "EA heartbeat missing ea_boot_id.",
+                "broker_order_api_called": False,
+            }
+        env = build_signed_handshake(
+            expected_ea_boot_id=boot_id,
+            secret=secret,
+            run_sandbox_probe=run_sandbox_probe,
+            include_history_audit=include_history_audit,
+        )
+        published_path = self.write_handshake(env)
+        deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+        ack: DiagnosticHandshakeAck | None = None
+        while time.monotonic() < deadline:
+            try:
+                ack = self.read_handshake_ack(env.handshake_id)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "status": "ack_parse_failed",
+                    "handshake_id": env.handshake_id,
+                    "reason": f"Malformed handshake ACK: {exc}",
+                    "broker_order_api_called": False,
+                }
+            if ack is not None:
+                break
+            time.sleep(max(0.05, float(poll_interval)))
+
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if ack is None:
+            return {
+                "ok": False,
+                "status": "handshake_timeout",
+                "handshake_id": env.handshake_id,
+                "file_still_in_inbox": published_path.is_file(),
+                "latency_ms": latency_ms,
+                "reason": "Timed out awaiting EA handshake ACK.",
+                "broker_order_api_called": False,
+            }
+
+        ack_hmac_valid = ack.verify_hmac(secret)
+        protocol_ok = ack.protocol_version == BRIDGE_PROTOCOL_VERSION
+        nonce_ok = ack.nonce == env.nonce
+        boot_ok = ack.ea_boot_id == boot_id
+        consumed_from_inbox = not published_path.is_file()
+        verified = (
+            ack.status == "handshake_ok"
+            and ack_hmac_valid
+            and protocol_ok
+            and nonce_ok
+            and boot_ok
+            and ack.bridge_secret_loaded
+            and ack.broker_order_api_called is False
+        )
+        return {
+            "ok": verified,
+            "status": ack.status if verified else f"verification_failed:{ack.status}",
+            "handshake_id": env.handshake_id,
+            "ea_boot_id": ack.ea_boot_id,
+            "ea_version": ack.ea_version,
+            "protocol_version": ack.protocol_version,
+            "protocol_compatible": protocol_ok,
+            "ack_hmac_valid": ack_hmac_valid,
+            "nonce_matched": nonce_ok,
+            "boot_id_matched": boot_ok,
+            "bridge_secret_loaded": ack.bridge_secret_loaded,
+            "consumed_from_inbox": consumed_from_inbox,
+            "error_code": ack.error_code,
+            "message": ack.message,
+            "responded_at_utc": ack.responded_at_utc,
+            "latency_ms": latency_ms,
+            "broker_order_api_called": False,
+            "sandbox_probe": ack.sandbox_probe,
+            "history_audit": ack.history_audit,
+        }
+
     def write_signed_grant(self, grant_env: SignedGrantEnvelope) -> Path:
         target = self.state / "active_grant.txt"
-        tmp = self.state / ".active_grant.tmp"
-        tmp.write_text(grant_env.to_pipe_record(), encoding="utf-8")
-        tmp.replace(target)
-        return target
+        return self._atomic_write_text(target, grant_env.to_pipe_record())
 
     def read_ack(self, command_id: str) -> BridgeAck | None:
         ack_path = self.outbox / f"{command_id}.ack.json"

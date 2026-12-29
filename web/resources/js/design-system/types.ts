@@ -371,6 +371,14 @@ export interface V19StatusPayload {
     mql5_bridge: {
         ea_name: string;
         protocol_version: string;
+        ea_reported_protocol_version?: string | null;
+        ea_version?: string | null;
+        bridge_protocol_compatible?: boolean;
+        bridge_secret_loaded?: boolean;
+        ipc_handshake_verified?: boolean;
+        ipc_handshake_consecutive_verified?: number;
+        ipc_last_error_code?: number;
+        ipc_last_successful_handshake_utc?: string | null;
         bridge_root_configured?: boolean;
         source_present: boolean;
         compiled_ex5_present: boolean;

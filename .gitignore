@@ -78,6 +78,10 @@ Thumbs.db
 /risk_reports/
 bridge.key
 mt5_bridge.key
+bridge_secret.txt
+**/bridge_secret.txt
+mt5_bridge_secret.txt
+**/mt5_bridge_secret.txt
 *.ex5
 *.sqlite-wal
 *.sqlite-shm

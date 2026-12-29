@@ -289,13 +289,13 @@ def test_heartbeat_freshness_monotonicity_pending_orders_and_phase_c_setup_sync(
     storage = ResearchStorage(tmp_path / "data")
     bridge_root = tmp_path / "mt5_files" / "ConfluenceAI"
 
-    # Phase C: prepare non-executing bridge directory & secret key (never exposed in report!)
+    # Phase C: prepare non-executing bridge directory & canonical bridge_secret.txt (never exposed in report!)
     prep = prepare_mt5_bridge_config(bridge_root=bridge_root, storage=storage, write_files=True)
-    assert prep["key_status"] == "generated_new"
+    assert prep["key_status"] == "generated_new_canonical"
     assert prep["hmac_self_test_passed"] is True
     assert prep["execution_enabled_default"] is False
     assert prep["broker_orders_submitted"] == 0
-    raw_secret = (bridge_root / "bridge.key").read_text(encoding="utf-8").strip()
+    raw_secret = (bridge_root / "bridge_secret.txt").read_text(encoding="utf-8").strip()
     assert raw_secret not in json.dumps(prep)
 
     # Write a realistic V1.8.2 non-executing DEMO heartbeat (with raw quote_time_msc, pending_orders, recent_deals)

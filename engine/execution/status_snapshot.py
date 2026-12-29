@@ -214,16 +214,29 @@ def build_v18_laboratory_snapshot(
     heartbeat_fresh = False
     heartbeat_age_sec: float | None = None
     heartbeat_error: str | None = None
+    bridge_protocol_compatible = False
+    raw_ea_protocol_version: str | None = None
     if effective_bridge_root is not None and effective_bridge_root.is_dir():
+        hb_raw_path = effective_bridge_root / "state" / "heartbeat.json"
+        if hb_raw_path.is_file():
+            try:
+                raw_hb_json = json.loads(hb_raw_path.read_text(encoding="utf-8"))
+                if isinstance(raw_hb_json, dict):
+                    raw_ea_protocol_version = str(raw_hb_json.get("protocol_version") or "")
+                    bridge_protocol_compatible = raw_ea_protocol_version == BRIDGE_PROTOCOL_VERSION
+            except Exception:
+                pass
         try:
             hb = LocalBridgeFilesystem(effective_bridge_root).read_heartbeat()
             if hb is not None:
                 heartbeat_data = hb.model_dump()
                 heartbeat_age_sec = round(hb.age_seconds(), 2)
                 heartbeat_fresh = -5.0 <= heartbeat_age_sec <= 15.0
+                bridge_protocol_compatible = hb.protocol_version == BRIDGE_PROTOCOL_VERSION
         except Exception as exc:
             heartbeat_data = None
             heartbeat_error = str(exc)
+            bridge_protocol_compatible = False
 
     readonly_probe = _probe_live_mt5_readonly("XAUUSD") if (heartbeat_data is None and probe_mt5_readonly) else None
 
@@ -575,8 +588,37 @@ def build_v18_laboratory_snapshot(
         last_heartbeat_utc=heartbeat_data.get("heartbeat_utc") if heartbeat_data else None,
     )
 
+    # Cross-check Python-verified mutual IPC handshake for the CURRENT live EA boot identity
+    # (NEVER treat bridge_secret_loaded=True alone as proof that both sides hold matching keys!)
+    hs_state_path = storage.root / "checkpoints" / "ipc_handshake_state.json"
+    py_hs_verified = False
+    py_hs_last_utc: str | None = None
+    py_hs_consecutive = 0
+    if hs_state_path.is_file() and heartbeat_data is not None and bridge_protocol_compatible:
+        try:
+            hs_raw = json.loads(hs_state_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(hs_raw, dict)
+                and hs_raw.get("verified") is True
+                and hs_raw.get("protocol_version") == BRIDGE_PROTOCOL_VERSION
+                and hs_raw.get("ea_boot_id") == heartbeat_data.get("ea_boot_id")
+            ):
+                py_hs_verified = True
+                py_hs_last_utc = hs_raw.get("last_successful_handshake_utc")
+                py_hs_consecutive = int(hs_raw.get("consecutive_successes") or 0)
+        except Exception:
+            py_hs_verified = False
+
+    ea_secret_loaded = bool(heartbeat_data.get("bridge_secret_loaded")) if heartbeat_data else False
+    ea_hs_verified = bool(heartbeat_data.get("ipc_handshake_verified")) if heartbeat_data else False
+    ea_ipc_last_err = int(heartbeat_data.get("ipc_last_error_code") or 0) if heartbeat_data else 0
+    ea_ipc_last_utc = heartbeat_data.get("ipc_last_successful_handshake_utc") if heartbeat_data else None
+    mutual_ipc_handshake_verified = bool(
+        bridge_protocol_compatible and ea_secret_loaded and ea_hs_verified and py_hs_verified
+    )
+
     return {
-        "version": "1.9.2",
+        "version": "1.9.2b",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
@@ -609,12 +651,20 @@ def build_v18_laboratory_snapshot(
         "mql5_bridge": {
             "ea_name": "ConfluenceAI_ExecutionBridge.mq5",
             "protocol_version": BRIDGE_PROTOCOL_VERSION,
+            "ea_reported_protocol_version": raw_ea_protocol_version,
+            "ea_version": heartbeat_data.get("ea_version") if heartbeat_data else None,
+            "bridge_protocol_compatible": bridge_protocol_compatible,
+            "bridge_secret_loaded": ea_secret_loaded,
+            "ipc_handshake_verified": mutual_ipc_handshake_verified,
+            "ipc_handshake_consecutive_verified": py_hs_consecutive if mutual_ipc_handshake_verified else 0,
+            "ipc_last_error_code": ea_ipc_last_err,
+            "ipc_last_successful_handshake_utc": py_hs_last_utc or ea_ipc_last_utc,
             "bridge_root_configured": effective_bridge_root is not None,
             "source_present": mq5_path.is_file(),
             "compiled_ex5_present": ex5_path.is_file(),
             "compiled_ex5_bytes": ex5_path.stat().st_size if ex5_path.is_file() else 0,
             "dll_imports_required": False,
-            "ipc_transport": "local_filesystem_hmac_sha256",
+            "ipc_transport": "local_filesystem_hmac_sha256_cmd_txt",
             "heartbeat_present": heartbeat_data is not None,
             "heartbeat_fresh": heartbeat_fresh,
             "heartbeat_seq": heartbeat_data.get("heartbeat_seq") if heartbeat_data else None,

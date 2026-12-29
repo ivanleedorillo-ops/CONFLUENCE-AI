@@ -78,11 +78,27 @@ export default function SystemHealthWorkspace({
         },
         {
             name: '6. Native MQL5 EA Bridge',
-            stateLabel: bridge?.heartbeat_fresh ? 'Connected & Locked' : bridge?.compiled_ex5_present ? 'Compiled (Awaiting Attach)' : 'Missing',
-            tone: bridge?.heartbeat_fresh ? 'success' : 'warning',
-            summary: `${bridge?.protocol_version ?? 'v1.8.2'} · ${(bridge?.compiled_ex5_bytes ?? 0).toLocaleString()} B .ex5 · Zero DLL imports.`,
+            stateLabel:
+                bridge?.heartbeat_fresh && bridge?.bridge_protocol_compatible
+                    ? bridge?.ipc_handshake_verified
+                        ? 'Connected & Handshake Verified'
+                        : 'Connected (Handshake Pending)'
+                    : bridge?.heartbeat_present && bridge?.bridge_protocol_compatible === false
+                    ? 'Protocol Mismatch (Blocked)'
+                    : bridge?.compiled_ex5_present
+                    ? 'Compiled (Awaiting Attach)'
+                    : 'Missing',
+            tone:
+                bridge?.heartbeat_fresh && bridge?.bridge_protocol_compatible
+                    ? bridge?.ipc_handshake_verified
+                        ? 'success'
+                        : 'warning'
+                    : bridge?.bridge_protocol_compatible === false
+                    ? 'error'
+                    : 'warning',
+            summary: `${bridge?.protocol_version ?? 'v1.9.2b'} · ${(bridge?.compiled_ex5_bytes ?? 0).toLocaleString()} B .ex5 · Zero DLL imports · Secret Loaded: ${bridge?.bridge_secret_loaded ? 'Yes' : 'No'} · Protocol Match: ${bridge?.bridge_protocol_compatible ? 'Yes' : 'No'}.`,
             detail: bridge?.heartbeat_present
-                ? `Heartbeat #${bridge.heartbeat_seq} · Single Instance: ${bridge.single_instance_locked ? 'LOCKED' : 'Unlocked'} · Storage Fail-Closed: ${bridge.storage_fail_closed ? 'TRIPPED' : 'Clear'}`
+                ? `Heartbeat #${bridge.heartbeat_seq} · Handshake Verified: ${bridge.ipc_handshake_verified ? `Yes (${bridge.ipc_handshake_consecutive_verified ?? 1}x @ ${formatUtcDate(bridge.ipc_last_successful_handshake_utc ?? null)})` : 'No'} · IPC Err: ${bridge.ipc_last_error_code ?? 0} · Lock: ${bridge.single_instance_locked ? 'LOCKED' : 'Unlocked'}`
                 : 'Pre-deployed in MT5 demo data directory.',
         },
         {

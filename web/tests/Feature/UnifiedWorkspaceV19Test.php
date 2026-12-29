@@ -87,9 +87,20 @@ class UnifiedWorkspaceV19Test extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '1.9.2')
+            ->assertJsonPath('version', '1.9.2b')
             ->assertJsonPath('real_money_execution_prohibited', true)
-            ->assertJsonPath('demo_execution_currently_active', false);
+            ->assertJsonPath('demo_execution_currently_active', false)
+            ->assertJsonPath('mql5_bridge.protocol_version', 'confluence-mt5-bridge-v1.9.2b')
+            ->assertJsonPath('mql5_bridge.ipc_handshake_verified', false)
+            ->assertJsonStructure([
+                'mql5_bridge' => [
+                    'bridge_secret_loaded',
+                    'bridge_protocol_compatible',
+                    'ipc_handshake_verified',
+                    'ipc_last_error_code',
+                    'ipc_last_successful_handshake_utc',
+                ],
+            ]);
 
         $data = $response->json();
 

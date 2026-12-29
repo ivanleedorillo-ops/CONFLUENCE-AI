@@ -28,12 +28,13 @@
 //+------------------------------------------------------------------+
 #property copyright "CONFLUENCE AI — Ivan Lee Dorillo"
 #property link      "https://github.com/ivanleedorillo-ops/CONFLUENCE-AI"
-#property version   "1.92"
+#property version   "1.93"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.9.2"
+#define BRIDGE_PROTOCOL_VER "confluence-mt5-bridge-v1.9.2b"
+#define BRIDGE_EA_VERSION   "1.9.2b"
 
 //--- Operator-configured inputs (no passwords, no sockets, zero DLL imports)
 input string   InpBridgeSubdir       = "ConfluenceAI"; // Subfolder inside MQL5/Files
@@ -92,10 +93,18 @@ string           g_activeSessionId       = "";
 string           g_activeGrantId         = "";
 bool             g_emergencyStop         = false;
 bool             g_uncertainQuarantine   = false;
+bool             g_bridgeSecretLoaded    = false;
+bool             g_ipcHandshakeVerified  = false;
+int              g_ipcLastErrorCode      = 0;
+string           g_ipcLastHandshakeUtc   = "";
+datetime         g_ipcLastErrLogTime     = 0;
+int              g_ipcErrLogBurstCount   = 0;
 int              g_txSequence            = 0;
 string           g_processedCommandIds[];
 string           g_processedIntentIds[];
 string           g_consumedSignalIds[];
+string           g_seenHandshakeIds[];
+string           g_seenHandshakeNonces[];
 EaOwnedPosition  g_ownedPositions[];
 EaAiOrderRecord  g_aiOrderRecords[];
 
@@ -325,6 +334,7 @@ string ComputeCurrentAccountFingerprint()
 string ReadSmallFile(const string relPath, bool &fileOpened)
 {
    fileOpened = false;
+   ResetLastError();
    int handle = FileOpen(relPath, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
    if(handle == INVALID_HANDLE)
       return "";
@@ -337,6 +347,36 @@ string ReadSmallFile(const string relPath, bool &fileOpened)
    }
    FileClose(handle);
    return content;
+}
+
+string SanitizeIpcId(const string rawId)
+{
+   string s = rawId;
+   StringReplace(s, "\\", "_");
+   StringReplace(s, "/", "_");
+   StringReplace(s, "\"", "");
+   StringReplace(s, "\r", "");
+   StringReplace(s, "\n", "");
+   if(StringLen(s) > 48)
+      s = StringSubstr(s, 0, 48);
+   return s;
+}
+
+void LogIpcDiagnostic(const string opName, const int errCode, const string cmdId, const string outcome)
+{
+   g_ipcLastErrorCode = errCode;
+   datetime nowG = TimeGMT();
+   if(nowG - g_ipcLastErrLogTime >= 30)
+   {
+      g_ipcLastErrLogTime = nowG;
+      g_ipcErrLogBurstCount = 0;
+   }
+   if(g_ipcErrLogBurstCount < 10)
+   {
+      g_ipcErrLogBurstCount++;
+      Print("CONFLUENCE AI IPC [", opName, "] id=", SanitizeIpcId(cmdId),
+            " err=", errCode, " outcome=", outcome);
+   }
 }
 
 bool WriteTextFile(const string relPath, const string body)
@@ -836,18 +876,290 @@ bool RecordGrantReservationState(const string grantId, const string intentId, co
 }
 
 //+------------------------------------------------------------------+
-//| Fail-Closed Emergency Stop & Bridge Secret Helpers               |
+//| Fail-Closed Emergency Stop & Canonical Bridge Secret Loader      |
 //+------------------------------------------------------------------+
 bool LoadBridgeSecret()
 {
+   g_bridgeSecretLoaded = false;
+   g_sharedSecret = "";
    bool opened = false;
-   string raw = ReadSmallFile(InpBridgeSubdir + "\\bridge.key", opened);
+   ResetLastError();
+   string raw = ReadSmallFile(InpBridgeSubdir + "\\bridge_secret.txt", opened);
+   int err = GetLastError();
    StringTrimLeft(raw);
    StringTrimRight(raw);
-   if(!opened || StringLen(raw) < 32)
+   if(!opened || StringLen(raw) < 32 || ContainsForbiddenChars(raw) || StringFind(raw, " ") >= 0)
+   {
+      LogIpcDiagnostic("load_bridge_secret", opened ? -31 : err, "bridge_secret.txt",
+                       opened ? "malformed_or_short_secret" : "secret_file_unreadable");
       return false;
+   }
    g_sharedSecret = raw;
+   g_bridgeSecretLoaded = true;
+   g_ipcLastErrorCode = 0;
    return true;
+}
+
+//+------------------------------------------------------------------+
+//| Bounded Non-Trading Sandbox Extension & Read-Only History Probes |
+//+------------------------------------------------------------------+
+string ProbeSingleExtensionJson(const string probeFileName, const string wildcardMask)
+{
+   string probeDir = InpBridgeSubdir + "\\state\\diag_probe";
+   string relPath  = probeDir + "\\" + probeFileName;
+   string foundName = "";
+   string foundWild = "";
+
+   ResetLastError();
+   long fh = FileFindFirst(probeDir + "\\" + probeFileName, foundName);
+   int findErr = GetLastError();
+   bool findOk = (fh != INVALID_HANDLE);
+   if(findOk)
+      FileFindClose(fh);
+
+   ResetLastError();
+   long fw = FileFindFirst(probeDir + "\\" + wildcardMask, foundWild);
+   int wildErr = GetLastError();
+   bool wildOk = (fw != INVALID_HANDLE);
+   if(wildOk)
+      FileFindClose(fw);
+
+   ResetLastError();
+   int hOpen = FileOpen(relPath, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   int openErr = GetLastError();
+   bool openOk = (hOpen != INVALID_HANDLE);
+   bool readOk = false;
+   int readErr = 0;
+   int readLen = 0;
+   if(openOk)
+   {
+      ResetLastError();
+      string line = FileReadString(hOpen);
+      readErr = GetLastError();
+      readLen = StringLen(line);
+      readOk = (readLen > 0);
+      FileClose(hOpen);
+   }
+
+   ResetLastError();
+   bool delOk = FileDelete(relPath);
+   int delErr = GetLastError();
+
+   string j = "{";
+   j += "\"file_name\":\"" + JsonEscape(probeFileName) + "\",";
+   j += "\"wildcard_mask\":\"" + JsonEscape(wildcardMask) + "\",";
+   j += "\"file_find_ok\":" + (findOk ? "true" : "false") + ",";
+   j += "\"file_find_err\":" + IntegerToString(findErr) + ",";
+   j += "\"file_find_wildcard_ok\":" + (wildOk ? "true" : "false") + ",";
+   j += "\"file_find_wildcard_err\":" + IntegerToString(wildErr) + ",";
+   j += "\"file_open_ok\":" + (openOk ? "true" : "false") + ",";
+   j += "\"file_open_err\":" + IntegerToString(openErr) + ",";
+   j += "\"file_read_ok\":" + (readOk ? "true" : "false") + ",";
+   j += "\"file_read_err\":" + IntegerToString(readErr) + ",";
+   j += "\"file_read_len\":" + IntegerToString(readLen) + ",";
+   j += "\"file_delete_ok\":" + (delOk ? "true" : "false") + ",";
+   j += "\"file_delete_err\":" + IntegerToString(delErr);
+   j += "}";
+   return j;
+}
+
+string RunIpcSandboxDiagnosticJson()
+{
+   string j = "{";
+   j += "\"cmd_extension\":" + ProbeSingleExtensionJson("probe_ext.cmd", "*.cmd") + ",";
+   j += "\"cmd_txt_extension\":" + ProbeSingleExtensionJson("probe_ext.cmd.txt", "*.cmd.txt") + ",";
+   j += "\"bridge_secret_loaded\":" + (g_bridgeSecretLoaded ? "true" : "false") + ",";
+   j += "\"broker_order_api_called\":false";
+   j += "}";
+   return j;
+}
+
+string RunReadOnlyHistoryAuditJson()
+{
+   datetime toTs   = TimeCurrent() + 120;
+   datetime fromTs = toTs - 86400;
+   bool selected = HistorySelect(fromTs, toTs);
+   int totalOrders = selected ? HistoryOrdersTotal() : -1;
+   int totalDeals  = selected ? HistoryDealsTotal()  : -1;
+   int matchingOrders = 0;
+   int matchingDeals  = 0;
+   if(selected)
+   {
+      for(int i = 0; i < totalOrders; i++)
+      {
+         ulong ot = HistoryOrderGetTicket(i);
+         if(ot > 0 && HistoryOrderGetInteger(ot, ORDER_MAGIC) == InpStrategyMagic)
+            matchingOrders++;
+      }
+      for(int j = 0; j < totalDeals; j++)
+      {
+         ulong dt = HistoryDealGetTicket(j);
+         if(dt > 0 && HistoryDealGetInteger(dt, DEAL_MAGIC) == InpStrategyMagic)
+            matchingDeals++;
+      }
+   }
+   string out = "{";
+   out += "\"history_queried\":" + (selected ? "true" : "false") + ",";
+   out += "\"window_from_server_epoch\":" + IntegerToString((long)fromTs) + ",";
+   out += "\"window_to_server_epoch\":" + IntegerToString((long)toTs) + ",";
+   out += "\"history_orders_total\":" + IntegerToString(totalOrders) + ",";
+   out += "\"history_deals_total\":" + IntegerToString(totalDeals) + ",";
+   out += "\"matching_magic_orders\":" + IntegerToString(matchingOrders) + ",";
+   out += "\"matching_magic_deals\":" + IntegerToString(matchingDeals) + ",";
+   out += "\"open_positions_total\":" + IntegerToString(PositionsTotal()) + ",";
+   out += "\"pending_orders_total\":" + IntegerToString(OrdersTotal()) + ",";
+   out += "\"broker_order_api_called\":false";
+   out += "}";
+   return out;
+}
+
+bool WriteHandshakeAck(
+   const string hsId,
+   const string nonce,
+   const string status,
+   const int errCode,
+   const string message,
+   const string sandboxProbeJson,
+   const string historyAuditJson
+)
+{
+   string respondedUtc = IsoUtcNow();
+   string ackCanonical =
+      "protocol_version=" + BRIDGE_PROTOCOL_VER +
+      "|message_type=non_trading_ipc_handshake_ack" +
+      "|handshake_id=" + hsId +
+      "|nonce=" + nonce +
+      "|ea_boot_id=" + g_eaBootId +
+      "|ea_version=" + BRIDGE_EA_VERSION +
+      "|status=" + status +
+      "|error_code=" + IntegerToString(errCode) +
+      "|bridge_secret_loaded=" + (g_bridgeSecretLoaded ? "true" : "false") +
+      "|broker_order_api_called=false" +
+      "|responded_at_utc=" + respondedUtc;
+
+   string ackHmac = (g_bridgeSecretLoaded && g_sharedSecret != "") ? HmacSha256Hex(g_sharedSecret, ackCanonical) : "";
+
+   string json = "{";
+   json += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
+   json += "\"message_type\":\"non_trading_ipc_handshake_ack\",";
+   json += "\"handshake_id\":\"" + JsonEscape(hsId) + "\",";
+   json += "\"nonce\":\"" + JsonEscape(nonce) + "\",";
+   json += "\"ea_boot_id\":\"" + JsonEscape(g_eaBootId) + "\",";
+   json += "\"ea_version\":\"" + BRIDGE_EA_VERSION + "\",";
+   json += "\"status\":\"" + JsonEscape(status) + "\",";
+   json += "\"error_code\":" + IntegerToString(errCode) + ",";
+   json += "\"message\":\"" + JsonEscape(message) + "\",";
+   json += "\"bridge_secret_loaded\":" + (g_bridgeSecretLoaded ? "true" : "false") + ",";
+   json += "\"broker_order_api_called\":false,";
+   json += "\"responded_at_utc\":\"" + respondedUtc + "\",";
+   json += "\"hmac_sha256\":\"" + ackHmac + "\"";
+   if(sandboxProbeJson != "")
+      json += ",\"sandbox_probe\":" + sandboxProbeJson;
+   if(historyAuditJson != "")
+      json += ",\"history_audit\":" + historyAuditJson;
+   json += "}";
+
+   string outRel = InpBridgeSubdir + "\\outbox\\" + SanitizeIpcId(hsId) + ".handshake.ack.json";
+   ResetLastError();
+   if(!WriteTextFile(outRel, json))
+   {
+      LogIpcDiagnostic("write_handshake_ack", GetLastError(), hsId, "ack_write_failed");
+      return false;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Dedicated Non-Trading Authenticated IPC Handshake Handler        |
+//| Structurally incapable of invoking CTrade or OrderSend!          |
+//+------------------------------------------------------------------+
+void ProcessNonTradingHandshake(const string &k[], const string &v[], const string fallbackFile)
+{
+   bool f = false;
+   string proto     = LookupField(k, v, "protocol_version", f);
+   string msgType   = LookupField(k, v, "message_type", f);
+   string hsId      = LookupField(k, v, "handshake_id", f);
+   string nonce     = LookupField(k, v, "nonce", f);
+   string expBoot   = LookupField(k, v, "expected_ea_boot_id", f);
+   string runProbe  = LookupField(k, v, "run_sandbox_probe", f);
+   string incHist   = LookupField(k, v, "include_history_audit", f);
+   string issued    = LookupField(k, v, "issued_at_utc", f);
+   string expires   = LookupField(k, v, "expires_at_utc", f);
+   string sig       = LookupField(k, v, "hmac_sha256", f);
+
+   string safeId = (hsId != "" ? hsId : SanitizeIpcId(fallbackFile));
+
+   if(hsId == "" || StringLen(nonce) < 16 || ContainsForbiddenChars(hsId) || ContainsForbiddenChars(nonce))
+   {
+      LogIpcDiagnostic("handshake_parse", -102, safeId, "malformed_rejected");
+      WriteHandshakeAck(safeId, nonce, "malformed_rejected", -102, "Missing or malformed handshake fields", "", "");
+      return;
+   }
+   if(proto != BRIDGE_PROTOCOL_VER)
+   {
+      LogIpcDiagnostic("handshake_protocol", -103, hsId, "protocol_rejected");
+      WriteHandshakeAck(hsId, nonce, "protocol_rejected", -103, "Protocol version mismatch", "", "");
+      return;
+   }
+   if(!g_bridgeSecretLoaded || g_sharedSecret == "")
+   {
+      LogIpcDiagnostic("handshake_secret", -31, hsId, "secret_unloaded_rejected");
+      WriteHandshakeAck(hsId, nonce, "secret_unloaded_rejected", -31, "Canonical bridge_secret.txt not loaded in EA", "", "");
+      return;
+   }
+   if(ArrayContainsStr(g_seenHandshakeIds, hsId) || ArrayContainsStr(g_seenHandshakeNonces, nonce))
+   {
+      LogIpcDiagnostic("handshake_replay", -104, hsId, "replay_rejected");
+      WriteHandshakeAck(hsId, nonce, "replay_rejected", -104, "Duplicate handshake_id or nonce rejected", "", "");
+      return;
+   }
+
+   string canonical =
+      "protocol_version=" + proto +
+      "|message_type=" + msgType +
+      "|handshake_id=" + hsId +
+      "|nonce=" + nonce +
+      "|expected_ea_boot_id=" + expBoot +
+      "|run_sandbox_probe=" + runProbe +
+      "|include_history_audit=" + incHist +
+      "|issued_at_utc=" + issued +
+      "|expires_at_utc=" + expires;
+
+   if(HmacSha256Hex(g_sharedSecret, canonical) != sig)
+   {
+      LogIpcDiagnostic("handshake_auth", -2, hsId, "auth_rejected");
+      WriteHandshakeAck(hsId, nonce, "auth_rejected", -2, "Handshake HMAC-SHA256 verification failed", "", "");
+      return;
+   }
+
+   datetime issTs = ParseIsoUtc(issued);
+   datetime expTs = ParseIsoUtc(expires);
+   datetime nowG  = TimeGMT();
+   if(issTs == 0 || expTs == 0 || expTs <= issTs || issTs > nowG + 30 || nowG >= expTs)
+   {
+      LogIpcDiagnostic("handshake_expiry", -14, hsId, "expired_rejected");
+      WriteHandshakeAck(hsId, nonce, "expired_rejected", -14, "Handshake expired or invalid timestamp", "", "");
+      return;
+   }
+   if(expBoot != g_eaBootId)
+   {
+      LogIpcDiagnostic("handshake_boot", -20, hsId, "boot_id_rejected");
+      WriteHandshakeAck(hsId, nonce, "boot_id_rejected", -20, "Handshake expected_ea_boot_id does not match live EA boot", "", "");
+      return;
+   }
+
+   ArrayAppendStr(g_seenHandshakeIds, hsId);
+   ArrayAppendStr(g_seenHandshakeNonces, nonce);
+
+   string probeJson = (runProbe == "true") ? RunIpcSandboxDiagnosticJson() : "";
+   string histJson  = (incHist  == "true") ? RunReadOnlyHistoryAuditJson() : "";
+
+   g_ipcHandshakeVerified = true;
+   g_ipcLastHandshakeUtc  = IsoUtcNow();
+   g_ipcLastErrorCode     = 0;
+
+   WriteHandshakeAck(hsId, nonce, "handshake_ok", 0, "Authenticated non-trading IPC handshake verified", probeJson, histJson);
+   WriteHeartbeat();
 }
 
 bool CheckEmergencyStopFailClosed()
@@ -1281,7 +1593,7 @@ void WriteHeartbeat()
    string json = "{";
    json += "\"protocol_version\":\"" + BRIDGE_PROTOCOL_VER + "\",";
    json += "\"ea_name\":\"ConfluenceAI_ExecutionBridge\",";
-   json += "\"ea_version\":\"1.9.2\",";
+   json += "\"ea_version\":\"" + BRIDGE_EA_VERSION + "\",";
    json += "\"ea_boot_id\":\"" + JsonEscape(g_eaBootId) + "\",";
    json += "\"ea_chart_id\":" + IntegerToString(ChartID()) + ",";
    json += "\"single_instance_locked\":" + (VerifySingleInstanceStillOwned() ? "true" : "false") + ",";
@@ -1329,7 +1641,11 @@ void WriteHeartbeat()
    json += "\"pending_orders\":" + ordJson + ",";
    json += "\"recent_deals\":" + dealJson + ",";
    json += "\"emergency_stop_active\":" + (g_emergencyStop ? "true" : "false") + ",";
-   json += "\"uncertain_quarantine_active\":" + (g_uncertainQuarantine ? "true" : "false");
+   json += "\"uncertain_quarantine_active\":" + (g_uncertainQuarantine ? "true" : "false") + ",";
+   json += "\"bridge_secret_loaded\":" + (g_bridgeSecretLoaded ? "true" : "false") + ",";
+   json += "\"ipc_handshake_verified\":" + (g_ipcHandshakeVerified ? "true" : "false") + ",";
+   json += "\"ipc_last_error_code\":" + IntegerToString(g_ipcLastErrorCode) + ",";
+   json += "\"ipc_last_successful_handshake_utc\":" + (g_ipcLastHandshakeUtc != "" ? ("\"" + g_ipcLastHandshakeUtc + "\"") : "null");
    json += "}";
 
    WriteTextFile(InpBridgeSubdir + "\\state\\heartbeat.json", json);
@@ -1381,18 +1697,52 @@ void CheckAccountIdentityContinuity()
 //+------------------------------------------------------------------+
 void ProcessCommandFile(const string fileName)
 {
+   // Strictly refuse any file not ending with canonical .cmd.txt (NEVER process legacy .cmd!)
+   int fnLen = StringLen(fileName);
+   if(fnLen <= 8 || StringSubstr(fileName, fnLen - 8) != ".cmd.txt")
+   {
+      LogIpcDiagnostic("filter_extension", -105, fileName, "non_canonical_extension_ignored");
+      return;
+   }
+
    string relPath = InpBridgeSubdir + "\\inbox\\" + fileName;
    bool opened = false;
+   ResetLastError();
    string body = ReadSmallFile(relPath, opened);
-   FileDelete(relPath);
-   if(!opened || body == "")
+   int openErr = GetLastError();
+   ResetLastError();
+   bool deleted = FileDelete(relPath);
+   int delErr = GetLastError();
+   if(!opened)
+   {
+      LogIpcDiagnostic("file_open_inbox", openErr, fileName, "read_failed");
       return;
+   }
+   if(!deleted)
+   {
+      LogIpcDiagnostic("file_delete_inbox", delErr, fileName, "delete_failed");
+   }
+   if(body == "")
+   {
+      LogIpcDiagnostic("file_read_inbox", -101, fileName, "empty_body");
+      return;
+   }
 
    string k[], v[];
    if(!ParseStrictKeyValue(body, k, v))
    {
+      LogIpcDiagnostic("parse_kv", -101, fileName, "malformed_rejected");
       WriteAck(fileName, "", "malformed_rejected", -101, "Malformed or duplicate-key command file rejected",
                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0);
+      return;
+   }
+
+   // Dedicated non-trading authenticated IPC handshake branch (returns BEFORE any trading code!)
+   bool mtFound = false;
+   string msgType = LookupField(k, v, "message_type", mtFound);
+   if(mtFound && msgType == "non_trading_ipc_handshake")
+   {
+      ProcessNonTradingHandshake(k, v, fileName);
       return;
    }
 
@@ -2034,9 +2384,9 @@ int OnInit()
       Print("CONFLUENCE AI V1.9.2: Deleted pre-restart active_grant.txt; fresh boot authorization required.");
    }
 
-   // Purge any pre-boot stale IPC command files in inbox/ BEFORE timer starts so stale commands can NEVER execute after deployment/restart!
+   // Purge any pre-boot stale canonical .cmd.txt files in inbox/ BEFORE timer starts (never executes legacy .cmd!)
    string staleCmd = "";
-   long staleSearch = FileFindFirst(InpBridgeSubdir + "\\inbox\\*.cmd", staleCmd);
+   long staleSearch = FileFindFirst(InpBridgeSubdir + "\\inbox\\*.cmd.txt", staleCmd);
    int purgedCount = 0;
    if(staleSearch != INVALID_HANDLE)
    {
@@ -2058,7 +2408,7 @@ int OnInit()
       purgeBody += "\"purged_at_utc\":\"" + IsoUtcNow() + "\"";
       purgeBody += "}";
       WriteTextFile(InpBridgeSubdir + "\\state\\stale_commands_purged_on_boot.json", purgeBody);
-      Print("CONFLUENCE AI V1.9.2: Purged ", purgedCount, " pre-boot stale inbox command(s).");
+      Print("CONFLUENCE AI V1.9.2b: Purged ", purgedCount, " pre-boot stale .cmd.txt command(s).");
    }
 
    LoadBridgeSecret();
@@ -2067,9 +2417,11 @@ int OnInit()
    CheckAccountIdentityContinuity();
    EventSetMillisecondTimer(MathMax(250, InpPollMilliseconds));
    WriteHeartbeat();
-   Print("CONFLUENCE AI V1.9.2 Bridge initialized. BootID=", g_eaBootId,
+   Print("CONFLUENCE AI V1.9.2b Bridge initialized. BootID=", g_eaBootId,
+         " Protocol=", BRIDGE_PROTOCOL_VER,
          " TradeMode=", TradeModeString(AccountInfoInteger(ACCOUNT_TRADE_MODE)),
          " ExecutionEnabled=", InpExecutionEnabled ? "true" : "false",
+         " BridgeSecretLoaded=", g_bridgeSecretLoaded ? "true" : "false",
          " EmergencyStop=", g_emergencyStop ? "true" : "false",
          " UncertainQuarantine=", g_uncertainQuarantine ? "true" : "false",
          " StorageFailClosed=", g_storageFailClosed ? "true" : "false");
@@ -2094,11 +2446,11 @@ void OnTimer()
    }
    CheckAccountIdentityContinuity();
    CheckEmergencyStopFailClosed();
-   if(g_sharedSecret == "")
+   if(!g_bridgeSecretLoaded || g_sharedSecret == "")
       LoadBridgeSecret();
 
    string found = "";
-   long search = FileFindFirst(InpBridgeSubdir + "\\inbox\\*.cmd", found);
+   long search = FileFindFirst(InpBridgeSubdir + "\\inbox\\*.cmd.txt", found);
    if(search != INVALID_HANDLE)
    {
       do

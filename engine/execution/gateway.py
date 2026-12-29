@@ -297,7 +297,7 @@ class MockBrokerTransport(BridgeTransport):
         now = datetime.now(timezone.utc)
         return BridgeHeartbeat(
             protocol_version=BRIDGE_PROTOCOL_VERSION,
-            ea_version="1.9.2",
+            ea_version="1.9.2b",
             ea_boot_id=self.ea_boot_id,
             ea_chart_id=self.ea_chart_id,
             single_instance_locked=self.single_instance_locked,
@@ -334,6 +334,9 @@ class MockBrokerTransport(BridgeTransport):
             pending_orders=list(self.pending_orders),
             recent_deals=list(self.closed_deals[-20:]),
             emergency_stop_active=self.emergency_stopped,
+            bridge_secret_loaded=bool(self.secret),
+            ipc_handshake_verified=bool(self.secret),
+            ipc_last_error_code=0,
         )
 
     def preflight_check(self, env: BridgeCommandEnvelope) -> dict[str, Any]:
@@ -1859,6 +1862,184 @@ class DemoExecutionGateway:
             return {"ok": True, "status": ack.status, "ack": ack.model_dump()}
 
         return {"ok": False, "status": ack.status, "ack": ack.model_dump(), "reason": ack.broker_message}
+
+    def reconcile_uncertain_quarantine_unexecuted(
+        self,
+        *,
+        intent_id: str,
+        grant_id: str,
+        command_id: str,
+        broker_history_audit: dict[str, Any],
+        operator_note: str,
+        reconciliation_status: str = "reconciled_unexecuted_ipc_sandbox_blocked",
+        stale_command_inbox_path: Path | None = None,
+        private_archive_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Explicit audit-logged reconciliation clearing quarantine ONLY when non-execution is conclusively proven.
+
+        FAIL-CLOSED: Retains quarantine if ANY required proof fails:
+        - Explicit operator note required (>= 5 chars).
+        - Original grant must be inactive/revoked AND zero active grants may exist.
+        - Live EA heartbeat must confirm 0 open positions and 0 pending orders.
+        - Broker order & deal history audit must confirm history_queried=True, 0 matching orders, 0 matching deals.
+        - Stale inbox command (if present) must be archived with verified SHA-256 BEFORE inbox removal.
+        - Original uncertain-outcome intent record is NEVER erased; reconciliation metadata is appended durably.
+        """
+        import hashlib
+        import shutil
+
+        if len(str(operator_note or "").strip()) < 5:
+            return {"ok": False, "quarantine_retained": True, "reason": "Explicit operator_note (>= 5 chars) required."}
+
+        blockers: list[str] = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # 1. Verify original grant is revoked/inactive AND zero active grants exist
+        g_orig = self.grant_store.get(grant_id)
+        if g_orig is None:
+            blockers.append(f"original_grant_not_found:{grant_id}")
+        elif g_orig.status == "active":
+            blockers.append(f"original_grant_still_active:{grant_id}")
+        if self.grant_store.active_grants():
+            blockers.append("active_grants_nonzero")
+
+        # 2. Verify live broker state is strictly flat (0 open positions, 0 pending orders)
+        hb = self.transport.current_heartbeat()
+        if hb is None or not hb.terminal_connected:
+            blockers.append("live_ea_heartbeat_unavailable_or_disconnected")
+        else:
+            if len(hb.open_positions) != 0:
+                blockers.append(f"open_positions_nonzero:{len(hb.open_positions)}")
+            if len(hb.pending_orders) != 0:
+                blockers.append(f"pending_orders_nonzero:{len(hb.pending_orders)}")
+
+        # 3. Verify complete broker order & deal history covering the attempted execution window
+        if not isinstance(broker_history_audit, dict) or not broker_history_audit.get("history_queried"):
+            blockers.append("broker_history_audit_not_queried")
+        else:
+            if int(broker_history_audit.get("matching_magic_orders", -1)) != 0:
+                blockers.append(f"matching_broker_orders_found:{broker_history_audit.get('matching_magic_orders')}")
+            if int(broker_history_audit.get("matching_magic_deals", -1)) != 0:
+                blockers.append(f"matching_broker_deals_found:{broker_history_audit.get('matching_magic_deals')}")
+            if int(broker_history_audit.get("open_positions_total", -1)) != 0:
+                blockers.append("history_audit_open_positions_nonzero")
+            if int(broker_history_audit.get("pending_orders_total", -1)) != 0:
+                blockers.append("history_audit_pending_orders_nonzero")
+
+        # 4. Verify quarantined intent exists in durable ledger
+        intents_data = self._load_intents()
+        rec = intents_data["intents"].get(intent_id)
+        if not isinstance(rec, dict):
+            blockers.append(f"intent_not_found:{intent_id}")
+        elif rec.get("command_id") and rec.get("command_id") != command_id:
+            blockers.append(f"command_id_mismatch:{rec.get('command_id')}!={command_id}")
+
+        if blockers:
+            return {
+                "ok": False,
+                "quarantine_retained": True,
+                "intent_id": intent_id,
+                "blockers": blockers,
+                "reason": "Conclusive non-execution proof incomplete; quarantine retained fail-closed.",
+            }
+
+        # 5. Archive stale inbox command with verified SHA-256 BEFORE deleting from active inbox
+        archived_cmd_path: str | None = None
+        archived_cmd_sha256: str | None = None
+        stale_removed = False
+        if stale_command_inbox_path is not None:
+            src = Path(stale_command_inbox_path)
+            if src.is_file():
+                if private_archive_dir is None:
+                    return {
+                        "ok": False,
+                        "quarantine_retained": True,
+                        "reason": "private_archive_dir required before removing stale inbox command.",
+                    }
+                arch_dir = Path(private_archive_dir)
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                raw_bytes = src.read_bytes()
+                src_sha = hashlib.sha256(raw_bytes).hexdigest()
+                dst = arch_dir / f"{src.name}.archived"
+                shutil.copy2(src, dst)
+                dst_sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+                if dst_sha != src_sha:
+                    return {
+                        "ok": False,
+                        "quarantine_retained": True,
+                        "reason": "Archive SHA-256 verification failed; stale command NOT removed and quarantine retained.",
+                    }
+                src.unlink()
+                if src.exists():
+                    return {
+                        "ok": False,
+                        "quarantine_retained": True,
+                        "reason": "Failed to remove stale command from active inbox; quarantine retained.",
+                    }
+                archived_cmd_path = str(dst)
+                archived_cmd_sha256 = dst_sha
+                stale_removed = True
+
+        # 6. Preserve original uncertain-outcome record verbatim & record reconciliation audit
+        audit_id = f"qrec-{uuid.uuid4().hex[:12]}"
+        original_snapshot = dict(rec)
+        rec["original_uncertain_record"] = original_snapshot
+        rec["status"] = reconciliation_status
+        rec["reservation_state"] = "reconciled_unexecuted"
+        rec["reconciled_at_utc"] = now_iso
+        rec["reconciliation_audit_id"] = audit_id
+        rec["reconciliation_operator_note"] = operator_note.strip()
+        rec["reconciliation_broker_history_audit"] = broker_history_audit
+        rec["archived_stale_command_sha256"] = archived_cmd_sha256
+        intents_data["intents"][intent_id] = rec
+        self._save_intents(intents_data)
+
+        # Release reservation slot without ever re-activating the revoked grant
+        try:
+            self.grant_store.release_entry_reservation(grant_id, intent_id)
+        except Exception:
+            pass
+
+        # Clear in-flight marker ONLY for this exact reconciled intent
+        self._clear_inflight_marker(expected_intent_id=intent_id)
+
+        # Persist explicit cleared quarantine state & append immutable audit log
+        self.unknown_outcome_quarantined = False
+        self.unknown_outcome_intent_id = None
+        self.storage.atomic_write_json(
+            self.QUARANTINE_REL_PATH,
+            {
+                "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                "quarantine_active": False,
+                "intent_id": intent_id,
+                "reason": reconciliation_status,
+                "reconciliation_audit_id": audit_id,
+                "reconciled_at_utc": now_iso,
+                "updated_at_utc": now_iso,
+            },
+            overwrite=True,
+        )
+        audit_record = {
+            "audit_id": audit_id,
+            "reconciled_at_utc": now_iso,
+            "intent_id": intent_id,
+            "command_id": command_id,
+            "grant_id": grant_id,
+            "reconciliation_status": reconciliation_status,
+            "operator_note": operator_note.strip(),
+            "stale_command_archived_and_removed": stale_removed,
+            "archived_command_path": archived_cmd_path,
+            "archived_command_sha256": archived_cmd_sha256,
+            "broker_history_audit": broker_history_audit,
+            "quarantine_cleared": True,
+            "original_grant_remains_revoked": True,
+        }
+        audit_path = self.storage.resolve_safe_path(Path("checkpoints/quarantine_reconciliation_audit.jsonl"))
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with audit_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(audit_record, sort_keys=True, default=str) + "\n")
+        self._append_event("gateway.quarantine_reconciled_unexecuted", audit_record)
+        return {"ok": True, "quarantine_retained": False, **audit_record}
 
     def _reject_intent(
         self,
