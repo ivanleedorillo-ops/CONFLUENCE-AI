@@ -81,6 +81,26 @@ def _pid_is_alive(pid: int | None) -> bool:
                 ctypes.windll.kernel32.CloseHandle(handle)
         except Exception:
             return False
+    # POSIX / Linux: reap zombie child if owned by current process & check /proc/<pid>/stat
+    try:
+        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped_pid == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            stat_txt = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                fields = stat_txt[rparen + 2 :].split()
+                if fields and fields[0] in ("Z", "X"):
+                    return False
+        except OSError:
+            pass
     try:
         os.kill(pid, 0)
         return True
@@ -103,7 +123,23 @@ def _terminate_pid_tree(pid: int | None) -> bool:
                 check=False,
             )
         else:
-            os.kill(pid, 15)
+            import signal
+            import time
+
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(15):
+                if not _pid_is_alive(pid):
+                    break
+                time.sleep(0.1)
+            if _pid_is_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                for _ in range(10):
+                    if not _pid_is_alive(pid):
+                        break
+                    time.sleep(0.05)
         return True
     except Exception:
         return False

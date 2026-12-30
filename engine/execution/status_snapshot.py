@@ -1009,7 +1009,7 @@ def build_v18_laboratory_snapshot(
         {
             "capability": "V1.9.2b Native MT5 Demo Fill, 5-ID Reconciliation & Manual Override",
             "status": "LIVE_DEMO_VERIFIED",
-            "evidence": "Verified live MetaQuotes-Demo fill (#59569900338), manual SL modify (0.31s), halt-first manual close (#59570741461), 0 open exposure.",
+            "evidence": "Verified live MetaQuotes-Demo fill (<redacted-demo-ticket>), manual SL modify (0.31s), halt-first manual close (<redacted-demo-ticket>), 0 open exposure.",
         },
         {
             "capability": "V1.9.3 Engine A 11-State Lifecycle & Passive Disconnect Recovery",
