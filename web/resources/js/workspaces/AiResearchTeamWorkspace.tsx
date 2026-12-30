@@ -328,11 +328,11 @@ export default function AiResearchTeamWorkspace({
                 </section>
             )}
 
-            {/* Phase R — V2.0.0-rc4 Category-Aware External Grant V2 & Model Availability Status */}
+            {/* Scoped provider usage and archived operation evidence */}
             {v19?.rc4_live_ai_activation && (
                 <section className="cf-card p-5 space-y-4">
                     <SectionHeader
-                        title="Category-Aware External Grant V2 & Model Availability"
+                        title={v19.version + " · NVIDIA NIM · " + v19.rc4_live_ai_activation.configured_model}
                         subtitle={v19.rc4_live_ai_activation.model_availability_note}
                         actions={
                             <StatusBadge
@@ -356,20 +356,53 @@ export default function AiResearchTeamWorkspace({
                             tone={v19.rc4_live_ai_activation.grant_v2_status.active_grant_present ? 'warning' : 'neutral'}
                         />
                         <MetricCard
-                            label="Daily Category Usage"
+                            label="Confirmed HTTP responses"
                             value={`${v19.rc4_live_ai_activation.budget_ledger_v2.catalog_requests_confirmed} cat / ${v19.rc4_live_ai_activation.budget_ledger_v2.inference_requests_confirmed} inf`}
                             sublabel={`Total HTTP: ${v19.rc4_live_ai_activation.budget_ledger_v2.total_http_requests_confirmed}/${v19.rc4_live_ai_activation.budget_ledger_v2.daily_http_limit} · Unresolved: ${v19.rc4_live_ai_activation.budget_ledger_v2.historical_unresolved_requests_total}`}
                             tone="info"
                         />
                         <MetricCard
                             label="Operation 07 AI Pilot"
-                            value={v19.rc4_live_ai_activation.operation_07_status.authorized_for_execution ? 'Authorized' : 'Prepared (Awaiting Auth)'}
-                            sublabel={`Proposed grant activated: ${v19.rc4_live_ai_activation.operation_07_status.proposed_inference_grant.activated ? 'Yes' : 'No'} · Broker: ${v19.rc4_live_ai_activation.broker_execution_authority}`}
+                            value={v19.rc4_live_ai_activation.operation_07_status.status.replace('OPERATION_', '').replaceAll('_', ' ').toLowerCase()}
+                            sublabel={`Grant ${v19.rc4_live_ai_activation.operation_07_status.grant_closed ? 'closed' : 'see current status'} · Broker: ${v19.rc4_live_ai_activation.broker_execution_authority}`}
                             tone="warning"
                         />
                     </div>
+                    <OperationEvidence data={v19.rc4_live_ai_activation} />
                 </section>
             )}
+        </div>
+    );
+}
+
+function OperationEvidence({ data }: { data: NonNullable<V19StatusPayload['rc4_live_ai_activation']> }) {
+    const op = data.operation_07_status;
+    const daily = data.budget_ledger_v2;
+    return (
+        <div className="space-y-3 text-sm break-words">
+            <p>{op.source} · {op.timestamp ?? 'No timestamp'}</p>
+            {op.primary_completed !== undefined && (
+                <>
+                    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                        <MetricCard label="Primary trials" value={op.primary_completed + '/' + op.planned_primary_trials}
+                            sublabel={op.stress_completed + '/' + op.planned_execution_aware_stress_trials + ' stress trials'} />
+                        <MetricCard label="Historical replays" value={String(op.replays)} sublabel={op.trades + ' closed trades'} />
+                        <MetricCard label="Qualified" value={String(op.qualified)}
+                            sublabel={op.rejected + ' rejected · ' + op.inconclusive + ' inconclusive'} />
+                        <MetricCard label="Isolated proposals" value={String(op.proposals)}
+                            sublabel={op.t12_untouched ? 'T12 untouched' : 'See trial records'} />
+                    </div>
+                    <p>{op.catalog_verified ? 'Catalog verified' : 'Catalog unverified'} · {op.error === 'timeout' ? 'First inference timed out' : op.inference}
+                        {' · '}{op.latency_ms != null ? (op.latency_ms / 1000).toFixed(3) + ' s' : 'Latency unavailable'}
+                        {' · '}{op.validated_responses} validated live responses</p>
+                    <p>{op.transport} · {op.timeout_profile} · {op.unresolved_tokens} unresolved tokens in Operation 07
+                        {op.original_stress_gap && ' · OP06-T23 stress gap unresolved'}</p>
+                </>
+            )}
+            <p>UTC today · {daily.daily_http_limit - daily.available_daily_http_requests} of {daily.daily_http_limit} HTTP slots used or reserved
+                {' · '}{daily.confirmed_tokens} confirmed · {daily.reserved_tokens} reserved · {daily.unresolved_tokens} unresolved tokens</p>
+            <p>Daily limits · {daily.daily_inference_limit} inference requests · {daily.daily_token_limit} tokens · {daily.available_daily_inference_tokens} tokens available</p>
+            <p>All dates · {daily.historical_unresolved_tokens} unresolved tokens · Current agent {daily.current_agent ?? 'none'}</p>
         </div>
     );
 }

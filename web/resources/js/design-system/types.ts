@@ -801,6 +801,8 @@ export interface V19StatusPayload {
             reserved_tokens: number;
             unresolved_tokens: number;
             historical_unresolved_requests_total: number;
+            current_agent?: string | null;
+            historical_unresolved_tokens: number;
             available_daily_http_requests: number;
             available_daily_inference_tokens: number;
         };
@@ -827,6 +829,28 @@ export interface V19StatusPayload {
             reporting_reconciled_append_only: boolean;
         };
         operation_07_status: {
+            source: string;
+            timestamp: string | null;
+            primary_completed?: number;
+            stress_completed?: number;
+            replays?: number;
+            trades?: number;
+            rejected?: number;
+            inconclusive?: number;
+            qualified?: number;
+            proposals?: number;
+            catalog_verified?: boolean;
+            validated_responses?: number;
+            inference?: string;
+            latency_ms?: number;
+            error?: string;
+            current_agent?: string | null;
+            grant_closed?: boolean;
+            unresolved_tokens?: number;
+            t12_untouched?: boolean;
+            original_stress_gap?: boolean;
+            transport?: string;
+            timeout_profile?: string;
             operation_id: string;
             status: string;
             authorized_for_execution: boolean;

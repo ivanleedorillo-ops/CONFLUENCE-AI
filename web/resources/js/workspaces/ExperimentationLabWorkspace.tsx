@@ -448,7 +448,7 @@ export default function ExperimentationLabWorkspace({
                                         <div>Op07 Campaign Status</div>
                                         <div className="font-bold mt-0.5">
                                             {v19.rc4_live_ai_activation.operation_07_status.status} (
-                                            {v19.rc4_live_ai_activation.operation_07_status.planned_total_trials} trials)
+                                            {v19.rc4_live_ai_activation.operation_07_status.primary_completed ?? 0} primary · {v19.rc4_live_ai_activation.operation_07_status.stress_completed ?? 0} stress)
                                         </div>
                                     </div>
                                 </div>

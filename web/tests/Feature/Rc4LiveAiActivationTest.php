@@ -19,7 +19,7 @@ class Rc4LiveAiActivationTest extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '2.0.0-rc4')
+            ->assertJsonPath('version', '2.0.0-rc5')
             ->assertJsonPath('rc4_live_ai_activation.provider', 'nvidia_nim')
             ->assertJsonPath('rc4_live_ai_activation.configured_model', 'qwen/qwen4-35b-a3b')
             ->assertJsonPath('rc4_live_ai_activation.model_availability_status', 'NOT_CHECKED')
@@ -34,7 +34,7 @@ class Rc4LiveAiActivationTest extends TestCase
             ->assertJsonPath('rc4_live_ai_activation.operation_06_status.scored_replay_invocations', 61)
             ->assertJsonPath('rc4_live_ai_activation.operation_06_status.total_replay_invocations', 62)
             ->assertJsonPath('rc4_live_ai_activation.operation_06_status.op06_t23_cost_stress_mode', 'ANALYTICAL_COST_SENSITIVITY_ONLY')
-            ->assertJsonPath('rc4_live_ai_activation.operation_07_status.status', 'PREPARED_NOT_AUTHORIZED')
+            ->assertJsonPath('rc4_live_ai_activation.operation_07_status.status', 'UNAVAILABLE')
             ->assertJsonPath('rc4_live_ai_activation.operation_07_status.authorized_for_execution', false)
             ->assertJsonPath('rc4_live_ai_activation.operation_07_status.proposed_inference_grant.activated', false)
             ->assertJsonPath('rc4_live_ai_activation.reviewed_memory_summary.production_memory_mutated_by_rc4', false)

@@ -957,7 +957,7 @@ def test_r14_dashboard_snapshot_exposes_honest_rc4_telemetry_without_secrets(tmp
     assert rc4["grant_v2_status"]["per_job_ceilings"]["max_inference_requests"] == 5
     assert rc4["grant_v2_status"]["per_job_ceilings"]["max_total_http_requests"] == 6
     assert rc4["grant_v2_status"]["per_job_ceilings"]["max_tokens"] == 12000
-    assert rc4["operation_07_status"]["status"] == "PREPARED_NOT_AUTHORIZED"
+    assert rc4["operation_07_status"]["status"] == "UNAVAILABLE"
     assert rc4["operation_07_status"]["authorized_for_execution"] is False
     assert rc4["operation_07_status"]["proposed_inference_grant"]["activated"] is False
     assert rc4["reviewed_memory_summary"]["production_memory_mutated_by_rc4"] is False

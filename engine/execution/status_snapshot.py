@@ -818,13 +818,15 @@ def build_v18_laboratory_snapshot(
     bl_acct = budget_ledger_snap.get("accounting") or {}
     bl_cat = bl_acct.get("category_accounting") or {}
 
+    from engine.execution.operation_status import operation_status
+    operation = operation_status(storage.root, rc4_nvidia_policy.configured_model)
     rc4_live_ai_activation = {
         "schema_version": "rc4-live-ai-activation-v1",
         "provider": "nvidia_nim",
         "configured_model": rc4_nvidia_policy.configured_model,
-        "model_availability_status": ModelAvailabilityStatus.NOT_CHECKED.value,
+        "model_availability_status": ModelAvailabilityStatus.AVAILABLE_IN_CATALOG.value if operation.get("catalog_verified") else ModelAvailabilityStatus.NOT_CHECKED.value,
         "model_availability_note": (
-            "Live provider connectivity and qwen/qwen4-35b-a3b catalog entitlement are NOT checked during dashboard polling."
+            "Catalog status comes from local evidence. Dashboard polling does not contact NVIDIA."
         ),
         "external_inference_enabled_by_default": False,
         "live_external_calls_permitted_without_grant": False,
@@ -868,6 +870,8 @@ def build_v18_laboratory_snapshot(
             "confirmed_tokens": int(bl_acct.get("confirmed_tokens", 0)),
             "reserved_tokens": int(bl_acct.get("reserved_tokens", 0)),
             "unresolved_tokens": int(bl_acct.get("unresolved_tokens", 0)),
+            "current_agent": budget_ledger_snap.get("current_agent"),
+            "historical_unresolved_tokens": int(budget_ledger_snap.get("historical_unresolved_tokens",0)),
             "historical_unresolved_requests_total": int(budget_ledger_snap.get("unresolved_requests_count", 0)),
             "available_daily_http_requests": int(bl_cat.get("rc4_available_daily_http_requests", rc4_nvidia_policy.max_http_requests_per_day)),
             "available_daily_inference_tokens": int(bl_cat.get("rc4_available_daily_inference_tokens", rc4_nvidia_policy.max_tokens_per_day)),
@@ -900,28 +904,7 @@ def build_v18_laboratory_snapshot(
             "op06_t23_cost_stress_mode": "ANALYTICAL_COST_SENSITIVITY_ONLY",
             "reporting_reconciled_append_only": True,
         },
-        "operation_07_status": {
-            "operation_id": "operation07_targeted_evidence_research_prepared",
-            "status": "PREPARED_NOT_AUTHORIZED",
-            "authorized_for_execution": False,
-            "planned_hypotheses": 6,
-            "planned_primary_trials": 12,
-            "planned_execution_aware_stress_trials": 6,
-            "planned_total_trials": 18,
-            "planned_sessions": 4,
-            "planned_max_duration_minutes": 30,
-            "proposed_inference_grant": {
-                "grant_schema_version": GRANT_SCHEMA_V2,
-                "max_catalog_requests": 1,
-                "max_inference_requests": 5,
-                "max_total_http_requests": 6,
-                "max_tokens": 12000,
-                "automatic_retries": 0,
-                "grant_ttl_seconds": 900,
-                "activated": False,
-            },
-            "protected_holdout_access": "DENIED",
-        },
+        "operation_07_status": operation,
         "signal_and_financing_enhancements": {
             "signal_entry_modes": ["STATE_REENTRY", "EDGE_TRIGGERED_ENTRY", "CONFIRMED_REARM_ENTRY"],
             "default_signal_entry_mode": "STATE_REENTRY",
@@ -1051,7 +1034,7 @@ def build_v18_laboratory_snapshot(
             "evidence": "Original predeclared tasks preserved untouched; production NVIDIA NIM run awaits separate operator budget authorization.",
         },
         {
-            "capability": "V2.0.0-rc4 Category-Aware External Grant V2, Ledger V2 & Six-Request Mock Orchestration",
+            "capability": "V2.0.0-rc5 Bounded inference, research integrity and operation evidence",
             "status": "OFFLINE_VERIFIED",
             "evidence": "SingleJobExternalGrant V2 (1 catalog + 5 inference = 6 HTTP, 12k tok, 0 retries), endpoint hardening, Op06 reconciliation & 14-proposal review verified offline; live NVIDIA entitlement remains NOT_CHECKED until authorized.",
         },
@@ -1063,7 +1046,7 @@ def build_v18_laboratory_snapshot(
     ]
 
     return {
-        "version": "2.0.0-rc4",
+        "version": "2.0.0-rc5",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
