@@ -532,6 +532,43 @@ export default function AdaptiveLearningWorkspace({
                     </p>
                 </section>
             )}
+
+            {/* Phase R — Operation 06 Reviewed Memory Proposals & Causal Evidence Retrieval */}
+            {v19?.rc4_live_ai_activation?.reviewed_memory_summary && (
+                <section className="cf-card p-5 space-y-3">
+                    <SectionHeader
+                        title="Operation 06 Memory Proposal Review & Causal Retrieval"
+                        subtitle="All 14 Operation 06 proposals reviewed individually in an isolated namespace without mutating production memory (65 records / 19 overlays / 2,721 quarantined untouched)."
+                        actions={<StatusBadge label="0 Production Mutations" tone="success" compact />}
+                    />
+                    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                        <MetricCard
+                            label="Proposals Reviewed"
+                            value={v19.rc4_live_ai_activation.reviewed_memory_summary.operation_06_proposals_total}
+                            sublabel="1 eligible · 2 require correction · 9 scope-restricted · 2 insufficient"
+                            tone="brand"
+                        />
+                        <MetricCard
+                            label="Admitted to Production"
+                            value={v19.rc4_live_ai_activation.reviewed_memory_summary.operation_06_review_breakdown.admitted_to_production ?? 0}
+                            sublabel="Requires explicit separate operator admission"
+                            tone="neutral"
+                        />
+                        <MetricCard
+                            label="Causal Evidence Retrieval"
+                            value={v19.rc4_live_ai_activation.reviewed_memory_summary.causal_retrieval_enabled ? 'Active (Anti-Leakage)' : 'Inactive'}
+                            sublabel="Filters by scope, time boundary & review status"
+                            tone="info"
+                        />
+                        <MetricCard
+                            label="Conflict Preservation"
+                            value={v19.rc4_live_ai_activation.reviewed_memory_summary.preserves_conflicting_evidence ? 'Enforced' : 'Disabled'}
+                            sublabel="Never silently drops contradictory findings"
+                            tone="success"
+                        />
+                    </div>
+                </section>
+            )}
         </div>
     );
 }

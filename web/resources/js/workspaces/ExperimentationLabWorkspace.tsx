@@ -434,6 +434,25 @@ export default function ExperimentationLabWorkspace({
                                     </div>
                                 </div>
                             </div>
+                            {v19?.rc4_live_ai_activation && (
+                                <div className="grid grid-cols-2 gap-2 pt-2 text-[11px] font-mono" style={{ color: 'var(--text-secondary)' }}>
+                                    <div className="cf-card-soft p-2.5">
+                                        <div>RC4 Category Split (Today)</div>
+                                        <div className="font-bold mt-0.5">
+                                            {v19.rc4_live_ai_activation.budget_ledger_v2.catalog_requests_confirmed} cat +{' '}
+                                            {v19.rc4_live_ai_activation.budget_ledger_v2.inference_requests_confirmed} inf /{' '}
+                                            {v19.rc4_live_ai_activation.budget_ledger_v2.daily_http_limit} HTTP cap
+                                        </div>
+                                    </div>
+                                    <div className="cf-card-soft p-2.5">
+                                        <div>Op07 Campaign Status</div>
+                                        <div className="font-bold mt-0.5">
+                                            {v19.rc4_live_ai_activation.operation_07_status.status} (
+                                            {v19.rc4_live_ai_activation.operation_07_status.planned_total_trials} trials)
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
                         </div>
                         <div className="cf-card p-5 space-y-2">
                             <div className="flex items-center justify-between">

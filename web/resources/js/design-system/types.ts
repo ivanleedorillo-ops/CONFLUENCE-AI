@@ -752,6 +752,109 @@ export interface V19StatusPayload {
             learning_terminology: Record<string, string>;
         };
     };
+    rc4_live_ai_activation?: {
+        schema_version: string;
+        provider: string;
+        configured_model: string;
+        model_availability_status: string;
+        model_availability_note: string;
+        external_inference_enabled_by_default: boolean;
+        live_external_calls_permitted_without_grant: boolean;
+        broker_execution_authority: string;
+        dedicated_os_isolation_pending: boolean;
+        governance_schemas: {
+            request_category_policy: string;
+            grant_schema_version: string;
+            ledger_schema_version: string;
+            budget_policy_version: string;
+        };
+        grant_v2_status: {
+            healthy: boolean;
+            active_grant_present: boolean;
+            active_grant: Record<string, unknown> | null;
+            recent_grants_count: number;
+            per_job_ceilings: {
+                max_catalog_requests: number;
+                max_inference_requests: number;
+                max_total_http_requests: number;
+                max_tokens: number;
+                max_concurrency: number;
+                automatic_retries: number;
+                grant_ttl_seconds: number;
+            };
+        };
+        budget_ledger_v2: {
+            healthy: boolean;
+            corrupted: boolean;
+            emergency_stop: boolean;
+            daily_http_limit: number;
+            daily_inference_limit: number;
+            daily_token_limit: number;
+            catalog_requests_confirmed: number;
+            inference_requests_confirmed: number;
+            total_http_requests_confirmed: number;
+            catalog_requests_reserved: number;
+            inference_requests_reserved: number;
+            unresolved_catalog_requests: number;
+            unresolved_inference_requests: number;
+            confirmed_tokens: number;
+            reserved_tokens: number;
+            unresolved_tokens: number;
+            historical_unresolved_requests_total: number;
+            available_daily_http_requests: number;
+            available_daily_inference_tokens: number;
+        };
+        reviewed_memory_summary: {
+            production_memory_records: number;
+            production_correction_overlays: number;
+            quarantined_observations: number;
+            production_memory_mutated_by_rc4: boolean;
+            operation_06_proposals_total: number;
+            operation_06_review_breakdown: Record<string, number>;
+            causal_retrieval_enabled: boolean;
+            preserves_conflicting_evidence: boolean;
+        };
+        operation_06_status: {
+            operation_id: string;
+            status: string;
+            primary_trials: number;
+            execution_aware_stress_trials: number;
+            scored_replay_invocations: number;
+            determinism_verification_invocations: number;
+            total_replay_invocations: number;
+            validation_candidates: number;
+            op06_t23_cost_stress_mode: string;
+            reporting_reconciled_append_only: boolean;
+        };
+        operation_07_status: {
+            operation_id: string;
+            status: string;
+            authorized_for_execution: boolean;
+            planned_hypotheses: number;
+            planned_primary_trials: number;
+            planned_execution_aware_stress_trials: number;
+            planned_total_trials: number;
+            planned_sessions: number;
+            planned_max_duration_minutes: number;
+            proposed_inference_grant: {
+                grant_schema_version: string;
+                max_catalog_requests: number;
+                max_inference_requests: number;
+                max_total_http_requests: number;
+                max_tokens: number;
+                automatic_retries: number;
+                grant_ttl_seconds: number;
+                activated: boolean;
+            };
+            protected_holdout_access: string;
+        };
+        signal_and_financing_enhancements: {
+            signal_entry_modes: string[];
+            default_signal_entry_mode: string;
+            financing_policy_modes: string[];
+            default_financing_policy_mode: string;
+        };
+    };
     phase18_readiness: {
         ready_for_controlled_smoke_test_request: boolean;
         pre_grant_gates_passed_count?: number;

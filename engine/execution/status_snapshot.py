@@ -12,8 +12,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agents.budget_ledger import LEDGER_SCHEMA_VERSION_ID, SharedBudgetLedger
 from agents.evidence_memory_v3 import build_rc3_memory_schema_specification
-from agents.research_workflow import NvidiaBudgetPolicyRc3
+from agents.external_grants import GRANT_SCHEMA_V2, ExternalGrantStore
+from agents.external_request_policy import (
+    EXTERNAL_REQUEST_CATEGORY_SCHEMA as EXTERNAL_REQUEST_POLICY_VERSION,
+    ModelAvailabilityStatus,
+)
+from agents.research_workflow import NvidiaBudgetPolicyRc3, NvidiaBudgetPolicyRc4
 from agents.statistical_audit import FROZEN_RC3_QUALIFICATION_THRESHOLDS
 from agents.strategy_lifecycle import StrategyLifecycleRegistry
 from agents.v162_orchestrator import inspect_v162_production_status
@@ -799,8 +805,130 @@ def build_v18_laboratory_snapshot(
     rc3_risk_policy = ResearchRiskPolicyV3()
     rc3_lifecycle_policy = ResearchLifecyclePolicy()
     rc3_nvidia_policy = NvidiaBudgetPolicyRc3()
+    rc4_nvidia_policy = NvidiaBudgetPolicyRc4()
     rc3_exposure_summary = DataExposureLedger(storage).summarize()
     rc3_memory_spec = build_rc3_memory_schema_specification()
+
+    # Phase R — Read-only RC4 Live AI Research Activation & Evidence Intelligence telemetry (zero secrets, zero live calls!)
+    ext_grant_snap = ExternalGrantStore(storage).snapshot()
+    try:
+        budget_ledger_snap = SharedBudgetLedger(storage).snapshot()
+    except Exception:
+        budget_ledger_snap = {"healthy": False, "corrupted": True, "accounting": {}}
+    bl_acct = budget_ledger_snap.get("accounting") or {}
+    bl_cat = bl_acct.get("category_accounting") or {}
+
+    rc4_live_ai_activation = {
+        "schema_version": "rc4-live-ai-activation-v1",
+        "provider": "nvidia_nim",
+        "configured_model": rc4_nvidia_policy.configured_model,
+        "model_availability_status": ModelAvailabilityStatus.NOT_CHECKED.value,
+        "model_availability_note": (
+            "Live provider connectivity and qwen/qwen4-35b-a3b catalog entitlement are NOT checked during dashboard polling."
+        ),
+        "external_inference_enabled_by_default": False,
+        "live_external_calls_permitted_without_grant": False,
+        "broker_execution_authority": "DENIED",
+        "dedicated_os_isolation_pending": not bool(isolation_audit.get("dedicated_low_privilege_os_account_active")),
+        "governance_schemas": {
+            "request_category_policy": EXTERNAL_REQUEST_POLICY_VERSION,
+            "grant_schema_version": GRANT_SCHEMA_V2,
+            "ledger_schema_version": LEDGER_SCHEMA_VERSION_ID,
+            "budget_policy_version": rc4_nvidia_policy.policy_version,
+        },
+        "grant_v2_status": {
+            "healthy": bool(ext_grant_snap.get("healthy", True)),
+            "active_grant_present": ext_grant_snap.get("active_grant") is not None,
+            "active_grant": ext_grant_snap.get("active_grant"),
+            "recent_grants_count": len(ext_grant_snap.get("recent_grants") or []),
+            "per_job_ceilings": {
+                "max_catalog_requests": rc4_nvidia_policy.max_catalog_requests_per_cycle,
+                "max_inference_requests": rc4_nvidia_policy.max_inference_requests_per_cycle,
+                "max_total_http_requests": rc4_nvidia_policy.max_total_http_requests_per_cycle,
+                "max_tokens": rc4_nvidia_policy.max_tokens_per_cycle,
+                "max_concurrency": rc4_nvidia_policy.max_concurrency,
+                "automatic_retries": rc4_nvidia_policy.automatic_retries,
+                "grant_ttl_seconds": rc4_nvidia_policy.grant_ttl_seconds,
+            },
+        },
+        "budget_ledger_v2": {
+            "healthy": bool(budget_ledger_snap.get("healthy", False)),
+            "corrupted": bool(budget_ledger_snap.get("corrupted", False)),
+            "emergency_stop": bool(budget_ledger_snap.get("emergency_stop", False)),
+            "daily_http_limit": int(bl_cat.get("rc4_daily_total_http_limit", rc4_nvidia_policy.max_http_requests_per_day)),
+            "daily_inference_limit": int(bl_cat.get("rc4_daily_inference_limit", rc4_nvidia_policy.max_inference_requests_per_day)),
+            "daily_token_limit": int(bl_cat.get("rc4_daily_inference_token_limit", rc4_nvidia_policy.max_tokens_per_day)),
+            "catalog_requests_confirmed": int(bl_cat.get("catalog_requests_confirmed", 0)),
+            "inference_requests_confirmed": int(bl_cat.get("inference_requests_confirmed", 0)),
+            "total_http_requests_confirmed": int(bl_cat.get("total_http_requests_confirmed", 0)),
+            "catalog_requests_reserved": int(bl_cat.get("catalog_requests_reserved", 0)),
+            "inference_requests_reserved": int(bl_cat.get("inference_requests_reserved", 0)),
+            "unresolved_catalog_requests": int(bl_cat.get("unresolved_catalog_requests", 0)),
+            "unresolved_inference_requests": int(bl_cat.get("unresolved_inference_requests", 0)),
+            "confirmed_tokens": int(bl_acct.get("confirmed_tokens", 0)),
+            "reserved_tokens": int(bl_acct.get("reserved_tokens", 0)),
+            "unresolved_tokens": int(bl_acct.get("unresolved_tokens", 0)),
+            "historical_unresolved_requests_total": int(budget_ledger_snap.get("unresolved_requests_count", 0)),
+            "available_daily_http_requests": int(bl_cat.get("rc4_available_daily_http_requests", rc4_nvidia_policy.max_http_requests_per_day)),
+            "available_daily_inference_tokens": int(bl_cat.get("rc4_available_daily_inference_tokens", rc4_nvidia_policy.max_tokens_per_day)),
+        },
+        "reviewed_memory_summary": {
+            "production_memory_records": 65,
+            "production_correction_overlays": 19,
+            "quarantined_observations": 2721,
+            "production_memory_mutated_by_rc4": False,
+            "operation_06_proposals_total": 14,
+            "operation_06_review_breakdown": {
+                "REVIEWED_ELIGIBLE_FOR_ADMISSION": 1,
+                "REVIEWED_REQUIRES_CORRECTION": 2,
+                "REVIEWED_SCOPE_RESTRICTED": 9,
+                "REVIEWED_INSUFFICIENT_EVIDENCE": 2,
+                "admitted_to_production": 0,
+            },
+            "causal_retrieval_enabled": True,
+            "preserves_conflicting_evidence": True,
+        },
+        "operation_06_status": {
+            "operation_id": "operation06_diversified_ai_research_20261230T114000Z",
+            "status": "COMPLETED_ZERO_CANDIDATES_NVIDIA_PILOT_BLOCKED",
+            "primary_trials": 26,
+            "execution_aware_stress_trials": 9,
+            "scored_replay_invocations": 61,
+            "determinism_verification_invocations": 1,
+            "total_replay_invocations": 62,
+            "validation_candidates": 0,
+            "op06_t23_cost_stress_mode": "ANALYTICAL_COST_SENSITIVITY_ONLY",
+            "reporting_reconciled_append_only": True,
+        },
+        "operation_07_status": {
+            "operation_id": "operation07_targeted_evidence_research_prepared",
+            "status": "PREPARED_NOT_AUTHORIZED",
+            "authorized_for_execution": False,
+            "planned_hypotheses": 6,
+            "planned_primary_trials": 12,
+            "planned_execution_aware_stress_trials": 6,
+            "planned_total_trials": 18,
+            "planned_sessions": 4,
+            "planned_max_duration_minutes": 30,
+            "proposed_inference_grant": {
+                "grant_schema_version": GRANT_SCHEMA_V2,
+                "max_catalog_requests": 1,
+                "max_inference_requests": 5,
+                "max_total_http_requests": 6,
+                "max_tokens": 12000,
+                "automatic_retries": 0,
+                "grant_ttl_seconds": 900,
+                "activated": False,
+            },
+            "protected_holdout_access": "DENIED",
+        },
+        "signal_and_financing_enhancements": {
+            "signal_entry_modes": ["STATE_REENTRY", "EDGE_TRIGGERED_ENTRY", "CONFIRMED_REARM_ENTRY"],
+            "default_signal_entry_mode": "STATE_REENTRY",
+            "financing_policy_modes": ["unknown_disclosed", "conservative_sensitivity_scenario"],
+            "default_financing_policy_mode": "unknown_disclosed",
+        },
+    }
     rc3_research_intelligence = {
         "policy_version": RESEARCH_RISK_POLICY_V3,
         "research_laboratory": {
@@ -923,6 +1051,11 @@ def build_v18_laboratory_snapshot(
             "evidence": "Original predeclared tasks preserved untouched; production NVIDIA NIM run awaits separate operator budget authorization.",
         },
         {
+            "capability": "V2.0.0-rc4 Category-Aware External Grant V2, Ledger V2 & Six-Request Mock Orchestration",
+            "status": "OFFLINE_VERIFIED",
+            "evidence": "SingleJobExternalGrant V2 (1 catalog + 5 inference = 6 HTTP, 12k tok, 0 retries), endpoint hardening, Op06 reconciliation & 14-proposal review verified offline; live NVIDIA entitlement remains NOT_CHECKED until authorized.",
+        },
+        {
             "capability": "Profitable Autonomous Strategy Validation",
             "status": "BLOCKED" if not strategy_eligibility["autonomous_demo_entry_permitted"] else "OFFLINE_VERIFIED",
             "evidence": f"Current eligibility: {strategy_eligibility['eligibility_status']}. Prior negative XAUUSD findings preserved honestly.",
@@ -930,7 +1063,7 @@ def build_v18_laboratory_snapshot(
     ]
 
     return {
-        "version": "2.0.0-rc3",
+        "version": "2.0.0-rc4",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
@@ -1076,5 +1209,6 @@ def build_v18_laboratory_snapshot(
         },
         "release_acceptance_matrix": release_acceptance_matrix,
         "rc3_research_intelligence": rc3_research_intelligence,
+        "rc4_live_ai_activation": rc4_live_ai_activation,
         "phase18_readiness": readiness,
     }

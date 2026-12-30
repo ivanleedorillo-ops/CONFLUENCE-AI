@@ -144,11 +144,11 @@ export default function SystemHealthWorkspace({
             stateLabel: extGrant
                 ? 'Authorized (Single-Job Grant)'
                 : nim.api_key_configured
-                ? 'Configured (Not Authorized)'
+                ? `Configured (${v19?.rc4_live_ai_activation?.model_availability_status ?? 'NOT_CHECKED'})`
                 : 'Not Configured',
             tone: extGrant ? 'info' : nim.api_key_configured ? 'brand' : 'neutral',
-            summary: `Key configured server-side: ${nim.api_key_configured ? 'Yes (hidden)' : 'No'} · Governance ceiling: 5 req / 12k tok per job · 25 req / 50k tok per UTC day.`,
-            detail: 'A configured API key does NOT mean external inference is authorized or running. 0 automatic retries.',
+            summary: `Key configured server-side: ${nim.api_key_configured ? 'Yes (hidden)' : 'No'} · Grant V2 split: 1 catalog + 5 inference = 6 HTTP / 12k tok per job · 25 HTTP / 50k tok per UTC day.`,
+            detail: `Model check: ${v19?.rc4_live_ai_activation?.model_availability_status ?? 'NOT_CHECKED'} · Configured key does NOT imply live connection or authorization · 0 automatic retries.`,
         },
         {
             name: '11. Local 16 GB Hardware Resource Guard',

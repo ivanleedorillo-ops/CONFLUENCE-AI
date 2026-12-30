@@ -327,6 +327,49 @@ export default function AiResearchTeamWorkspace({
                     </div>
                 </section>
             )}
+
+            {/* Phase R — V2.0.0-rc4 Category-Aware External Grant V2 & Model Availability Status */}
+            {v19?.rc4_live_ai_activation && (
+                <section className="cf-card p-5 space-y-4">
+                    <SectionHeader
+                        title="Category-Aware External Grant V2 & Model Availability"
+                        subtitle={v19.rc4_live_ai_activation.model_availability_note}
+                        actions={
+                            <StatusBadge
+                                label={`Model Check: ${v19.rc4_live_ai_activation.model_availability_status}`}
+                                tone="neutral"
+                                compact
+                            />
+                        }
+                    />
+                    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                        <MetricCard
+                            label="Grant V2 Per-Job Split"
+                            value={`${v19.rc4_live_ai_activation.grant_v2_status.per_job_ceilings.max_catalog_requests} cat + ${v19.rc4_live_ai_activation.grant_v2_status.per_job_ceilings.max_inference_requests} inf`}
+                            sublabel={`Max ${v19.rc4_live_ai_activation.grant_v2_status.per_job_ceilings.max_total_http_requests} HTTP · ${(v19.rc4_live_ai_activation.grant_v2_status.per_job_ceilings.max_tokens / 1000).toFixed(0)}k tok · ${v19.rc4_live_ai_activation.grant_v2_status.per_job_ceilings.grant_ttl_seconds}s TTL`}
+                            tone="brand"
+                        />
+                        <MetricCard
+                            label="Active V2 Grant"
+                            value={v19.rc4_live_ai_activation.grant_v2_status.active_grant_present ? 'Active' : 'None (Disabled)'}
+                            sublabel={`Default external inference: ${v19.rc4_live_ai_activation.external_inference_enabled_by_default ? 'ON' : 'OFF'}`}
+                            tone={v19.rc4_live_ai_activation.grant_v2_status.active_grant_present ? 'warning' : 'neutral'}
+                        />
+                        <MetricCard
+                            label="Daily Category Usage"
+                            value={`${v19.rc4_live_ai_activation.budget_ledger_v2.catalog_requests_confirmed} cat / ${v19.rc4_live_ai_activation.budget_ledger_v2.inference_requests_confirmed} inf`}
+                            sublabel={`Total HTTP: ${v19.rc4_live_ai_activation.budget_ledger_v2.total_http_requests_confirmed}/${v19.rc4_live_ai_activation.budget_ledger_v2.daily_http_limit} · Unresolved: ${v19.rc4_live_ai_activation.budget_ledger_v2.historical_unresolved_requests_total}`}
+                            tone="info"
+                        />
+                        <MetricCard
+                            label="Operation 07 AI Pilot"
+                            value={v19.rc4_live_ai_activation.operation_07_status.authorized_for_execution ? 'Authorized' : 'Prepared (Awaiting Auth)'}
+                            sublabel={`Proposed grant activated: ${v19.rc4_live_ai_activation.operation_07_status.proposed_inference_grant.activated ? 'Yes' : 'No'} · Broker: ${v19.rc4_live_ai_activation.broker_execution_authority}`}
+                            tone="warning"
+                        />
+                    </div>
+                </section>
+            )}
         </div>
     );
 }
