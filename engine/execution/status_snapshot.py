@@ -12,10 +12,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agents.evidence_memory_v3 import build_rc3_memory_schema_specification
+from agents.research_workflow import NvidiaBudgetPolicyRc3
+from agents.statistical_audit import FROZEN_RC3_QUALIFICATION_THRESHOLDS
 from agents.strategy_lifecycle import StrategyLifecycleRegistry
 from agents.v162_orchestrator import inspect_v162_production_status
 from agents.v173_runner import summarize_v173_proposals_status
+from backtesting.strategies.rc3_primitives import (
+    RC3_PRIMITIVE_REGISTRY,
+    SUPPORTED_RC3_INSTRUMENTS,
+    SUPPORTED_RC3_TIMEFRAMES,
+)
 from engine.data.curriculum import HistoricalResearchCurriculum
+from engine.data.exposure_ledger import DataExposureLedger
+from engine.research.lifecycle import ResearchLifecyclePolicy
+from engine.research.risk_accounting import RESEARCH_RISK_POLICY_V3, ResearchRiskPolicyV3
 from engine.execution.account import AccountMarginMode, AccountTradeMode, MT5AccountSnapshot, compute_equity_allocation
 from engine.execution.autonomous_session import AutonomousSessionStateStore, V195BoundedDemoPolicy
 from engine.execution.bridge_protocol import BRIDGE_PROTOCOL_VERSION, LocalBridgeFilesystem
@@ -785,6 +796,89 @@ def build_v18_laboratory_snapshot(
     v195_policy = V195BoundedDemoPolicy()
     v195_session_state = AutonomousSessionStateStore(storage)
     curriculum_summary = HistoricalResearchCurriculum(storage).inspect_available_curriculum()
+    rc3_risk_policy = ResearchRiskPolicyV3()
+    rc3_lifecycle_policy = ResearchLifecyclePolicy()
+    rc3_nvidia_policy = NvidiaBudgetPolicyRc3()
+    rc3_exposure_summary = DataExposureLedger(storage).summarize()
+    rc3_memory_spec = build_rc3_memory_schema_specification()
+    rc3_research_intelligence = {
+        "policy_version": RESEARCH_RISK_POLICY_V3,
+        "research_laboratory": {
+            "engine_b_workload_state": (
+                "CHECKPOINT_UNAVAILABLE"
+                if eb_cp_meta["degraded"]
+                else (eb_cp.get("workload_state") or eb_control.get("workload_state", "IDLE"))
+            ),
+            "research_phase": eb_control.get("research_phase", "EVIDENCE_COLLECTION"),
+            "pause_category": eb_cp.get("pause_category") or eb_control.get("pause_category", "none"),
+            "pause_reason": eb_control.get("pause_reason"),
+            "active_job_category": eb_control.get("active_job_category"),
+            "active_task_id": eb_control.get("active_task_id"),
+            "session_experiment_ceiling": 5,
+            "supported_instruments": list(SUPPORTED_RC3_INSTRUMENTS),
+            "supported_timeframes": list(SUPPORTED_RC3_TIMEFRAMES),
+            "diversified_strategy_primitives": sorted(RC3_PRIMITIVE_REGISTRY.keys()),
+        },
+        "risk_intelligence": {
+            "policy_version": rc3_risk_policy.policy_version,
+            "legacy_policy_preserved": "ma20-60-protected-v2",
+            "separated_measurements": [
+                "initial_planned_risk_usd",
+                "remaining_entry_relative_risk_usd",
+                "current_mark_to_stop_exposure_usd",
+                "unrealized_profit_giveback_usd",
+                "aggregate_entry_admission_risk_usd",
+            ],
+            "max_risk_per_trade_pct": rc3_risk_policy.max_risk_per_trade_pct,
+            "max_aggregate_entry_risk_pct": rc3_risk_policy.max_aggregate_entry_risk_pct,
+            "daily_loss_limit_pct": rc3_risk_policy.daily_loss_limit_pct,
+            "weekly_loss_limit_pct": rc3_risk_policy.weekly_loss_limit_pct,
+            "max_drawdown_halt_pct": rc3_risk_policy.max_drawdown_halt_pct,
+            "cooldown_policy": {
+                "consecutive_loss_trigger": rc3_lifecycle_policy.consecutive_loss_trigger,
+                "cooldown_duration_seconds": rc3_lifecycle_policy.cooldown_duration_seconds,
+                "simulated_time_enforced": True,
+                "calendar_convention": rc3_lifecycle_policy.calendar_convention,
+            },
+            "explicit_rejection_codes": [
+                "NO_TRADE_INSUFFICIENT_RISK_BUDGET",
+                "NO_TRADE_MINIMUM_VOLUME",
+                "NO_TRADE_INSUFFICIENT_MARGIN",
+                "NO_TRADE_INVALID_CONTRACT",
+                "NO_TRADE_UNKNOWN_COSTS",
+                "NO_TRADE_INVALID_STOP",
+                "NO_TRADE_AGGREGATE_RISK_LIMIT",
+            ],
+        },
+        "ai_research_intelligence": {
+            "inference_mode_default": "local_deterministic_or_mock_offline",
+            "external_inference_active": False,
+            "nvidia_budget_policy": rc3_nvidia_policy.model_dump(),
+            "proposal_firewall_active": True,
+            "arbitrary_code_execution_blocked": True,
+            "agent_roles": [
+                "market_analyst",
+                "strategy_researcher",
+                "risk_analyst",
+                "backtest_reviewer",
+                "research_coordinator",
+            ],
+        },
+        "strategy_comparison_and_exposure": {
+            "qualification_thresholds": FROZEN_RC3_QUALIFICATION_THRESHOLDS,
+            "cost_stress_modes": ["ANALYTICAL_COST_SENSITIVITY", "EXECUTION_AWARE_COST_STRESS"],
+            "production_strategy_status": strategy_eligibility["eligibility_status"],
+            "data_exposure": rc3_exposure_summary,
+        },
+        "research_memory_v3": {
+            "schema_version": rc3_memory_spec["schema_version"],
+            "categories": rc3_memory_spec["memory_categories"],
+            "loss_attribution_categories": rc3_memory_spec["loss_attribution_categories"],
+            "production_baseline_preserved": rc3_memory_spec["production_baseline_preserved"],
+            "proposed_admissions_distinct_from_production": True,
+            "learning_terminology": rc3_memory_spec["learning_terminology"],
+        },
+    }
 
     # Exact Section 16 Release Acceptance Matrix (honestly separating offline/live/empirical states!)
     release_acceptance_matrix = [
@@ -836,7 +930,7 @@ def build_v18_laboratory_snapshot(
     ]
 
     return {
-        "version": "2.0.0-rc2",
+        "version": "2.0.0-rc3",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
@@ -951,6 +1045,8 @@ def build_v18_laboratory_snapshot(
                 if eb_cp_meta["degraded"]
                 else (eb_cp.get("workload_state") or eb_control.get("workload_state", "IDLE"))
             ),
+            "research_phase": eb_control.get("research_phase", "EVIDENCE_COLLECTION"),
+            "pause_category": eb_cp.get("pause_category") or eb_control.get("pause_category", "none"),
             "checkpoint_availability": eb_cp_meta,
             "paused": bool(eb_control.get("paused", False)),
             "pause_reason": eb_control.get("pause_reason"),
@@ -979,5 +1075,6 @@ def build_v18_laboratory_snapshot(
             "recent_decisions": (v195_session_state.load().get("recent_decisions") or [])[-10:],
         },
         "release_acceptance_matrix": release_acceptance_matrix,
+        "rc3_research_intelligence": rc3_research_intelligence,
         "phase18_readiness": readiness,
     }

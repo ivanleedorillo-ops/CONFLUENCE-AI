@@ -44,7 +44,13 @@ from engine.execution.engine_a_supervisor import (
     PassiveRecoveryTracker,
     compute_engine_a_lifecycle_snapshot,
 )
-from engine.execution.engine_b_runtime import EngineBControlStore, EngineBWorkloadState
+from engine.execution.engine_b_runtime import (
+    EngineBControlStore,
+    EngineBPauseCategory,
+    EngineBWorkloadState,
+    ResearchJobCategory,
+    ResearchOrchestrationPhase,
+)
 from engine.execution.grants import DemoSessionGrantStore
 from engine.execution.intervention import BrokerPositionState, PositionOwnershipRegistry
 from engine.execution.isolation import EngineBStorageGuard
@@ -650,11 +656,23 @@ def run_engine_b_process(
             workload_state = EngineBWorkloadState.IDLE
 
             # Pause Engine B cleanly under operator pause OR excessive local 16 GB hardware pressure
+            pause_category = EngineBPauseCategory.NONE
             if ctrl.get("paused") or res_health.get("pause_engine_b_recommended"):
-                pause_why = ctrl.get("pause_reason") or "; ".join(res_health.get("engine_b_pause_reasons") or ["resource_pressure"])
+                if ctrl.get("paused"):
+                    pause_why = str(ctrl.get("pause_reason") or "operator_paused")
+                    pause_category = EngineBPauseCategory(
+                        ctrl.get("pause_category") or EngineBPauseCategory.OPERATOR_PAUSE.value
+                    )
+                else:
+                    pause_why = "; ".join(res_health.get("engine_b_pause_reasons") or ["resource_pressure"])
+                    pause_category = EngineBPauseCategory.RESOURCE_PAUSE
                 workload_state = EngineBWorkloadState.PAUSED
                 activity = f"paused:{pause_why}"
-                control_store.set_state(EngineBWorkloadState.PAUSED, summary=pause_why)
+                control_store.set_state(
+                    EngineBWorkloadState.PAUSED,
+                    summary=pause_why,
+                    pause_category=pause_category,
+                )
             else:
                 control_store.set_state(EngineBWorkloadState.IDLE, summary="monitoring_research_queues")
 
@@ -667,20 +685,95 @@ def run_engine_b_process(
                             j for j in queue
                             if j.status == "queued" and j.requested_provider == "local_deterministic"
                         ]
+                        cancel_target = ctrl.get("cancel_requested_job_id")
+                        if cancel_target and any(j.job_id == cancel_target for j in local_queued):
+                            try:
+                                worker.cancel_job(cancel_target)
+                            except Exception:
+                                pass
+                            control_store.clear_cancel()
+                            local_queued = [j for j in local_queued if j.job_id != cancel_target]
+
                         if local_queued:
                             job_id = local_queued[0].job_id
-                            activity = f"running_historical_research:{job_id}"
-                            workload_state = EngineBWorkloadState.BACKTESTING
-                            control_store.set_state(EngineBWorkloadState.QUEUED, task_id=job_id, summary="job_dequeued")
-                            control_store.set_state(EngineBWorkloadState.PREPARING_DATA, task_id=job_id, summary="loading_validated_archive")
-                            control_store.set_state(EngineBWorkloadState.BACKTESTING, task_id=job_id, summary=activity)
-                            coord.heartbeat(engine="engine_b", activity_label=activity, extra={"pid": os.getpid(), "workload_state": workload_state.value})
-                            tick_res = worker.process_one(enforce_min_interval=False)
-                            if tick_res.get("processed"):
-                                research_jobs_processed += 1
-                                control_store.set_state(EngineBWorkloadState.CHECKPOINTING, task_id=job_id, summary="persisting_research_results")
-                                control_store.set_state(EngineBWorkloadState.COMPLETED, task_id=job_id, summary="local_deterministic_job_completed")
-                                workload_state = EngineBWorkloadState.COMPLETED
+                            # V2.0.0-rc3 Phase G.12.3 fix: check session cap BEFORE flashing BACKTESTING!
+                            if w_state.session_completed_count >= w_state.max_experiments_per_session:
+                                pause_why = (
+                                    f"session_cap_reached:{w_state.session_completed_count}/"
+                                    f"{w_state.max_experiments_per_session}"
+                                )
+                                pause_category = EngineBPauseCategory.SESSION_CAP_PAUSE
+                                workload_state = EngineBWorkloadState.PAUSED
+                                activity = f"paused:{pause_why}"
+                                control_store.set_state(
+                                    EngineBWorkloadState.PAUSED,
+                                    task_id=job_id,
+                                    summary=pause_why,
+                                    pause_category=pause_category,
+                                )
+                            else:
+                                activity = f"running_historical_research:{job_id}"
+                                workload_state = EngineBWorkloadState.BACKTESTING
+                                control_store.set_state(
+                                    EngineBWorkloadState.QUEUED,
+                                    task_id=job_id,
+                                    summary="job_dequeued",
+                                    job_category=ResearchJobCategory.DETERMINISTIC_BACKTESTING,
+                                )
+                                control_store.set_state(
+                                    EngineBWorkloadState.PREPARING_DATA,
+                                    task_id=job_id,
+                                    summary="loading_validated_archive",
+                                    research_phase=ResearchOrchestrationPhase.TRAINING_EVALUATION,
+                                )
+                                control_store.set_state(
+                                    EngineBWorkloadState.BACKTESTING,
+                                    task_id=job_id,
+                                    summary=activity,
+                                    research_phase=ResearchOrchestrationPhase.TRAINING_EVALUATION,
+                                )
+                                coord.heartbeat(
+                                    engine="engine_b",
+                                    activity_label=activity,
+                                    extra={"pid": os.getpid(), "workload_state": workload_state.value},
+                                )
+                                tick_res = worker.process_one(enforce_min_interval=False)
+                                if tick_res.get("processed"):
+                                    research_jobs_processed += 1
+                                    control_store.set_state(
+                                        EngineBWorkloadState.CHECKPOINTING,
+                                        task_id=job_id,
+                                        summary="persisting_research_results",
+                                        research_phase=ResearchOrchestrationPhase.RESEARCH_REVIEW,
+                                    )
+                                    control_store.set_state(
+                                        EngineBWorkloadState.COMPLETED,
+                                        task_id=job_id,
+                                        summary="local_deterministic_job_completed",
+                                        research_phase=ResearchOrchestrationPhase.COMPLETED,
+                                    )
+                                    workload_state = EngineBWorkloadState.COMPLETED
+                                else:
+                                    # V2.0.0-rc3 Phase G.12.3 fix: NEVER stay stuck in BACKTESTING when deferred!
+                                    defer_reason = str(tick_res.get("reason") or "job_deferred")
+                                    if "session experiment limit" in defer_reason.lower() or "paused" in defer_reason.lower():
+                                        pause_category = EngineBPauseCategory.SESSION_CAP_PAUSE
+                                        workload_state = EngineBWorkloadState.PAUSED
+                                        activity = f"paused:{defer_reason}"
+                                        control_store.set_state(
+                                            EngineBWorkloadState.PAUSED,
+                                            task_id=job_id,
+                                            summary=defer_reason,
+                                            pause_category=pause_category,
+                                        )
+                                    else:
+                                        workload_state = EngineBWorkloadState.IDLE
+                                        activity = f"deferred:{defer_reason}"
+                                        control_store.set_state(
+                                            EngineBWorkloadState.IDLE,
+                                            task_id=job_id,
+                                            summary=defer_reason,
+                                        )
 
                 # 2. Process newly closed TradeJournal entries with STRICT V1.9.3 memory_eligible == True guard!
                 reviewed_ids = load_reviewed()
@@ -768,6 +861,7 @@ def run_engine_b_process(
                 "isolation_role": os.environ.get("CONFLUENCE_ENGINE_ROLE", "engine_b_isolated"),
                 "execution_authority": "DENIED",
                 "workload_state": workload_state.value,
+                "pause_category": pause_category.value,
                 "resource_health": res_health,
                 "ticks_completed": ticks_completed,
                 "last_tick_utc": now_iso,
