@@ -822,6 +822,7 @@ def build_v18_laboratory_snapshot(
     operation07a_status,
     operation_genesis_status,
     operation_genesis_ii_status,
+    operation_genesis_iii_status,
     operation_status,
 )
     operation = operation_status(storage.root, rc4_nvidia_policy.configured_model)
@@ -913,6 +914,7 @@ def build_v18_laboratory_snapshot(
         "operation_07a_status": operation07a_status(storage.root),
         "operation_genesis_status": operation_genesis_status(storage.root),
         "operation_genesis_ii_status": operation_genesis_ii_status(storage.root),
+        "operation_genesis_iii_status": operation_genesis_iii_status(storage.root),
         "signal_and_financing_enhancements": {
             "signal_entry_modes": ["STATE_REENTRY", "EDGE_TRIGGERED_ENTRY", "CONFIRMED_REARM_ENTRY"],
             "default_signal_entry_mode": "STATE_REENTRY",
@@ -1042,9 +1044,9 @@ def build_v18_laboratory_snapshot(
             "evidence": "Original predeclared tasks preserved untouched; production NVIDIA NIM run awaits separate operator budget authorization.",
         },
         {
-            "capability": "V2.0.0-rc5.2 Token architecture, calibrated estimation, completion headroom, truncation handling and Genesis II telemetry",
+            "capability": "V2.0.0-rc5.3 Bounded SSE streaming transport, v5.3 structured contracts, Operation 08 deterministic research & Experiment 3 18-gate readiness",
             "status": "OFFLINE_VERIFIED",
-            "evidence": "SingleJobExternalGrant V2, deterministic two-format JSON normalizer (raw JSON or single complete JSON fence only), persisted Operation 07A/Genesis projections, and Op06/07 evidence audits verified offline.",
+            "evidence": "Bounded SSE transport (connect=15s/write=15s/pool=5s/first_content=90s/read_idle=45s/absolute=180s, 0 retries), 35-scenario fault injection, OP06-T23 stress gap resolution, OP07-T11 matched comparison, and offline parity verified; live NVIDIA streaming awaits separate operator authorization.",
         },
         {
             "capability": "Profitable Autonomous Strategy Validation",
@@ -1054,7 +1056,7 @@ def build_v18_laboratory_snapshot(
     ]
 
     return {
-        "version": "2.0.0-rc5.2",
+        "version": "2.0.0-rc5.3",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,

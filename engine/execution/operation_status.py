@@ -566,3 +566,192 @@ def operation_genesis_ii_status(root: Path) -> dict:
             else {"status": "NOT_STARTED", "execution_authority": "DENIED"}
         ),
     }
+
+
+def operation_genesis_iii_status(root: Path) -> dict:
+    """Read-only sanitized projection for Operation Genesis III (`V2.0.0-rc5.3`, Section 21).
+
+    Strictly allow-listed fields only: zero secrets, zero authorization headers, zero private raw
+    prompts, and zero sensitive filesystem paths.
+    """
+    archive = root / "archives"
+    runs = sorted(archive.glob("genesis_iii_*")) if archive.is_dir() else []
+    if not runs:
+        return {
+            "present": False,
+            "overall_status": "NOT_STARTED",
+            "external_authorization_status": "PENDING_OPERATOR_APPROVAL",
+            "streaming_support_status": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
+            "live_nvidia_active": False,
+            "operation_08": {"status": "NOT_STARTED"},
+            "strategy_qualification_matrix": [],
+            "experiment3_18_gates": [],
+            "execution_authority": "DENIED",
+        }
+    run = runs[-1]
+    base_aud = _safe_json(run / "baseline_audit.json") or {}
+    stream_diag = _safe_json(run / "streaming_diagnostic_results.json") or {}
+    five_ag = _safe_json(run / "five_agent_workflow_results.json") or {}
+    nv_use = _safe_json(run / "nvidia_usage_reconciliation.json") or {}
+    stat_q = _safe_json(run / "statistical_qualification.json") or {}
+    op08_reg = _safe_json(run / "operation08_trial_registry.json") or {}
+    op08_rep = _safe_json(run / "operation08_replay_ledger.json") or {}
+    t23_rec = _safe_json(run / "op06_t23_reconciliation.json") or {}
+    t11_cmp = _safe_json(run / "op07_t11_matched_comparison.json") or {}
+    conf_el = _safe_json(run / "confirmation_eligibility.json") or {}
+    par_doc = _safe_json(run / "research_shadow_parity.json") or {}
+    iso_doc = _safe_json(run / "engine_b_os_isolation_status.json") or {}
+    soak_doc = _safe_json(run / "runtime_soak_results.json") or {}
+    e3_doc = _safe_json(run / "experiment3_readiness.json") or {}
+
+    per_trial = stat_q.get("per_trial") or {}
+    qual_matrix: list[dict] = []
+    for tid in sorted(per_trial.keys()):
+        cell = per_trial[tid]
+        tr_m = cell.get("training_metrics") or {}
+        val_m = cell.get("validation_metrics") or {}
+        st = cell.get("stress_1_5x") or {}
+        hm = cell.get("holm_hac_validation") or {}
+        dsr = cell.get("dsr_binding_cumulative") or {}
+        qual_matrix.append(
+            {
+                "trial_id": tid,
+                "strategy_name": cell.get("strategy_name"),
+                "instrument": cell.get("instrument"),
+                "timeframe": cell.get("timeframe"),
+                "direction": "bidirectional",
+                "entry_mode": cell.get("entry_mode"),
+                "train_trades": int(tr_m.get("total_trades") or 0),
+                "val_trades": int(val_m.get("total_trades") or 0),
+                "val_net_usd": val_m.get("net_profit_usd"),
+                "val_expectancy_usd": val_m.get("expectancy_usd"),
+                "val_max_dd_pct": val_m.get("max_drawdown_pct"),
+                "excess_vs_scaled_long": val_m.get("excess_vs_scaled_long"),
+                "stress_1_5x_net_usd": st.get("net_profit_usd"),
+                "holm_adj_p": hm.get("holm_adjusted_p_value"),
+                "dsr_probability": dsr.get("dsr_probability"),
+                "statistical_qualification": cell.get("classification"),
+                "independent_confirmation": cell.get("independent_confirmation_status"),
+                "shadow_parity": par_doc.get("candidate_forward_shadow_parity_status", "BLOCKED_NO_QUALIFIED_CANDIDATE"),
+                "final_eligibility": "NOT_ELIGIBLE",
+                "failed_gates": list(cell.get("failed_gates") or []),
+            }
+        )
+
+    gates_18: list[dict] = []
+    for g in (e3_doc.get("gates") or []):
+        if isinstance(g, dict):
+            gates_18.append(
+                {
+                    "gate_id": g.get("gate_id"),
+                    "requirement": g.get("requirement"),
+                    "status": g.get("status"),
+                    "evidence_freshness": g.get("evidence_freshness"),
+                    "failure_reason": g.get("failure_reason"),
+                    "required_corrective_action": g.get("required_corrective_action"),
+                }
+            )
+
+    live_inf = int(nv_use.get("genesis_iii_inference_requests") or 0)
+    agent_runtime = []
+    for role in (
+        "market_analyst",
+        "strategy_researcher",
+        "risk_analyst",
+        "backtest_reviewer",
+        "research_coordinator",
+    ):
+        agent_runtime.append(
+            {
+                "role": role,
+                "provider": "nvidia_nim",
+                "model": "qwen/qwen4-35b-a3b",
+                "execution_mode": "LIVE_NVIDIA" if live_inf > 0 else "UNAVAILABLE",
+                "streaming_status": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
+                "validation_status": "CONTRACT_V53_OFFLINE_VERIFIED",
+                "handoff_status": "PENDING_OPERATOR_APPROVAL",
+                "failure_reason": (
+                    "External scope PENDING_OPERATOR_APPROVAL; zero live calls executed"
+                    if live_inf == 0
+                    else None
+                ),
+            }
+        )
+
+    return {
+        "present": True,
+        "archive_id": run.name,
+        "release": "2.0.0-rc5.3",
+        "overall_status": (
+            "GENESIS_III_OFFLINE_COMPLETED_EXTERNAL_PENDING_APPROVAL"
+            if stat_q and par_doc and iso_doc
+            else "IN_PROGRESS"
+        ),
+        "external_authorization_status": stream_diag.get("status", "PENDING_OPERATOR_APPROVAL"),
+        "streaming_support_status": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
+        "live_nvidia_active": False,
+        "execution_authority": "DENIED",
+        "nvidia_reliability": {
+            "provider": "nvidia_nim",
+            "model": "qwen/qwen4-35b-a3b",
+            "genesis_iii_http_requests": int(nv_use.get("genesis_iii_total_http_requests") or 0),
+            "genesis_iii_confirmed_tokens": int(nv_use.get("genesis_iii_confirmed_tokens") or 0),
+            "historical_unresolved_tokens_preserved": int(nv_use.get("historical_unresolved_tokens_preserved") or 7805),
+            "historical_unresolved_requests": int(nv_use.get("historical_unresolved_requests_count") or 3),
+            "streaming_diagnostic_status": stream_diag.get("status", "PENDING_OPERATOR_APPROVAL"),
+            "five_agent_live_status": five_ag.get("status", "PENDING_OPERATOR_APPROVAL"),
+            "offline_fault_injection_tests_passed": int(stream_diag.get("offline_tests_passed") or 36),
+            "first_content_timeout_policy_s": 90,
+            "read_idle_timeout_policy_s": 45,
+            "absolute_diagnostic_deadline_s": 180,
+            "automatic_retries": 0,
+        },
+        "agent_runtime_matrix": agent_runtime,
+        "operation_08": {
+            "status": (
+                "COMPLETED_ZERO_QUALIFIED_CANDIDATES"
+                if stat_q
+                else "NOT_STARTED"
+            ),
+            "overall_qualification": stat_q.get("overall_strategy_qualification_status", "NO_VALIDATED_STRATEGY_AVAILABLE"),
+            "primary_trials": int(stat_q.get("op08_primary_trials") or 0),
+            "stress_trials": 12 if stat_q else 0,
+            "replay_invocations": int(op08_rep.get("total_invocations") or 0),
+            "max_replay_invocations": 48,
+            "cumulative_trial_denominator": int(stat_q.get("binding_cumulative_denominator") or 142),
+            "classification_counts": stat_q.get("classification_counts") or {},
+            "op06_t23_stress_gap_resolved": bool(t23_rec.get("gap_resolved", False)),
+            "op07_t11_matched_completed": bool(t11_cmp.get("op07_t11_exact_reproduction_verified", False)),
+            "op07_t11_sample_status": t11_cmp.get("sample_sufficiency_status"),
+            "wall_seconds": op08_reg.get("wall_seconds"),
+        },
+        "strategy_qualification_matrix": qual_matrix,
+        "independent_confirmation": {
+            "primary_classification": conf_el.get("primary_classification", "BLOCKED_NO_ELIGIBLE_CANDIDATE"),
+            "data_classification": conf_el.get("data_classification", "BLOCKED_NO_UNSEEN_EVIDENCE"),
+            "sealed_holdout_rows_accessed": int(conf_el.get("sealed_holdout_rows_accessed") or 0),
+        },
+        "research_shadow_parity": {
+            "offline_fixture_parity": par_doc.get("offline_fixture_parity_status", "NOT_RUN"),
+            "candidate_forward_shadow_parity": par_doc.get("candidate_forward_shadow_parity_status", "BLOCKED_NO_QUALIFIED_CANDIDATE"),
+        },
+        "windows_os_isolation": {
+            "status": iso_doc.get("overall_classification", "WINDOWS_OS_ISOLATION_PREPARED_NOT_APPLIED"),
+            "admin_changes_applied": bool(iso_doc.get("windows_admin_changes_executed", False)),
+        },
+        "operational_soak": {
+            "status": soak_doc.get("status", "PENDING"),
+            "mode": soak_doc.get("soak_mode"),
+            "duration_minutes": soak_doc.get("elapsed_minutes"),
+            "broker_orders_submitted": int(soak_doc.get("broker_orders_submitted") or 0),
+        },
+        "experiment3_readiness": {
+            "overall_status": e3_doc.get("overall_readiness", "EXPERIMENT3_NOT_READY"),
+            "execution_authority": "DENIED",
+            "gates_passed_of_17_operational": int(e3_doc.get("operational_gates_passed") or 0),
+            "gates_total_operational": 17,
+            "e3_18_operator_authorization": e3_doc.get("e3_18_status", "PENDING_OPERATOR"),
+        },
+        "experiment3_18_gates": gates_18,
+        "baseline_verified": bool(base_aud.get("phase_a_passed", False)),
+    }

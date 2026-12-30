@@ -380,9 +380,131 @@ function OperationEvidence({ data }: { data: NonNullable<V19StatusPayload['rc4_l
     const op7a = data.operation_07a_status;
     const gen = data.operation_genesis_status;
     const gen2 = data.operation_genesis_ii_status;
+    const gen3 = data.operation_genesis_iii_status;
     const daily = data.budget_ledger_v2;
     return (
         <div className="space-y-3 text-sm break-words">
+            {gen3?.present && (
+                <div className="cf-card-soft p-4 space-y-3 text-xs border" style={{ borderColor: 'var(--border-subtle)' }}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-bold text-sm" style={{ color: 'var(--text-primary)' }}>
+                            Operation Genesis III · {gen3.release ?? '2.0.0-rc5.3'} · {gen3.overall_status}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <StatusBadge
+                                label={gen3.live_nvidia_active ? 'LIVE_NVIDIA' : 'UNAVAILABLE (External Pending Approval)'}
+                                tone={gen3.live_nvidia_active ? 'success' : 'neutral'}
+                                compact
+                            />
+                            <StatusBadge label={`Execution: ${gen3.execution_authority}`} tone="error" compact />
+                        </div>
+                    </div>
+
+                    {gen3.nvidia_reliability && (
+                        <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+                            <MetricCard
+                                label="Streaming Transport"
+                                value={gen3.streaming_support_status.replaceAll('_', ' ')}
+                                sublabel={`First-content ${gen3.nvidia_reliability.first_content_timeout_policy_s}s · Idle ${gen3.nvidia_reliability.read_idle_timeout_policy_s}s · Abs ${gen3.nvidia_reliability.absolute_diagnostic_deadline_s}s · 0 retries`}
+                                tone="info"
+                            />
+                            <MetricCard
+                                label="Genesis III Live Calls"
+                                value={`${gen3.nvidia_reliability.genesis_iii_http_requests} HTTP / ${gen3.nvidia_reliability.genesis_iii_confirmed_tokens} tok`}
+                                sublabel={`Status: ${gen3.external_authorization_status} · ${gen3.nvidia_reliability.offline_fault_injection_tests_passed} offline tests passed`}
+                                tone="neutral"
+                            />
+                            <MetricCard
+                                label="Historical Unresolved"
+                                value={`${gen3.nvidia_reliability.historical_unresolved_tokens_preserved.toLocaleString()} tok`}
+                                sublabel={`${gen3.nvidia_reliability.historical_unresolved_requests} archived requests preserved intact`}
+                                tone="warning"
+                            />
+                            <MetricCard
+                                label="Operation 08 Deterministic"
+                                value={gen3.operation_08?.overall_qualification ?? 'NO_VALIDATED_STRATEGY_AVAILABLE'}
+                                sublabel={`${gen3.operation_08?.primary_trials ?? 0} primary · ${gen3.operation_08?.stress_trials ?? 0} stress · ${gen3.operation_08?.replay_invocations ?? 0}/${gen3.operation_08?.max_replay_invocations ?? 48} replays · N=${gen3.operation_08?.cumulative_trial_denominator ?? 142}`}
+                                tone="brand"
+                            />
+                        </div>
+                    )}
+
+                    <div style={{ color: 'var(--text-secondary)' }}>
+                        OP06-T23 Stress Gap: <strong>{gen3.operation_08?.op06_t23_stress_gap_resolved ? 'RESOLVED' : 'UNRESOLVED'}</strong> · OP07-T11 Matched: <strong>{gen3.operation_08?.op07_t11_sample_status ?? 'PENDING'}</strong> · Confirmation: <strong>{gen3.independent_confirmation?.primary_classification ?? 'BLOCKED'}</strong> (0 holdout rows) · Parity: <strong>Offline {gen3.research_shadow_parity?.offline_fixture_parity ?? '—'} / Candidate {gen3.research_shadow_parity?.candidate_forward_shadow_parity ?? '—'}</strong> · OS Isolation: <strong>{gen3.windows_os_isolation?.status ?? '—'}</strong>
+                    </div>
+
+                    {gen3.strategy_qualification_matrix && gen3.strategy_qualification_matrix.length > 0 && (
+                        <div className="space-y-1.5">
+                            <div className="font-semibold uppercase tracking-wider text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                Strategy Qualification Center (Operation 08 — Previously Exposed Pre-Seal Partitions)
+                            </div>
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-left font-mono text-[11px]">
+                                    <thead>
+                                        <tr style={{ color: 'var(--text-muted)' }}>
+                                            <th className="pr-2 py-1">Trial</th>
+                                            <th className="pr-2 py-1">Strategy / Scope</th>
+                                            <th className="pr-2 py-1">Tr/Val N</th>
+                                            <th className="pr-2 py-1">Val Net / Exp</th>
+                                            <th className="pr-2 py-1">1.5x Stress</th>
+                                            <th className="pr-2 py-1">Max DD</th>
+                                            <th className="pr-2 py-1">Holm p / DSR</th>
+                                            <th className="pr-2 py-1">Classification</th>
+                                            <th className="py-1">Block Reason</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {gen3.strategy_qualification_matrix.map((row) => (
+                                            <tr key={row.trial_id} className="border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                                                <td className="pr-2 py-1 font-semibold">{row.trial_id}</td>
+                                                <td className="pr-2 py-1">{row.instrument} {row.timeframe} · {row.strategy_name} ({row.entry_mode})</td>
+                                                <td className="pr-2 py-1">{row.train_trades}/{row.val_trades}</td>
+                                                <td className="pr-2 py-1">
+                                                    {row.val_net_usd != null ? `$${row.val_net_usd.toFixed(2)}` : '—'} / {row.val_expectancy_usd != null ? `$${row.val_expectancy_usd.toFixed(2)}` : '—'}
+                                                </td>
+                                                <td className="pr-2 py-1">{row.stress_1_5x_net_usd != null ? `$${row.stress_1_5x_net_usd.toFixed(2)}` : '—'}</td>
+                                                <td className="pr-2 py-1">{row.val_max_dd_pct != null ? `${row.val_max_dd_pct.toFixed(2)}%` : '—'}</td>
+                                                <td className="pr-2 py-1">
+                                                    {row.holm_adj_p != null ? row.holm_adj_p.toFixed(4) : 'N/A'} / {row.dsr_probability != null ? row.dsr_probability.toFixed(3) : 'N/A'}
+                                                </td>
+                                                <td className="pr-2 py-1 font-semibold">{row.statistical_qualification}</td>
+                                                <td className="py-1">{row.failed_gates.join(', ') || 'None'}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+
+                    {gen3.experiment3_18_gates && gen3.experiment3_18_gates.length > 0 && (
+                        <TechnicalDetails summary={`Read-Only Experiment 3 Readiness Checklist (${gen3.experiment3_readiness?.gates_passed_of_17_operational ?? 0}/17 Operational Gates Passed · E3-18 ${gen3.experiment3_readiness?.e3_18_operator_authorization ?? 'PENDING_OPERATOR'} · Execution DENIED)`}>
+                            <div className="overflow-x-auto pt-1">
+                                <table className="w-full text-left font-mono text-[11px]">
+                                    <thead>
+                                        <tr style={{ color: 'var(--text-muted)' }}>
+                                            <th className="pr-2 py-1">Gate</th>
+                                            <th className="pr-2 py-1">Requirement</th>
+                                            <th className="pr-2 py-1">Status</th>
+                                            <th className="py-1">Detail / Action</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {gen3.experiment3_18_gates.map((g) => (
+                                            <tr key={g.gate_id} className="border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                                                <td className="pr-2 py-1 font-semibold">{g.gate_id}</td>
+                                                <td className="pr-2 py-1">{g.requirement}</td>
+                                                <td className="pr-2 py-1 font-semibold">{g.status}</td>
+                                                <td className="py-1">{g.failure_reason ?? g.required_corrective_action ?? 'Verified'}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </TechnicalDetails>
+                    )}
+                </div>
+            )}
             <p>{op.source} · {op.timestamp ?? 'No timestamp'}</p>
             {op.primary_completed !== undefined && (
                 <>

@@ -947,6 +947,112 @@ export interface V19StatusPayload {
             windows_isolation?: Record<string, unknown>;
             experiment3_readiness?: Record<string, unknown>;
         };
+        operation_genesis_iii_status?: {
+            present: boolean;
+            archive_id?: string;
+            release?: string;
+            overall_status: string;
+            external_authorization_status: string;
+            streaming_support_status: string;
+            live_nvidia_active: boolean;
+            execution_authority: string;
+            nvidia_reliability?: {
+                provider: string;
+                model: string;
+                genesis_iii_http_requests: number;
+                genesis_iii_confirmed_tokens: number;
+                historical_unresolved_tokens_preserved: number;
+                historical_unresolved_requests: number;
+                streaming_diagnostic_status: string;
+                five_agent_live_status: string;
+                offline_fault_injection_tests_passed: number;
+                first_content_timeout_policy_s: number;
+                read_idle_timeout_policy_s: number;
+                absolute_diagnostic_deadline_s: number;
+                automatic_retries: number;
+            };
+            agent_runtime_matrix?: Array<{
+                role: string;
+                provider: string;
+                model: string;
+                execution_mode: 'LOCAL_DETERMINISTIC' | 'MOCK' | 'LIVE_NVIDIA' | 'UNAVAILABLE' | 'DEGRADED';
+                streaming_status: string;
+                validation_status: string;
+                handoff_status: string;
+                failure_reason: string | null;
+            }>;
+            operation_08?: {
+                status: string;
+                overall_qualification?: string;
+                primary_trials?: number;
+                stress_trials?: number;
+                replay_invocations?: number;
+                max_replay_invocations?: number;
+                cumulative_trial_denominator?: number;
+                classification_counts?: Record<string, number>;
+                op06_t23_stress_gap_resolved?: boolean;
+                op07_t11_matched_completed?: boolean;
+                op07_t11_sample_status?: string | null;
+                wall_seconds?: number | null;
+            };
+            strategy_qualification_matrix?: Array<{
+                trial_id: string;
+                strategy_name: string;
+                instrument: string;
+                timeframe: string;
+                direction: string;
+                entry_mode: string;
+                train_trades: number;
+                val_trades: number;
+                val_net_usd: number | null;
+                val_expectancy_usd: number | null;
+                val_max_dd_pct: number | null;
+                excess_vs_scaled_long: number | null;
+                stress_1_5x_net_usd: number | null;
+                holm_adj_p: number | null;
+                dsr_probability: number | null;
+                statistical_qualification: string;
+                independent_confirmation: string;
+                shadow_parity: string;
+                final_eligibility: string;
+                failed_gates: string[];
+            }>;
+            independent_confirmation?: {
+                primary_classification: string;
+                data_classification: string;
+                sealed_holdout_rows_accessed: number;
+            };
+            research_shadow_parity?: {
+                offline_fixture_parity: string;
+                candidate_forward_shadow_parity: string;
+            };
+            windows_os_isolation?: {
+                status: string;
+                admin_changes_applied: boolean;
+            };
+            operational_soak?: {
+                status: string;
+                mode?: string | null;
+                duration_minutes?: number | null;
+                broker_orders_submitted: number;
+            };
+            experiment3_readiness?: {
+                overall_status: string;
+                execution_authority: string;
+                gates_passed_of_17_operational: number;
+                gates_total_operational: number;
+                e3_18_operator_authorization: string;
+            };
+            experiment3_18_gates?: Array<{
+                gate_id: string;
+                requirement: string;
+                status: 'PASS' | 'FAIL' | 'BLOCKED' | 'PENDING_OPERATOR' | 'NOT_TESTED' | 'EXPIRED';
+                evidence_freshness?: string | null;
+                failure_reason?: string | null;
+                required_corrective_action?: string | null;
+            }>;
+            baseline_verified?: boolean;
+        };
         signal_and_financing_enhancements: {
             signal_entry_modes: string[];
             default_signal_entry_mode: string;

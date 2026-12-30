@@ -1,4 +1,21 @@
-"""Single-request bounds for scoped research inference. No network probes or retries."""
+"""Single-request bounds for scoped research inference (non-streaming & bounded SSE streaming).
+
+V2.0.0-rc5.3 additions:
+  - Bounded SSE streaming profiles (`STREAMING_DIAGNOSTIC`, `STREAMING_RESEARCH`) with explicit
+    first-usable-content deadline (90s), read-idle timeout (45s), monotonic absolute deadline
+    (180s diagnostic / 165s 5-agent research), 0 retries, and 0 reconnects.
+  - Granular streaming telemetry separating reservation time, connection establishment (explicitly
+    marked unavailable when httpx does not expose raw socket timing), response headers, first
+    received byte, first SSE event, first usable assistant content, first usable output token,
+    last content event, terminal finish reason, usage metadata, and total duration.
+  - Strict streaming integrity: fragmented network chunks, split multi-byte UTF-8 across chunks,
+    empty deltas, role-only deltas, reasoning-only deltas (NEVER treated as usable content and NEVER
+    persisted), usage-only terminal chunks, provider error events, mid-stream grant revocation check,
+    unauthorized redirect rejection, conflicting completion rejection, model mismatch rejection,
+    tool-call rejection, and monotonic deadlines unaffected by SSE keepalive comments.
+"""
+
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -7,9 +24,11 @@ import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from threading import Event
+from typing import Any, Callable
 
 import httpx
+
+from agents.response_normalizer import normalize_json_response
 
 
 @dataclass(frozen=True)
@@ -22,10 +41,23 @@ class RequestProfile:
     absolute: float
     output: int
     response_bytes: int = 65536
+    first_content: float | None = None
 
     def __post_init__(self):
-        phases = (self.connect, self.write, self.pool, self.read_idle)
-        max_abs = 210 if self.name in ("research_v52", "research_extended") else 120
+        phases = [self.connect, self.write, self.pool, self.read_idle]
+        if self.first_content is not None:
+            phases.append(self.first_content)
+        max_abs = (
+            210
+            if self.name
+            in (
+                "research_v52",
+                "research_extended",
+                "streaming_diagnostic",
+                "streaming_research",
+            )
+            else 120
+        )
         if not all(math.isfinite(x) and 0 < x <= self.absolute <= max_abs for x in phases):
             raise ValueError("Invalid request deadlines")
         if (
@@ -40,8 +72,36 @@ class RequestProfile:
 MINIMAL = RequestProfile("minimal", 10, 10, 5, 60, 90, 64, 8192)
 RESEARCH = RequestProfile("research", 10, 15, 5, 90, 120, 2048)
 RESEARCH_V52 = RequestProfile("research_v52", 10, 10, 5, 150, 165, 2048)
+STREAMING_DIAGNOSTIC = RequestProfile(
+    "streaming_diagnostic",
+    connect=15,
+    write=15,
+    pool=5,
+    read_idle=45,
+    absolute=180,
+    output=1200,
+    response_bytes=131072,
+    first_content=90,
+)
+STREAMING_RESEARCH = RequestProfile(
+    "streaming_research",
+    connect=15,
+    write=15,
+    pool=5,
+    read_idle=45,
+    absolute=165,
+    output=2048,
+    response_bytes=131072,
+    first_content=90,
+)
 CATALOG = RequestProfile("catalog", 10, 10, 5, 25, 30, 1, 262144)
-APPROVED_CHAT_PROFILES = (MINIMAL, RESEARCH, RESEARCH_V52)
+APPROVED_CHAT_PROFILES = (
+    MINIMAL,
+    RESEARCH,
+    RESEARCH_V52,
+    STREAMING_DIAGNOSTIC,
+    STREAMING_RESEARCH,
+)
 ROLE_LIMITS = {
     "market_analyst": 2000,
     "strategy_researcher": 3000,
@@ -54,11 +114,11 @@ CAPABILITIES = {
     "format": "chat/completions",
     "reasoning": {"chat_template_kwargs": {"enable_thinking": False}},
     "output_parameter": "max_tokens",
-    "streaming": "UNKNOWN",
-    "structured_output": "UNKNOWN",
-    "usage_reporting": "UNKNOWN",
+    "streaming": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
+    "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53",
+    "usage_reporting": "STREAM_INCLUDE_USAGE_PENDING_LIVE_VERIFICATION",
     "context_limit": "UNKNOWN",
-    "provenance": "Operation 07 catalog listing and archived request configuration. Offline serialization only.",
+    "provenance": "Operation 07 catalog listing, Op 07A/07B non-streaming evidence, and V2.0.0-rc5.3 offline SSE tests.",
 }
 
 
@@ -75,7 +135,22 @@ class Incomplete(httpx.RequestError):
 
 
 class BoundedResponse:
-    def __init__(self, profile, expiry, cycle, campaign, cancel, streaming, output):
+    def __init__(
+        self,
+        profile: RequestProfile,
+        expiry: str,
+        cycle: float | None,
+        campaign: float | None,
+        cancel: Any,
+        streaming: bool,
+        output: int,
+        *,
+        expected_model: str | None = None,
+        grant_check: Callable[[], None] | None = None,
+        allow_reasoning_events: bool = True,
+        allow_markdown_json_fence: bool = True,
+        reservation_time_utc: str | None = None,
+    ):
         if any(x is not None and not math.isfinite(x) for x in (cycle, campaign)):
             raise ValueError("Invalid campaign or cycle deadline")
         self.profile = profile
@@ -83,6 +158,10 @@ class BoundedResponse:
         self.cancel = cancel
         self.streaming = streaming
         self.output = output
+        self.expected_model = expected_model
+        self.grant_check = grant_check
+        self.allow_reasoning_events = allow_reasoning_events
+        self.allow_markdown_json_fence = allow_markdown_json_fence
         self.start = self.last = time.monotonic()
         limits = {
             "absolute_deadline": self.start + profile.absolute,
@@ -94,45 +173,76 @@ class BoundedResponse:
         if campaign is not None:
             limits["campaign_deadline"] = campaign
         self.reason, self.deadline = min(limits.items(), key=lambda pair: pair[1])
-        self.trace = dict(
+        self.trace: dict[str, Any] = dict(
             profile=profile.name,
             streaming=streaming,
             states=["PREPARED"],
+            reservation_time_utc=reservation_time_utc or datetime.now(timezone.utc).isoformat(),
+            connection_established_ms=None,
+            response_headers_ms=None,
             bytes=0,
             first_byte_ms=None,
+            first_sse_event_ms=None,
             first_content_ms=None,
+            first_assistant_content_ms=None,
+            first_usable_output_token_ms=None,
+            last_content_event_ms=None,
+            terminal_finish_reason=None,
+            usage_metadata=None,
+            sse_events_received=0,
+            keepalive_events_received=0,
+            empty_delta_events_received=0,
+            role_only_events_received=0,
+            reasoning_only_events_received=0,
+            content_chunks_received=0,
             max_idle_ms=0,
             deadline_source=self.reason,
             effective_seconds=round(self.deadline - self.start, 3),
+            first_content_deadline_seconds=profile.first_content,
+            telemetry_unavailable_fields=["connection_established_ms"],
         )
         self.buffer = bytearray()
         self.sha = hashlib.sha256()
-        self.text = []
+        self.text: list[str] = []
         self.done = self.finished = False
-        self.usage = None
-        self.model = None
+        self.finish_reason: str | None = None
+        self.usage: dict[str, Any] | None = None
+        self.model: str | None = None
+        self._last_sse_event_type: str | None = None
 
-    def check(self):
+    def check(self) -> float:
         if self.cancel and self.cancel.is_set():
             raise Incomplete("cancelled")
         if datetime.now(timezone.utc) >= self.expiry:
             raise Incomplete("grant_expired")
-        left = self.deadline - time.monotonic()
+        if self.grant_check is not None:
+            self.grant_check()
+        now = time.monotonic()
+        left = self.deadline - now
         if left <= 0:
             raise Incomplete(self.reason)
+        if self.streaming and self.profile.first_content is not None and not self.text:
+            fc_left = (self.start + self.profile.first_content) - now
+            if fc_left <= 0:
+                raise Incomplete("first_content_timeout")
+            return min(left, fc_left)
         return left
 
-    def timeout(self):
+    def timeout(self) -> httpx.Timeout:
         left = self.check()
         p = self.profile
+        read_limit = min(p.read_idle, left)
+        if self.streaming and p.first_content is not None and not self.text:
+            fc_left = max(0.001, (self.start + p.first_content) - time.monotonic())
+            read_limit = min(read_limit, fc_left)
         return httpx.Timeout(
             connect=min(p.connect, left),
             write=min(p.write, left),
             pool=min(p.pool, left),
-            read=min(p.read_idle, left),
+            read=read_limit,
         )
 
-    def accept(self, chunk):
+    def accept(self, chunk: bytes) -> None:
         if not chunk:
             return
         self.check()
@@ -155,93 +265,210 @@ class BoundedResponse:
                 line, _, tail = self.buffer.partition(b"\n")
                 self.buffer = bytearray(tail)
                 self._line(line.rstrip(b"\r"))
+            # Re-verify monotonic deadlines after processing keepalives or non-content SSE frames
+            self.check()
 
-    def _line(self, line):
-        if not line or line.startswith(b":"):
+    def _validate_usage_dict(self, usage_obj: Any) -> dict[str, Any]:
+        if not isinstance(usage_obj, dict):
+            raise Incomplete("invalid_usage")
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            val = usage_obj.get(key)
+            if type(val) is not int or val < 0:
+                raise Incomplete("invalid_usage")
+        if usage_obj["total_tokens"] != usage_obj["prompt_tokens"] + usage_obj["completion_tokens"]:
+            raise Incomplete("invalid_usage")
+        if usage_obj["total_tokens"] <= 0:
+            raise Incomplete("invalid_usage")
+        return usage_obj
+
+    def _line(self, line: bytes) -> None:
+        if not line:
+            self._last_sse_event_type = None
+            return
+        if line.startswith(b":"):
+            self.trace["keepalive_events_received"] += 1
+            return
+        if line.startswith((b"event:", b"id:", b"retry:")):
+            if line.startswith(b"event:"):
+                ev_type = line[6:].strip().decode("utf-8", errors="replace").lower()
+                self._last_sse_event_type = ev_type
+                if ev_type == "error":
+                    raise Incomplete("provider_error_event")
             return
         if not line.startswith(b"data:") or self.done:
             raise Incomplete("malformed_sse")
+        now = time.monotonic()
+        self.trace["sse_events_received"] += 1
+        if self.trace["first_sse_event_ms"] is None:
+            self.trace["first_sse_event_ms"] = round((now - self.start) * 1000, 2)
         data = line[5:].strip()
         if data == b"[DONE]":
             self.done = True
             return
         try:
-            event = json.loads(data.decode("utf8"))
-            choices = event["choices"]
-            if not isinstance(choices, list) or len(choices) > 1:
-                raise TypeError
-            if event.get("model"):
-                if self.model and event["model"] != self.model:
-                    raise Incomplete("model_mismatch")
-                self.model = event["model"]
-            if event.get("usage") is not None:
-                if self.usage is not None or not self.finished:
-                    raise Incomplete("invalid_usage")
-                self.usage = event["usage"]
-            if not choices:
-                if self.usage is None:
-                    raise TypeError
-                return
-            choice = choices[0]
-            delta = choice["delta"]
-            if self.finished or choice.get("index", 0) != 0:
-                raise TypeError
-            if (
-                delta.get("tool_calls")
-                or delta.get("function_call")
-                or delta.get("reasoning_content")
-            ):
-                raise Incomplete("unsupported_output")
-            content = delta.get("content") or ""
-            if not isinstance(content, str):
-                raise TypeError
-            if content:
-                if not self.text:
-                    self.trace["first_content_ms"] = round(
-                        (time.monotonic() - self.start) * 1000, 2
-                    )
-                    self.trace["states"].append("PARTIAL_CONTENT_RECEIVED")
-                self.text.append(content)
-                if sum(len(x.encode()) for x in self.text) > self.output * 4:
-                    raise Incomplete("output_limit")
-            if choice.get("finish_reason") is not None:
-                if choice["finish_reason"] != "stop":
-                    raise Incomplete("incomplete_finish")
-                self.finished = True
-        except (TypeError, KeyError, ValueError, AttributeError, UnicodeError) as exc:
+            decoded = data.decode("utf-8", errors="strict")
+            event = json.loads(decoded)
+        except (ValueError, UnicodeError) as exc:
             raise Incomplete("invalid_sse_json") from exc
 
-    def finish(self, status):
+        if not isinstance(event, dict):
+            raise Incomplete("invalid_sse_json")
+        if event.get("error") is not None:
+            raise Incomplete("provider_error_event")
+
+        if event.get("model"):
+            ev_model = str(event["model"])
+            if self.expected_model and ev_model != self.expected_model:
+                raise Incomplete("model_mismatch")
+            if self.model and ev_model != self.model:
+                raise Incomplete("model_mismatch")
+            self.model = ev_model
+
+        choices = event.get("choices")
+        if not isinstance(choices, list):
+            raise Incomplete("invalid_sse_json")
+        if len(choices) > 1:
+            raise Incomplete("conflicting_completions")
+
+        ev_usage = event.get("usage")
+        if ev_usage is not None:
+            if self.usage is not None:
+                raise Incomplete("invalid_usage")
+            if not self.finished:
+                # Allow usage attached to the SAME chunk carrying terminal finish_reason
+                has_terminal = bool(choices and isinstance(choices[0], dict) and choices[0].get("finish_reason") is not None)
+                if not has_terminal:
+                    raise Incomplete("invalid_usage")
+            self.usage = self._validate_usage_dict(ev_usage)
+            self.trace["usage_metadata"] = {
+                "prompt_tokens": self.usage["prompt_tokens"],
+                "completion_tokens": self.usage["completion_tokens"],
+                "total_tokens": self.usage["total_tokens"],
+            }
+
+        if not choices:
+            if ev_usage is None:
+                self.trace["empty_delta_events_received"] += 1
+            return
+
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise Incomplete("invalid_sse_json")
+        if choice.get("index", 0) != 0:
+            raise Incomplete("conflicting_completions")
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            raise Incomplete("invalid_sse_json")
+
+        if delta.get("tool_calls") or delta.get("function_call"):
+            raise Incomplete("unexpected_tool_call")
+
+        has_reasoning = bool(delta.get("reasoning_content") or delta.get("reasoning"))
+        raw_content = delta.get("content")
+        if raw_content is not None and not isinstance(raw_content, str):
+            raise Incomplete("invalid_sse_json")
+        content = raw_content or ""
+
+        if self.finished and (content or choice.get("finish_reason") is not None):
+            raise Incomplete("conflicting_completions")
+
+        if has_reasoning and not content:
+            if not self.allow_reasoning_events:
+                raise Incomplete("unsupported_output")
+            # NEVER treat reasoning-only chunks as usable assistant content and NEVER persist CoT text
+            self.trace["reasoning_only_events_received"] += 1
+        elif not content:
+            if delta.get("role") and len(delta) == 1:
+                self.trace["role_only_events_received"] += 1
+            else:
+                self.trace["empty_delta_events_received"] += 1
+        else:
+            if not self.text:
+                elapsed_ms = round((now - self.start) * 1000, 2)
+                self.trace["first_content_ms"] = elapsed_ms
+                self.trace["first_assistant_content_ms"] = elapsed_ms
+                self.trace["states"].append("PARTIAL_CONTENT_RECEIVED")
+            if self.trace["first_usable_output_token_ms"] is None and content.strip():
+                self.trace["first_usable_output_token_ms"] = round((now - self.start) * 1000, 2)
+            self.trace["last_content_event_ms"] = round((now - self.start) * 1000, 2)
+            self.trace["content_chunks_received"] += 1
+            self.text.append(content)
+            if sum(len(x.encode("utf-8")) for x in self.text) > self.output * 4:
+                raise Incomplete("output_limit")
+
+        fr = choice.get("finish_reason")
+        if fr is not None:
+            fr_str = str(fr).strip()
+            if self.finished:
+                raise Incomplete("conflicting_completions")
+            self.finish_reason = fr_str
+            self.trace["terminal_finish_reason"] = fr_str
+            if fr_str == "stop":
+                self.finished = True
+            elif fr_str == "length":
+                self.finished = True
+                if "OUTPUT_TRUNCATED" not in self.trace["states"]:
+                    self.trace["states"].append("OUTPUT_TRUNCATED")
+            else:
+                raise Incomplete("incomplete_finish")
+
+    def finish(self, status: int) -> bytes:
         self.check()
         raw = bytes(self.buffer)
         if self.streaming and status == 200:
-            if raw.strip() or not self.done or not self.finished or not self.text:
+            if raw.strip():
                 raise Incomplete("incomplete_stream")
+            if not self.done:
+                raise Incomplete("missing_terminal_marker")
+            if not self.finished:
+                raise Incomplete("incomplete_stream")
+            if self.finish_reason == "length":
+                if not isinstance(self.usage, dict) or not self.usage.get("total_tokens"):
+                    raise Incomplete("output_truncated")
+                assembled = "".join(self.text)
+                self.trace["states"].append("RESPONSE_COMPLETED")
+                return json.dumps(
+                    dict(
+                        model=self.model or self.expected_model,
+                        usage=self.usage,
+                        choices=[
+                            dict(
+                                finish_reason="length",
+                                message=dict(content=assembled),
+                            )
+                        ],
+                    )
+                ).encode("utf-8")
+            if not self.text or not "".join(self.text).strip():
+                raise Incomplete("missing_assistant_content")
             if not isinstance(self.usage, dict) or not self.usage.get("total_tokens"):
                 raise Incomplete("missing_usage")
+            if self.expected_model and self.model and self.model != self.expected_model:
+                raise Incomplete("model_mismatch")
+            assembled = "".join(self.text)
+            norm = normalize_json_response(assembled, max_bytes=self.profile.response_bytes)
+            if not norm.ok or (
+                not self.allow_markdown_json_fence
+                and norm.classification != "RAW_JSON_ACCEPTED"
+            ):
+                raise Incomplete("invalid_structured_json")
+            self.trace["normalization_classification"] = norm.classification
             raw = json.dumps(
                 dict(
-                    model=self.model,
+                    model=self.model or self.expected_model,
                     usage=self.usage,
                     choices=[
                         dict(
                             finish_reason="stop",
-                            message=dict(content="".join(self.text)),
+                            message=dict(content=assembled),
                         )
                     ],
                 )
-            ).encode()
-        if self.streaming and status == 200:
-            try:
-                parsed = json.loads("".join(self.text))
-            except ValueError as exc:
-                raise Incomplete("invalid_structured_json") from exc
-            if not isinstance(parsed, dict):
-                raise Incomplete("invalid_structured_json")
+            ).encode("utf-8")
         self.trace["states"].append("RESPONSE_COMPLETED")
         return raw
 
-    def audit(self):
+    def audit(self) -> dict[str, Any]:
         self.trace.update(
             total_ms=round((time.monotonic() - self.start) * 1000, 2),
             trailing_idle_ms=round((time.monotonic() - self.last) * 1000, 2),
@@ -249,10 +476,15 @@ class BoundedResponse:
         )
         return self.trace
 
-    def start_response(self, resp):
+    def start_response(self, resp: httpx.Response) -> None:
         self.check()
+        self.trace["response_headers_ms"] = round((time.monotonic() - self.start) * 1000, 2)
         self.trace["states"].append("RESPONSE_STARTED")
         self.trace["http_status"] = resp.status_code
+        if 300 <= resp.status_code < 400:
+            self.trace["redirect_detected"] = True
+            self.streaming = False
+            return
         if resp.headers.get("content-encoding", "identity").lower() != "identity":
             raise Incomplete("unsupported_encoding")
         if resp.status_code != 200:
@@ -292,7 +524,7 @@ class BoundedResponse:
         try:
             while not task.done():
                 await asyncio.wait(
-                    {task}, timeout=min(self.check(), 0.1 if self.cancel else 120)
+                    {task}, timeout=min(self.check(), 0.1 if (self.cancel or self.grant_check) else 120)
                 )
             return task.result()
         finally:

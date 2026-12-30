@@ -87,7 +87,7 @@ class UnifiedWorkspaceV19Test extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '2.0.0-rc5.2')
+            ->assertJsonPath('version', '2.0.0-rc5.3')
             ->assertJsonPath('real_money_execution_prohibited', true)
             ->assertJsonPath('demo_execution_currently_active', false)
             ->assertJsonPath('mql5_bridge.protocol_version', 'confluence-mt5-bridge-v1.9.2b')

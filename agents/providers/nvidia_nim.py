@@ -45,6 +45,8 @@ from agents.providers.bounded_transport import (
     RESEARCH_V52,
     ROLE_LIMITS,
     RequestProfile,
+    STREAMING_DIAGNOSTIC,
+    STREAMING_RESEARCH,
     estimate_input,
 )
 from agents.response_normalizer import normalize_json_response
@@ -557,6 +559,7 @@ class NvidiaNimConfig:
     campaign_deadline_monotonic: float | None = None
     cancel_event: Any = None
     stream: bool = False
+    allow_live_streaming: bool = False
     experiment_deadline_seconds: float | None = None
     max_retries: int = 3
     backoff_base_seconds: float = 0.5
@@ -1252,22 +1255,53 @@ class NvidiaNimProvider:
                 bounded = None
                 if is_v2_grant:
                     profile = self.config.request_profile
-                    if self.config.stream and (not self._mock_transport() or model != CAPABILITIES["model"]):
-                        raise ExternalGrantError("Streaming capability unverified for live model")
+                    if self.config.stream:
+                        if model != CAPABILITIES["model"]:
+                            raise ExternalGrantError("Streaming capability unverified for live model")
+                        if (not self._mock_transport()) and (
+                            not self.config.allow_live_streaming
+                            or profile not in (STREAMING_DIAGNOSTIC, STREAMING_RESEARCH)
+                        ):
+                            raise ExternalGrantError(
+                                "Live streaming requires explicit allow_live_streaming with STREAMING_DIAGNOSTIC or STREAMING_RESEARCH profile"
+                            )
                     if profile not in APPROVED_CHAT_PROFILES:
                         raise ExternalGrantError("Unapproved transport profile")
                     if profile == MINIMAL and (active_grant.max_tokens>512 or active_grant.effective_max_inference_requests!=1 or active_grant.effective_max_total_http_requests>2 or
                             (datetime.fromisoformat(active_grant.expires_at_utc)-datetime.fromisoformat(active_grant.issued_at_utc)).total_seconds()>180):
                         raise ExternalGrantError("Minimal profile requires a single-request grant")
+                    if profile == STREAMING_DIAGNOSTIC and (
+                        active_grant.max_tokens > 2500
+                        or active_grant.effective_max_inference_requests != 1
+                        or active_grant.effective_max_total_http_requests > 2
+                    ):
+                        raise ExternalGrantError("Streaming diagnostic profile requires a single-inference grant <= 2,500 tokens")
                     if model == CAPABILITIES["model"]:
                         if self.config.reasoning_mode not in {"auto","disabled","off"}:
                             raise ExternalGrantError("Unapproved reasoning mode")
                         payload.update(CAPABILITIES["reasoning"])
                     if self.config.stream:
                         payload.update(stream=True,stream_options={"include_usage":True})
-                    bounded = BoundedResponse(profile, active_grant.expires_at_utc, self._cycle_deadline_monotonic,
-                                              self.config.campaign_deadline_monotonic, self.config.cancel_event,
-                                              self.config.stream, effective_max_tokens)
+
+                    def _check_grant_not_revoked() -> None:
+                        if self._grant_store is None or self._grant_id is None:
+                            return
+                        cur_g = self._grant_store.get_grant(self._grant_id)
+                        if cur_g is None or cur_g.status not in ("active", "issued", "in_progress"):
+                            raise Incomplete("grant_revoked_mid_stream")
+
+                    bounded = BoundedResponse(
+                        profile,
+                        active_grant.expires_at_utc,
+                        self._cycle_deadline_monotonic,
+                        self.config.campaign_deadline_monotonic,
+                        self.config.cancel_event,
+                        self.config.stream,
+                        effective_max_tokens,
+                        expected_model=model,
+                        grant_check=_check_grant_not_revoked,
+                        reservation_time_utc=datetime.now(timezone.utc).isoformat(),
+                    )
                     try:
                         bounded.check()
                     except Incomplete as exc:
@@ -1620,14 +1654,23 @@ class NvidiaNimProvider:
                     if bounded:
                         if actual_model != model or len(choices)!=1 or message_obj.get("tool_calls") or message_obj.get("function_call") or message_obj.get("reasoning_content"):
                             raise Incomplete("model_or_output_mismatch")
-                        if len(content.encode())>effective_max_tokens*4:
+                        if len(content.encode("utf-8"))>effective_max_tokens*4:
                             raise Incomplete("output_limit")
                         if content and bounded.trace["first_content_ms"] is None:
-                            bounded.trace["first_content_ms"] = round((time.monotonic()-bounded.start)*1000,2)
+                            elapsed_ms = round((time.monotonic()-bounded.start)*1000,2)
+                            bounded.trace["first_content_ms"] = elapsed_ms
+                            bounded.trace["first_assistant_content_ms"] = elapsed_ms
                         if usage and (any(type(usage.get(k)) is not int or usage[k]<0 for k in ("prompt_tokens","completion_tokens","total_tokens"))
                                       or usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]):
                             raise Incomplete("invalid_usage")
+                        if usage and bounded.trace.get("usage_metadata") is None:
+                            bounded.trace["usage_metadata"] = {
+                                "prompt_tokens": int(usage["prompt_tokens"]),
+                                "completion_tokens": int(usage["completion_tokens"]),
+                                "total_tokens": int(usage["total_tokens"]),
+                            }
                         bounded.trace["finish_reason"] = finish_reason
+                        bounded.trace["terminal_finish_reason"] = finish_reason
                         bounded.trace["finish_classification"] = classify_finish_reason(finish_reason)
                         c_details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
                         if isinstance(c_details, dict) and isinstance(c_details.get("reasoning_tokens"), int):
