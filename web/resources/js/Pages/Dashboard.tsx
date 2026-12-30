@@ -217,6 +217,7 @@ export default function Dashboard(props: DashboardProps) {
                     {activePage === 'lab' && (
                         <ExperimentationLabWorkspace
                             props={props}
+                            v19={v19}
                             onNavigate={(p) => navigateTo(p)}
                         />
                     )}

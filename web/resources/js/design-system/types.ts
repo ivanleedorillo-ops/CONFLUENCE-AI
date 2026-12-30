@@ -568,6 +568,8 @@ export interface V19StatusPayload {
     };
     engine_b_runtime?: {
         workload_state: string;
+        research_phase?: string;
+        pause_category?: string;
         paused: boolean;
         pause_reason: string | null;
         active_task_id: string | null;
@@ -671,6 +673,85 @@ export interface V19StatusPayload {
         status: string;
         evidence: string;
     }>;
+    rc3_research_intelligence?: {
+        policy_version: string;
+        research_laboratory: {
+            engine_b_workload_state: string;
+            research_phase: string;
+            pause_category: string;
+            pause_reason: string | null;
+            active_job_category: string | null;
+            active_task_id: string | null;
+            session_experiment_ceiling: number;
+            supported_instruments: string[];
+            supported_timeframes: string[];
+            diversified_strategy_primitives: string[];
+        };
+        risk_intelligence: {
+            policy_version: string;
+            legacy_policy_preserved: string;
+            separated_measurements: string[];
+            max_risk_per_trade_pct: number;
+            max_aggregate_entry_risk_pct: number;
+            daily_loss_limit_pct: number;
+            weekly_loss_limit_pct: number;
+            max_drawdown_halt_pct: number;
+            cooldown_policy: {
+                consecutive_loss_trigger: number;
+                cooldown_duration_seconds: number;
+                simulated_time_enforced: boolean;
+                calendar_convention: string;
+            };
+            explicit_rejection_codes: string[];
+        };
+        ai_research_intelligence: {
+            inference_mode_default: string;
+            external_inference_active: boolean;
+            nvidia_budget_policy: {
+                configured_model: string;
+                external_inference_enabled_by_default: boolean;
+                max_requests_per_cycle: number;
+                max_tokens_per_cycle: number;
+                max_requests_per_day: number;
+                max_tokens_per_day: number;
+                max_concurrency: number;
+                automatic_retries: number;
+            };
+            proposal_firewall_active: boolean;
+            arbitrary_code_execution_blocked: boolean;
+            agent_roles: string[];
+        };
+        strategy_comparison_and_exposure: {
+            qualification_thresholds: Record<string, unknown>;
+            cost_stress_modes: string[];
+            production_strategy_status: string;
+            data_exposure: {
+                recorded_access_events: number;
+                holdout_access_events: number;
+                known_prior_exposures: Array<{
+                    dataset_filename: string;
+                    symbol: string;
+                    timeframe: string;
+                    training_status: string;
+                    validation_status: string;
+                    protected_holdout_status: string;
+                }>;
+            };
+        };
+        research_memory_v3: {
+            schema_version: string;
+            categories: string[];
+            loss_attribution_categories: string[];
+            production_baseline_preserved: {
+                production_memory_records: number;
+                correction_overlays: number;
+                quarantined_observations: number;
+                mutated_by_rc3: boolean;
+            };
+            proposed_admissions_distinct_from_production: boolean;
+            learning_terminology: Record<string, string>;
+        };
+    };
     phase18_readiness: {
         ready_for_controlled_smoke_test_request: boolean;
         pre_grant_gates_passed_count?: number;

@@ -20,7 +20,7 @@ class V20UnifiedLaboratoryTest extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '2.0.0-rc2')
+            ->assertJsonPath('version', '2.0.0-rc3')
             ->assertJsonPath('real_money_execution_prohibited', true)
             ->assertJsonPath('demo_execution_currently_active', false)
             ->assertJsonPath('storage_reliability.atomic_replace_max_attempts', 8)

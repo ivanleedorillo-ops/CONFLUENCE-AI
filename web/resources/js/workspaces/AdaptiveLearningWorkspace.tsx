@@ -511,6 +511,27 @@ export default function AdaptiveLearningWorkspace({
                     </div>
                 </section>
             )}
+
+            {/* Phase Q.22.5 — Evidence-Based Research Memory Schema v3 & Proposal Separation */}
+            {v19?.rc3_research_intelligence?.research_memory_v3 && (
+                <section className="cf-card p-5 space-y-3">
+                    <SectionHeader
+                        title={`Evidence Memory Schema (${v19.rc3_research_intelligence.research_memory_v3.schema_version})`}
+                        subtitle="Proposed memory admissions are strictly isolated from admitted production memory (65 records / 19 overlays / 2,721 quarantined samples preserved untouched)."
+                        actions={<StatusBadge label="Proposals Isolated" tone="info" compact />}
+                    />
+                    <div className="flex flex-wrap gap-1.5 text-[11px] font-mono">
+                        {v19.rc3_research_intelligence.research_memory_v3.categories.map((cat) => (
+                            <span key={cat} className="cf-card-soft px-2.5 py-1" style={{ color: 'var(--text-primary)' }}>
+                                {cat}
+                            </span>
+                        ))}
+                    </div>
+                    <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                        <strong>Learning Terminology:</strong> {v19.rc3_research_intelligence.research_memory_v3.learning_terminology.model_fine_tuning}
+                    </p>
+                </section>
+            )}
         </div>
     );
 }

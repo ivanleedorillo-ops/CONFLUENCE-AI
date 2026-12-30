@@ -182,7 +182,7 @@ def test_readiness_evaluator_uses_fresh_ea_demo_heartbeat_while_keeping_clock_an
     (bridge_root / "state" / "heartbeat.json").write_text(json.dumps(fresh_hb), encoding="utf-8")
 
     snap = build_v18_laboratory_snapshot(storage, repo_root=mock_repo, bridge_root=bridge_root)
-    assert snap["version"] == "2.0.0-rc2"
+    assert snap["version"] == "2.0.0-rc3"
     assert snap["account"]["connected"] is True
     assert snap["account"]["source"] == "mt5_ea_heartbeat"
     # Gate #1 MUST pass with fresh authoritative DEMO EA heartbeat!

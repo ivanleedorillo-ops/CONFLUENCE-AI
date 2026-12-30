@@ -281,6 +281,52 @@ export default function AiResearchTeamWorkspace({
                     </ul>
                 </TechnicalDetails>
             </section>
+
+            {/* Phase Q.22.3 — rc3 AI Research Intelligence & Mock vs Live Budget Governance */}
+            {v19?.rc3_research_intelligence?.ai_research_intelligence && (
+                <section className="cf-card p-5 space-y-4">
+                    <SectionHeader
+                        title="AI Research Governance & Mock-vs-Live Inference Boundary"
+                        subtitle="Structured 11-field inter-agent messaging, deterministic proposal firewall, and conservative pilot inference ceilings."
+                        actions={
+                            <StatusBadge
+                                label={
+                                    v19.rc3_research_intelligence.ai_research_intelligence.external_inference_active
+                                        ? 'Live External Active'
+                                        : 'Offline / Mock Deterministic Only'
+                                }
+                                tone={v19.rc3_research_intelligence.ai_research_intelligence.external_inference_active ? 'warning' : 'info'}
+                                compact
+                            />
+                        }
+                    />
+                    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                        <MetricCard
+                            label="Configured Model"
+                            value={v19.rc3_research_intelligence.ai_research_intelligence.nvidia_budget_policy.configured_model}
+                            sublabel="Requires separate live grant before external calls"
+                        />
+                        <MetricCard
+                            label="Per-Cycle Ceiling"
+                            value={`${v19.rc3_research_intelligence.ai_research_intelligence.nvidia_budget_policy.max_requests_per_cycle} req / ${(v19.rc3_research_intelligence.ai_research_intelligence.nvidia_budget_policy.max_tokens_per_cycle / 1000).toFixed(0)}k tok`}
+                            sublabel={`Concurrency: ${v19.rc3_research_intelligence.ai_research_intelligence.nvidia_budget_policy.max_concurrency} · Retries: ${v19.rc3_research_intelligence.ai_research_intelligence.nvidia_budget_policy.automatic_retries}`}
+                            tone="brand"
+                        />
+                        <MetricCard
+                            label="Daily Pilot Ceiling"
+                            value={`${v19.rc3_research_intelligence.ai_research_intelligence.nvidia_budget_policy.max_requests_per_day} req / ${(v19.rc3_research_intelligence.ai_research_intelligence.nvidia_budget_policy.max_tokens_per_day / 1000).toFixed(0)}k tok`}
+                            sublabel="No uncontrolled model fallback or loops"
+                            tone="info"
+                        />
+                        <MetricCard
+                            label="Proposal Firewall"
+                            value={v19.rc3_research_intelligence.ai_research_intelligence.proposal_firewall_active ? 'Active' : 'Inactive'}
+                            sublabel="Blocks code exec, holdout access & broker orders"
+                            tone="success"
+                        />
+                    </div>
+                </section>
+            )}
         </div>
     );
 }

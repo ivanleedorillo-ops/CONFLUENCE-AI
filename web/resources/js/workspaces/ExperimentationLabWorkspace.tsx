@@ -11,15 +11,17 @@ import {
     SegmentedControl,
     StatusBadge,
 } from '../design-system/primitives';
-import { formatMoney, formatUtcDate, type DashboardProps } from '../design-system/types';
+import { formatMoney, formatUtcDate, type DashboardProps, type V19StatusPayload } from '../design-system/types';
 
 type LabSection = 'wizard' | 'history' | 'queue' | 'background' | 'provider';
 
 export default function ExperimentationLabWorkspace({
     props,
+    v19,
     onNavigate,
 }: {
     props: DashboardProps;
+    v19?: V19StatusPayload | null;
     onNavigate?: (page: 'backtests') => void;
 }) {
     const [section, setSection] = useState<LabSection>('wizard');
@@ -76,6 +78,37 @@ export default function ExperimentationLabWorkspace({
                 italicAccent="Lab"
                 subtitle="Guided six-step experiment design cleanly separated from experiment history, background worker operations, and enforced API budget governance."
             />
+
+            {/* Phase Q.22.1 & Q.22.4 — Research Laboratory Lifecycle, Pause Telemetry & Exposure Overview */}
+            {v19?.rc3_research_intelligence && (
+                <section className="cf-card p-4 space-y-3">
+                    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                        <MetricCard
+                            label="Engine B State & Pause"
+                            value={v19.rc3_research_intelligence.research_laboratory.engine_b_workload_state}
+                            sublabel={`Phase: ${v19.rc3_research_intelligence.research_laboratory.research_phase} · Pause: ${v19.rc3_research_intelligence.research_laboratory.pause_category}`}
+                            tone={v19.rc3_research_intelligence.research_laboratory.engine_b_workload_state === 'PAUSED' ? 'warning' : 'info'}
+                        />
+                        <MetricCard
+                            label="Diversified Primitives"
+                            value={`${v19.rc3_research_intelligence.research_laboratory.diversified_strategy_primitives.length} families`}
+                            sublabel={`${v19.rc3_research_intelligence.research_laboratory.supported_instruments.join('/')} · ${v19.rc3_research_intelligence.research_laboratory.supported_timeframes.join('/')}`}
+                            tone="brand"
+                        />
+                        <MetricCard
+                            label="Cost-Stress Modes"
+                            value="Analytical + Exec"
+                            sublabel="1.0x / 1.5x / 2.0x / 3.0x rerun-aware"
+                        />
+                        <MetricCard
+                            label="Qualification Gate"
+                            value={v19.rc3_research_intelligence.strategy_comparison_and_exposure.production_strategy_status === 'NO_VALIDATED_STRATEGY_AVAILABLE' ? 'No Candidate Yet' : 'Review Required'}
+                            sublabel={`Holdout accesses: ${v19.rc3_research_intelligence.strategy_comparison_and_exposure.data_exposure.holdout_access_events} (Sealed)`}
+                            tone="warning"
+                        />
+                    </div>
+                </section>
+            )}
 
             <SegmentedControl
                 ariaLabel="Experimentation Lab sections"

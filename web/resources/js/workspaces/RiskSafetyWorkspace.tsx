@@ -291,6 +291,55 @@ export default function RiskSafetyWorkspace({
                     ))}
                 </div>
             </section>
+
+            {/* Phase Q.22.2 — Versioned rc3 Separated Research Risk Intelligence */}
+            {v19?.rc3_research_intelligence?.risk_intelligence && (
+                <section className="cf-card p-5 space-y-4">
+                    <SectionHeader
+                        title="Research Risk Decomposition (research-risk-v3)"
+                        subtitle="Explicitly separates entry-relative capital risk from mark-to-stop equity exposure and unrealized profit giveback. Legacy ma20-60-protected-v2 preserved independently."
+                        actions={<StatusBadge label={v19.rc3_research_intelligence.risk_intelligence.policy_version} tone="brand" compact />}
+                    />
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                        <MetricCard
+                            label="1. Initial Planned Risk"
+                            value={`≤${v19.rc3_research_intelligence.risk_intelligence.max_risk_per_trade_pct}%`}
+                            sublabel="Immutable entry-time stop + modeled costs"
+                        />
+                        <MetricCard
+                            label="2. Entry-Relative Risk"
+                            value={`≤${v19.rc3_research_intelligence.risk_intelligence.max_aggregate_entry_risk_pct}% agg`}
+                            sublabel="Governs entry budget (gains never trigger false breach)"
+                            tone="success"
+                        />
+                        <MetricCard
+                            label="3. Mark-to-Stop Exposure"
+                            value="Observed"
+                            sublabel="Current marked equity at risk to protective stop"
+                            tone="info"
+                        />
+                        <MetricCard
+                            label="4. Profit Giveback"
+                            value="Measured"
+                            sublabel="Unrealized gains surrendered before stop"
+                            tone="neutral"
+                        />
+                        <MetricCard
+                            label="Simulated Cooldown"
+                            value={`${v19.rc3_research_intelligence.risk_intelligence.cooldown_policy.consecutive_loss_trigger}L → ${Math.round(v19.rc3_research_intelligence.risk_intelligence.cooldown_policy.cooldown_duration_seconds / 60)}m`}
+                            sublabel="Temporary simulated cooldown · Permanent DD halt intact"
+                            tone="warning"
+                        />
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 text-[11px] font-mono">
+                        {v19.rc3_research_intelligence.risk_intelligence.explicit_rejection_codes.map((code) => (
+                            <span key={code} className="cf-card-soft px-2 py-1" style={{ color: 'var(--text-secondary)' }}>
+                                {code}
+                            </span>
+                        ))}
+                    </div>
+                </section>
+            )}
         </div>
     );
 }
