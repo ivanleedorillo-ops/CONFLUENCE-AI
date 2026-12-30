@@ -25,9 +25,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agents.memory import ResearchMemoryEntry, ResearchMemoryStore
+from agents.multiple_testing import TrialRegistryStore
 from agents.post_trade_agents import run_deterministic_five_agent_post_trade_review
 from agents.process_lock import WorkerLockManager
-from agents.worker import BackgroundResearchWorker
+from agents.worker import BackgroundResearchWorker, QueuedResearchJob, assert_valid_job_transition
 from engine.execution.account import AccountIdentityMonitor, AccountMarginMode, AccountTradeMode, MT5AccountSnapshot
 from engine.execution.bridge_protocol import LocalBridgeFilesystem
 from engine.execution.clock_normalizer import (
@@ -61,6 +62,11 @@ from engine.execution.research_pipeline import (
     InterEngineEventPipeline,
     RejectedMemoryAdmissionLog,
     evaluate_post_trade_memory_eligibility,
+)
+from engine.execution.research_sessions import (
+    ResearchSessionStore,
+    evaluate_single_xauusd_candidate,
+    finalize_research_session,
 )
 from engine.execution.resource_guard import LocalHardwareResourceGuard
 from engine.storage import ResearchStorage
@@ -611,6 +617,7 @@ def run_engine_b_process(
     journal = TradeJournalStore(storage)
     memory = ResearchMemoryStore(storage)
     worker = BackgroundResearchWorker(storage)
+    session_store = ResearchSessionStore(storage)
     control_store = EngineBControlStore(storage)
     resource_guard = LocalHardwareResourceGuard(data_root=storage.root)
     storage_guard = EngineBStorageGuard(storage)
@@ -676,14 +683,331 @@ def run_engine_b_process(
             else:
                 control_store.set_state(EngineBWorkloadState.IDLE, summary="monitoring_research_queues")
 
-                # 1. Process at most one local deterministic historical research job if worker enabled & queued
+                # 1a. Execute active V2.1.2 dashboard-driven local deterministic research session (one candidate per tick)
+                if allow_local_research_jobs:
+                    active_sess = session_store.get_active_session()
+                    if active_sess is not None and active_sess.get("provider") == "local_deterministic":
+                        sid = str(active_sess["session_id"])
+                        if active_sess.get("state") == "PAUSED":
+                            workload_state = EngineBWorkloadState.PAUSED
+                            activity = f"research_session_paused:{sid}"
+                            active_sess["worker_pid"] = os.getpid()
+                            active_sess["worker_heartbeat_utc"] = now_iso
+                            session_store.save_session(active_sess)
+                        elif active_sess.get("state") in ("QUEUED", "RUNNING", "REVIEWING"):
+                            # Calculate real active elapsed & remaining duration (excluding paused time)
+                            now_dt_eb = datetime.now(timezone.utc)
+                            started_dt = datetime.fromisoformat(
+                                str(active_sess["started_at_utc"]).replace("Z", "+00:00")
+                            ).astimezone(timezone.utc)
+                            paused_s = float(active_sess.get("accumulated_paused_seconds") or 0.0)
+                            elapsed_s = max(0.0, (now_dt_eb - started_dt).total_seconds() - paused_s)
+                            target_s = float(active_sess.get("target_duration_seconds") or 900.0)
+                            remaining_s = max(0.0, target_s - elapsed_s)
+
+                            queued_cands = [
+                                c for c in (active_sess.get("candidates") or []) if c.get("status") == "queued"
+                            ]
+
+                            def _finish_worker_queue_idle() -> None:
+                                rem_q = [
+                                    j for j in worker.load_queue() if j.status in ("queued", "validating", "running")
+                                ]
+                                if not rem_q:
+                                    ws_end = worker.load_state()
+                                    ws_end.enabled = False
+                                    ws_end.status = "stopped"
+                                    ws_end.current_job_id = None
+                                    worker.save_state(ws_end)
+
+                            if not queued_cands:
+                                # Early completion: all planned evaluations finished cleanly!
+                                active_sess["state"] = "REVIEWING"
+                                active_sess["current_stage"] = "REVIEWING"
+                                active_sess["latest_activity"] = "Reviewing statistical qualification gates, cost stress, and memory governance."
+                                session_store.save_session(active_sess)
+                                control_store.set_state(
+                                    EngineBWorkloadState.REVIEWING,
+                                    task_id=sid,
+                                    summary="finalizing_research_session_report",
+                                    research_phase=ResearchOrchestrationPhase.STATISTICAL_QUALIFICATION,
+                                )
+                                finalize_research_session(
+                                    storage=storage,
+                                    session_store=session_store,
+                                    session=active_sess,
+                                    terminal_state="COMPLETED",
+                                    admit_eligible_memory=True,
+                                )
+                                _finish_worker_queue_idle()
+                                workload_state = EngineBWorkloadState.COMPLETED
+                                activity = f"research_session_completed:{sid}"
+                                control_store.set_state(
+                                    EngineBWorkloadState.COMPLETED,
+                                    task_id=sid,
+                                    summary=activity,
+                                    research_phase=ResearchOrchestrationPhase.COMPLETED,
+                                )
+                            elif remaining_s < 4.0:
+                                # Deadline reached: stop scheduling new evaluations, cancel remaining queue items, finalize honestly!
+                                for c in queued_cands:
+                                    c["status"] = "skipped_deadline"
+                                    if c.get("job_id"):
+                                        try:
+                                            worker.cancel_job(str(c["job_id"]))
+                                        except Exception:
+                                            pass
+                                done_n = int(active_sess.get("completed_evaluations") or 0)
+                                term_st = "PARTIAL" if done_n > 0 else "FAILED"
+                                note = (
+                                    f"Maximum session duration ({active_sess.get('target_duration_minutes')}m) reached; "
+                                    f"completed {done_n}/{active_sess.get('planned_evaluations')} XAUUSD evaluations with unchanged scientific gates."
+                                    if done_n > 0
+                                    else "Maximum session duration expired before any candidate evaluation completed."
+                                )
+                                active_sess["state"] = "REVIEWING"
+                                active_sess["current_stage"] = "REVIEWING"
+                                session_store.save_session(active_sess)
+                                finalize_research_session(
+                                    storage=storage,
+                                    session_store=session_store,
+                                    session=active_sess,
+                                    terminal_state=term_st,
+                                    outcome_note=note,
+                                    admit_eligible_memory=(done_n > 0),
+                                )
+                                _finish_worker_queue_idle()
+                                workload_state = EngineBWorkloadState.COMPLETED if done_n > 0 else EngineBWorkloadState.FAILED
+                                activity = f"research_session_{term_st.lower()}:{sid}"
+                                control_store.set_state(
+                                    workload_state,
+                                    task_id=sid,
+                                    summary=note,
+                                    research_phase=ResearchOrchestrationPhase.COMPLETED if done_n > 0 else ResearchOrchestrationPhase.FAILED,
+                                )
+                            else:
+                                # Execute next queued genuine deterministic XAUUSD candidate evaluation!
+                                cand = queued_cands[0]
+                                cid = str(cand["candidate_id"])
+                                qjob_id = cand.get("job_id")
+                                strat_label = f"{cand['strategy_name']} ({cand['timeframe']} · {cand['params'].get('direction_mode', 'bidirectional')})"
+                                active_sess["state"] = "RUNNING"
+                                active_sess["current_stage"] = "BACKTESTING"
+                                active_sess["current_strategy"] = strat_label
+                                active_sess["current_candidate_id"] = cid
+                                active_sess["worker_pid"] = os.getpid()
+                                active_sess["worker_heartbeat_utc"] = now_iso
+                                active_sess["latest_activity"] = (
+                                    f"Evaluating {strat_label}: train/validation split + 1.5x/2.0x cost stress + benchmark audit."
+                                )
+                                cand["status"] = "running"
+                                session_store.save_session(active_sess)
+
+                                if qjob_id:
+                                    def _mark_validating(j: QueuedResearchJob) -> None:
+                                        if j.status == "queued":
+                                            assert_valid_job_transition(j.status, "validating")
+                                            j.status = "validating"
+                                            j.started_at_utc = now_iso
+                                            j.heartbeat_utc = now_iso
+                                    def _mark_running(j: QueuedResearchJob) -> None:
+                                        if j.status == "validating":
+                                            assert_valid_job_transition(j.status, "running")
+                                            j.status = "running"
+                                            j.current_stage = "BACKTESTING"
+                                            j.heartbeat_utc = now_iso
+                                    try:
+                                        worker.mutate_job_atomic(str(qjob_id), _mark_validating)
+                                        worker.mutate_job_atomic(str(qjob_id), _mark_running)
+                                    except Exception:
+                                        pass
+
+                                activity = f"running_xauusd_research:{sid}:{cid}"
+                                workload_state = EngineBWorkloadState.BACKTESTING
+                                control_store.set_state(
+                                    EngineBWorkloadState.BACKTESTING,
+                                    task_id=sid,
+                                    summary=active_sess["latest_activity"],
+                                    research_phase=ResearchOrchestrationPhase.TRAINING_EVALUATION,
+                                    job_category=ResearchJobCategory.DETERMINISTIC_BACKTESTING,
+                                )
+                                coord.heartbeat(
+                                    engine="engine_b",
+                                    activity_label=activity,
+                                    extra={"pid": os.getpid(), "workload_state": workload_state.value, "session_id": sid},
+                                )
+
+                                eval_mono_deadline = time.monotonic() + max(5.0, remaining_s)
+                                def _cand_deadline_check() -> None:
+                                    if stop_flag.triggered or _is_emergency_stopped(storage):
+                                        raise InterruptedError("Worker stopped or emergency stop activated.")
+                                    if time.monotonic() >= eval_mono_deadline:
+                                        raise TimeoutError("Research session maximum duration reached during evaluation.")
+
+                                try:
+                                    prior_n_trials = int(
+                                        TrialRegistryStore(storage).summarize_counts().get("statistical_n_trials") or 0
+                                    )
+                                    cand_result = evaluate_single_xauusd_candidate(
+                                        storage=storage,
+                                        session_id=sid,
+                                        candidate=cand,
+                                        cumulative_n_trials_before=prior_n_trials,
+                                        deadline_check=_cand_deadline_check,
+                                    )
+                                    cand_rel = session_store.candidate_file_rel(sid, cid)
+                                    storage_guard.write_json_approved(cand_rel, cand_result)
+
+                                    # Reload latest session in case operator paused/cancelled while candidate ran
+                                    fresh_sess = session_store.load_session(sid) or active_sess
+                                    for sc in fresh_sess.get("candidates") or []:
+                                        if sc.get("candidate_id") == cid:
+                                            sc["status"] = "completed"
+                                            sc["result_path"] = cand_rel.as_posix()
+                                            sc["qualification_status"] = cand_result["qualification"]["status"]
+                                            sc["validation_net_usd"] = cand_result["validation_metrics"]["net_profit_usd"]
+                                            sc["validation_trades"] = cand_result["validation_metrics"]["trade_count"]
+                                    completed_list = [
+                                        sc for sc in (fresh_sess.get("candidates") or []) if sc.get("status") == "completed"
+                                    ]
+                                    fresh_sess["completed_evaluations"] = len(completed_list)
+                                    fresh_sess["completed_backtests"] = int(fresh_sess.get("completed_backtests") or 0) + int(
+                                        cand_result.get("backtests_executed") or 4
+                                    )
+                                    fresh_sess["qualified_count"] = sum(
+                                        1 for sc in completed_list if sc.get("qualification_status") == "VALIDATION_CANDIDATE"
+                                    )
+                                    fresh_sess["inconclusive_count"] = sum(
+                                        1 for sc in completed_list if sc.get("qualification_status") == "INCONCLUSIVE"
+                                    )
+                                    fresh_sess["rejected_count"] = sum(
+                                        1 for sc in completed_list if sc.get("qualification_status") not in ("VALIDATION_CANDIDATE", "INCONCLUSIVE")
+                                    )
+                                    vm = cand_result["validation_metrics"]
+                                    cs = cand_result["cost_stress"]
+                                    fresh_sess["worker_pid"] = os.getpid()
+                                    fresh_sess["worker_heartbeat_utc"] = datetime.now(timezone.utc).isoformat()
+                                    fresh_sess["latest_activity"] = (
+                                        f"Completed {cand['strategy_name']} ({cand['timeframe']}): val net "
+                                        f"${vm['net_profit_usd']:+.2f}, {vm['trade_count']} trades, "
+                                        f"1.5x stress ${cs['1_5x_net_usd']:+.2f} -> {cand_result['qualification']['status']}."
+                                    )
+                                    fresh_sess["latest_discovery"] = fresh_sess["latest_activity"]
+                                    session_store.save_session(fresh_sess)
+                                    research_jobs_processed += 1
+
+                                    if qjob_id:
+                                        def _mark_done(j: QueuedResearchJob) -> None:
+                                            if j.status == "running":
+                                                assert_valid_job_transition(j.status, "completed")
+                                                j.status = "completed"
+                                                j.result_persisted = True
+                                                j.finished_at_utc = datetime.now(timezone.utc).isoformat()
+                                                j.result_summary = {
+                                                    "qualification_status": cand_result["qualification"]["status"],
+                                                    "validation_net_usd": vm["net_profit_usd"],
+                                                    "validation_trades": vm["trade_count"],
+                                                    "val_1_5x_net_usd": cs["1_5x_net_usd"],
+                                                    "result_path": cand_rel.as_posix(),
+                                                }
+                                        try:
+                                            worker.mutate_job_atomic(str(qjob_id), _mark_done)
+                                        except Exception:
+                                            pass
+
+                                    # If that was the final queued candidate and session wasn't cancelled, finalize immediately!
+                                    rem_cands = [
+                                        sc for sc in (fresh_sess.get("candidates") or []) if sc.get("status") == "queued"
+                                    ]
+                                    if not rem_cands and fresh_sess.get("state") in ("QUEUED", "RUNNING"):
+                                        fresh_sess["state"] = "REVIEWING"
+                                        fresh_sess["current_stage"] = "REVIEWING"
+                                        session_store.save_session(fresh_sess)
+                                        try:
+                                            finalize_research_session(
+                                                storage=storage,
+                                                session_store=session_store,
+                                                session=fresh_sess,
+                                                terminal_state="COMPLETED",
+                                                admit_eligible_memory=True,
+                                            )
+                                            _finish_worker_queue_idle()
+                                            workload_state = EngineBWorkloadState.COMPLETED
+                                            activity = f"research_session_completed:{sid}"
+                                            control_store.set_state(
+                                                EngineBWorkloadState.COMPLETED,
+                                                task_id=sid,
+                                                summary=activity,
+                                                research_phase=ResearchOrchestrationPhase.COMPLETED,
+                                            )
+                                        except Exception as fin_exc:
+                                            fresh_sess["state"] = "FAILED"
+                                            fresh_sess["current_stage"] = "FAILED"
+                                            fresh_sess["ended_at_utc"] = datetime.now(timezone.utc).isoformat()
+                                            fresh_sess["failure_reason"] = f"Finalization error: {type(fin_exc).__name__}: {fin_exc}"
+                                            fresh_sess["outcome_summary"] = fresh_sess["failure_reason"]
+                                            session_store.save_session(fresh_sess)
+                                            _finish_worker_queue_idle()
+                                            workload_state = EngineBWorkloadState.FAILED
+                                            control_store.set_state(
+                                                EngineBWorkloadState.FAILED,
+                                                task_id=sid,
+                                                failure_reason=fresh_sess["failure_reason"],
+                                            )
+                                except TimeoutError as exc:
+                                    # Deadline hit mid-candidate: checkpoint safely without losing prior completed candidates
+                                    fresh_sess = session_store.load_session(sid) or active_sess
+                                    for sc in fresh_sess.get("candidates") or []:
+                                        if sc.get("status") in ("queued", "running"):
+                                            sc["status"] = "skipped_deadline"
+                                            if sc.get("job_id"):
+                                                try:
+                                                    worker.cancel_job(str(sc["job_id"]))
+                                                except Exception:
+                                                    pass
+                                    done_n = int(fresh_sess.get("completed_evaluations") or 0)
+                                    term_st = "PARTIAL" if done_n > 0 else "FAILED"
+                                    finalize_research_session(
+                                        storage=storage,
+                                        session_store=session_store,
+                                        session=fresh_sess,
+                                        terminal_state=term_st,
+                                        outcome_note=f"{exc} ({done_n}/{fresh_sess.get('planned_evaluations')} evaluations preserved).",
+                                        admit_eligible_memory=(done_n > 0),
+                                    )
+                                    _finish_worker_queue_idle()
+                                    workload_state = EngineBWorkloadState.COMPLETED if done_n > 0 else EngineBWorkloadState.FAILED
+                                except Exception as exc:
+                                    # Record candidate error honestly in queue & session
+                                    fresh_sess = session_store.load_session(sid) or active_sess
+                                    for sc in fresh_sess.get("candidates") or []:
+                                        if sc.get("candidate_id") == cid:
+                                            sc["status"] = "failed"
+                                            sc["error"] = f"{type(exc).__name__}: {exc}"
+                                    fresh_sess["latest_activity"] = f"Candidate {cid} failed: {type(exc).__name__}: {exc}"
+                                    session_store.save_session(fresh_sess)
+                                    if qjob_id:
+                                        def _mark_fail(j: QueuedResearchJob) -> None:
+                                            if j.status in ("queued", "validating", "running"):
+                                                assert_valid_job_transition(j.status, "failed")
+                                                j.status = "failed"
+                                                j.finished_at_utc = datetime.now(timezone.utc).isoformat()
+                                                j.error_message = f"{type(exc).__name__}: {exc}"
+                                        try:
+                                            worker.mutate_job_atomic(str(qjob_id), _mark_fail)
+                                        except Exception:
+                                            pass
+
+                # 1b. Process at most one legacy standalone local deterministic job (session_id is None)
                 if allow_local_research_jobs:
                     w_state = worker.load_state()
                     if w_state.enabled and not w_state.emergency_stop:
                         queue = worker.load_queue()
                         local_queued = [
                             j for j in queue
-                            if j.status == "queued" and j.requested_provider == "local_deterministic"
+                            if j.status == "queued"
+                            and j.requested_provider == "local_deterministic"
+                            and j.session_id is None
                         ]
                         cancel_target = ctrl.get("cancel_requested_job_id")
                         if cancel_target and any(j.job_id == cancel_target for j in local_queued):

@@ -85,6 +85,7 @@ from agents.roles import (
 )
 from backtesting.models import CostModel, RiskConfig
 from backtesting.strategies.baselines import STRATEGY_REGISTRY, create_strategy
+from backtesting.strategies.rc3_primitives import ALL_APPROVED_RESEARCH_STRATEGIES, create_research_strategy
 from engine.config import get_instrument_spec
 from engine.data.market_library import HistoricalMarketLibrary
 from engine.data.protocol import (
@@ -258,6 +259,8 @@ class QueuedResearchJob:
     error_message: str | None = None
     result_summary: dict[str, Any] | None = None
     report_path: str | None = None
+    session_id: str | None = None
+    candidate_id: str | None = None
 
 
 CANONICAL_AGENT_ROLES: tuple[str, ...] = (
@@ -437,7 +440,7 @@ def validate_job_configuration(
     if reasoning_mode not in VALID_REASONING_MODES:
         raise ValueError(f"Unsupported reasoning_mode [{reasoning_mode}]; allowed: {', '.join(VALID_REASONING_MODES)}.")
 
-    if strategy_override is not None and strategy_override not in STRATEGY_REGISTRY:
+    if strategy_override is not None and strategy_override not in ALL_APPROVED_RESEARCH_STRATEGIES:
         raise ValueError(f"Unsupported strategy_override [{strategy_override}].")
 
     validated_pinned: dict[str, Any] | None = None
@@ -1201,6 +1204,9 @@ class BackgroundResearchWorker:
         dataset_id: str | None = None,
         dataset_sha256: str | None = None,
         reconsideration_reason: str | None = None,
+        session_id: str | None = None,
+        candidate_id: str | None = None,
+        fail_on_holdout_exposure_overlap: bool | None = None,
     ) -> QueuedResearchJob:
         safe_ds = self.storage.resolve_safe_path(dataset_path)
         if not safe_ds.is_file():
@@ -1279,6 +1285,7 @@ class BackgroundResearchWorker:
                 dataset_sha256=resolved_sha,
                 end_utc=end_utc,
                 unlock_final_holdout=bool(unlock_final_holdout),
+                fail_on_holdout_exposure_overlap=fail_on_holdout_exposure_overlap,
             )
             eval_manifest_fp = str(eval_manifest["evaluation_manifest_fingerprint"])
             elig_subset_fp = str(eval_manifest["eligible_subset_fingerprint"])
@@ -1299,8 +1306,8 @@ class BackgroundResearchWorker:
 
         if validated_pinned is not None:
             resolved_params = dict(validated_pinned)
-        elif strategy_override and strategy_override in STRATEGY_REGISTRY:
-            resolved_params = dict(create_strategy(strategy_override, {}).params)
+        elif strategy_override and strategy_override in ALL_APPROVED_RESEARCH_STRATEGIES:
+            resolved_params = dict(create_research_strategy(strategy_override, {}).params)
         else:
             resolved_params = {}
 
@@ -1361,6 +1368,8 @@ class BackgroundResearchWorker:
             dataset_sha256=resolved_sha,
             reconsideration_reason=reconsideration_reason,
             retry_eligible=(requested_provider != "nvidia_nim"),
+            session_id=session_id,
+            candidate_id=candidate_id,
         )
         job.config_fingerprint = compute_job_config_fingerprint(
             _job_config_dict(

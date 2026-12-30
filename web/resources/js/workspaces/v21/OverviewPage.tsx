@@ -70,8 +70,38 @@ export default function OverviewPage({
     const powerOn = Boolean(controls?.power_ai?.powered_on);
     const dgState = controls?.data_gathering?.state ?? 'OFF';
     const resCtrl = controls?.ai_research;
-    const resRunning = resCtrl?.state === 'RUNNING';
-    const resPaused = resCtrl?.state === 'PAUSED';
+    const resState = (resCtrl?.state ?? 'OFF').toUpperCase();
+    const resRunning = resState === 'QUEUED' || resState === 'RUNNING' || resState === 'REVIEWING';
+    const resPaused = resState === 'PAUSED';
+    const resFailed = resState === 'FAILED';
+    const resBadgeLabel =
+        resState === 'QUEUED'
+            ? 'Queued'
+            : resState === 'RUNNING'
+            ? 'Researching'
+            : resState === 'REVIEWING'
+            ? 'Reviewing'
+            : resState === 'PAUSED'
+            ? 'Paused'
+            : resState === 'COMPLETED'
+            ? 'Completed'
+            : resState === 'PARTIAL'
+            ? 'Partial'
+            : resState === 'FAILED'
+            ? 'Failed'
+            : resState === 'CANCELLED'
+            ? 'Cancelled'
+            : 'Standby';
+    const resBadgeTone: 'success' | 'warning' | 'error' | 'info' | 'neutral' =
+        resRunning
+            ? 'info'
+            : resPaused || resState === 'PARTIAL'
+            ? 'warning'
+            : resState === 'COMPLETED'
+            ? 'success'
+            : resFailed
+            ? 'error'
+            : 'neutral';
     const autoCtrl = controls?.auto_trading;
 
     const openPositions = useMemo(
@@ -310,21 +340,23 @@ export default function OverviewPage({
                                     </h2>
                                     <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                                         {resRunning || resPaused
-                                            ? `${resCtrl?.preset ?? 'standard'} · ${fmtDuration(resCtrl?.remaining_seconds)} left`
+                                            ? `${resCtrl?.completed_evaluations ?? 0}/${resCtrl?.planned_evaluations ?? 0} evals · ${fmtDuration(resCtrl?.remaining_seconds)} left`
+                                            : resCtrl?.completed_backtests
+                                            ? `${resCtrl.completed_evaluations}/${resCtrl.planned_evaluations} evals (${resCtrl.completed_backtests} runs)`
                                             : 'Local deterministic default'}
                                     </div>
                                 </div>
                             </div>
-                            <StatusBadge
-                                label={resRunning ? 'Researching' : resPaused ? 'Paused' : 'Standby'}
-                                tone={resRunning ? 'info' : resPaused ? 'warning' : 'neutral'}
-                                compact
-                            />
+                            <StatusBadge label={resBadgeLabel} tone={resBadgeTone} compact />
                         </div>
-                        <p className="text-xs leading-snug m-0 truncate" style={{ color: 'var(--text-secondary)' }} title={resCtrl?.objective ?? undefined}>
-                            {resRunning || resPaused
-                                ? resCtrl?.objective ?? 'Evaluating XAUUSD candidate rules.'
-                                : 'Run timed research (5m–60m) with strict validation rules.'}
+                        <p className="text-xs leading-snug m-0 truncate" style={{ color: resFailed ? 'var(--error)' : 'var(--text-secondary)' }} title={resCtrl?.worker_error ?? resCtrl?.latest_activity ?? resCtrl?.objective ?? undefined}>
+                            {resFailed
+                                ? resCtrl?.worker_error ?? 'Research session failed — open AI Laboratory for details.'
+                                : resRunning || resPaused
+                                ? resCtrl?.current_strategy
+                                    ? `Evaluating ${resCtrl.current_strategy}…`
+                                    : resCtrl?.latest_activity ?? resCtrl?.objective ?? 'Evaluating XAUUSD candidate rules.'
+                                : resCtrl?.outcome_summary ?? 'Run timed research (5m–60m) with strict validation rules.'}
                         </p>
                         <div className="flex items-center gap-1.5">
                             {!resRunning && !resPaused ? (
@@ -549,17 +581,17 @@ export default function OverviewPage({
                                     AI Researcher
                                 </h2>
                             </div>
-                            <StatusBadge
-                                label={resRunning ? 'Researching' : resPaused ? 'Paused' : 'Idle'}
-                                tone={resRunning ? 'info' : resPaused ? 'warning' : 'neutral'}
-                                compact
-                            />
+                            <StatusBadge label={resBadgeLabel} tone={resBadgeTone} compact />
                         </div>
-                        <p className="mt-2.5 text-xs leading-relaxed m-0" style={{ color: 'var(--text-secondary)' }}>
-                            {resRunning
-                                ? `${resCtrl?.objective ?? 'Comparing gold strategy candidates.'} (${resCtrl?.completed_evaluations ?? 0} of ${resCtrl?.planned_evaluations ?? 10} evaluations completed.)`
+                        <p className="mt-2.5 text-xs leading-relaxed m-0" style={{ color: resFailed ? 'var(--error)' : 'var(--text-secondary)' }}>
+                            {resFailed
+                                ? resCtrl?.worker_error ?? 'Last research session failed before completing evaluations.'
+                                : resRunning
+                                ? `${resCtrl?.current_strategy ? `Evaluating ${resCtrl.current_strategy}` : resCtrl?.objective ?? 'Comparing gold strategy candidates.'} (${resCtrl?.completed_evaluations ?? 0}/${resCtrl?.planned_evaluations ?? 0} evals · ${resCtrl?.completed_backtests ?? 0} backtests)`
                                 : resPaused
-                                ? `Research session paused at ${resCtrl?.completed_evaluations ?? 0} of ${resCtrl?.planned_evaluations ?? 10} evaluations. Resume whenever ready.`
+                                ? `Research session paused at ${resCtrl?.completed_evaluations ?? 0} of ${resCtrl?.planned_evaluations ?? 0} evaluations. Resume whenever ready.`
+                                : resCtrl?.outcome_summary
+                                ? resCtrl.outcome_summary
                                 : `Waiting for you to start a research session. ${props.overview.memory_entries_total} research findings and ${props.overview.backtests_completed} backtests preserved locally.`}
                         </p>
                         {(resRunning || resPaused) && (
@@ -568,7 +600,7 @@ export default function OverviewPage({
                                     <div
                                         className="h-full rounded-full transition-all"
                                         style={{
-                                            width: `${Math.min(100, Math.round(((resCtrl?.completed_evaluations ?? 0) / Math.max(1, resCtrl?.planned_evaluations ?? 10)) * 100))}%`,
+                                            width: `${Math.min(100, Math.round(((resCtrl?.completed_evaluations ?? 0) / Math.max(1, resCtrl?.planned_evaluations ?? 1)) * 100))}%`,
                                             background: 'var(--accent)',
                                         }}
                                     />
@@ -719,14 +751,36 @@ export default function OverviewPage({
                         </h2>
                         <button
                             type="button"
-                            onClick={() => onNavigate('laboratory', 'experiments')}
+                            onClick={() => onNavigate('laboratory', 'research')}
                             className="text-xs font-bold cursor-pointer"
                             style={{ color: 'var(--accent)' }}
                         >
                             View All
                         </button>
                     </div>
-                    {latestExperiment ? (
+                    {(resCtrl?.history?.length ?? 0) > 0 ? (
+                        (() => {
+                            const lastSess = resCtrl!.history[resCtrl!.history.length - 1];
+                            return (
+                                <div className="cf-card-soft p-3 space-y-2 text-xs">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <strong className="truncate" style={{ color: 'var(--text-primary)' }}>
+                                            {lastSess.objective ?? lastSess.session_id}
+                                        </strong>
+                                        <StatusBadge label={lastSess.status.replace(/_/g, ' ')} tone={lastSess.status === 'completed' ? 'success' : lastSess.status === 'failed' ? 'error' : 'info'} compact />
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                                        <span>XAUUSD · {lastSess.preset} ({lastSess.target_duration_minutes}m)</span>
+                                        <span>{lastSess.completed_evaluations}/{lastSess.planned_evaluations ?? lastSess.completed_evaluations} evals</span>
+                                        {lastSess.completed_backtests ? <span>{lastSess.completed_backtests} backtests</span> : null}
+                                    </div>
+                                    <p className="m-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                        {lastSess.outcome_summary ?? 'Open AI Laboratory -> Research to inspect the full session report.'}
+                                    </p>
+                                </div>
+                            );
+                        })()
+                    ) : latestExperiment ? (
                         <div className="cf-card-soft p-3 space-y-2 text-xs">
                             <div className="flex items-center justify-between gap-2">
                                 <strong className="truncate" style={{ color: 'var(--text-primary)' }}>

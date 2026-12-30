@@ -26,7 +26,7 @@ class TraderFirstV21Test extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '2.1.0')
+            ->assertJsonPath('version', '2.1.2')
             ->assertJsonPath('v21_trader_workspace.primary_instrument', 'XAUUSD')
             ->assertJsonPath('v21_trader_workspace.experiment_7_removed_from_active_roadmap', true)
             ->assertJsonPath('v21_trader_workspace.historical_eurusd_archives_preserved', true)
@@ -38,9 +38,37 @@ class TraderFirstV21Test extends TestCase
             ->assertJsonCount(6, 'v21_trader_workspace.experiment_roadmap');
     }
 
+    private function seedPreExposureXauusdParquet(string $dataRoot): void
+    {
+        $python = (string) config('confluence.python_bin');
+        $repo = (string) config('confluence.repo_root');
+        $script = <<<'PY'
+import sys, pathlib
+import numpy as np, pandas as pd
+root = pathlib.Path(sys.argv[1])
+out = root / "market_data" / "processed" / "XAUUSD_H1_20250101_20250601_phpunit.parquet"
+out.parent.mkdir(parents=True, exist_ok=True)
+rng = np.random.default_rng(7)
+n = 360
+ts = pd.date_range("2025-01-01T00:00:00Z", periods=n, freq="1h", tz="UTC")
+close = 2650.0 + np.cumsum(rng.normal(0.05, 3.5, size=n))
+open_p = np.roll(close, 1); open_p[0] = close[0]
+high = np.maximum(open_p, close) + np.abs(rng.normal(2.0, 1.0, size=n))
+low = np.minimum(open_p, close) - np.abs(rng.normal(2.0, 1.0, size=n))
+pd.DataFrame({
+    "timestamp_utc": ts, "open": open_p, "high": high, "low": low, "close": close,
+    "tick_volume": rng.integers(50, 400, size=n), "spread": np.full(n, 20.0),
+}).to_parquet(out, index=False)
+PY;
+        \Illuminate\Support\Facades\Process::path($repo)
+            ->timeout(30)
+            ->run([$python, '-c', $script, $dataRoot])
+            ->throw();
+    }
+
     public function test_v21_four_primary_controls_enforce_safety_idempotency_and_block_auto_trading_bypass(): void
     {
-        $this->makeIsolatedDataRoot('confluence_v21_controls');
+        $tmpRoot = $this->makeIsolatedDataRoot('confluence_v21_controls');
 
         // 1. Power AI start -> safe observation mode, duplicate rejected, stop succeeds
         $pStart = $this->withServerVariables(['REMOTE_ADDR' => '127.0.0.1'])
@@ -62,7 +90,7 @@ class TraderFirstV21Test extends TestCase
             ->assertJsonPath('sealed_holdout_locked', true)
             ->assertJsonPath('quarantined_observations_locked', 2721);
 
-        // 3. AI Research: external NVIDIA without grant -> HTTP 403; Local Quick 5m -> starts, pauses, resumes, stops
+        // 3. AI Research: external NVIDIA without grant -> HTTP 403; empty datasets -> 409; Local Quick 5m on real Parquet -> queues, pauses, resumes, cancels
         $nv = $this->withServerVariables(['REMOTE_ADDR' => '127.0.0.1'])
             ->postJson('/research/v21/control', [
                 'control' => 'ai_research',
@@ -72,6 +100,18 @@ class TraderFirstV21Test extends TestCase
             ]);
         $nv->assertStatus(403)->assertJsonPath('code', 'EXTERNAL_APPROVAL_REQUIRED');
 
+        // Without approved historical Parquet datasets, V2.1.2 MUST refuse timer-only start!
+        $noDs = $this->withServerVariables(['REMOTE_ADDR' => '127.0.0.1'])
+            ->postJson('/research/v21/control', [
+                'control' => 'ai_research',
+                'action' => 'start',
+                'preset' => 'quick',
+                'objective' => 'Should fail without datasets',
+            ]);
+        $noDs->assertStatus(409)->assertJsonPath('code', 'no_eligible_xauusd_datasets');
+
+        $this->seedPreExposureXauusdParquet($tmpRoot);
+
         $rStart = $this->withServerVariables(['REMOTE_ADDR' => '127.0.0.1'])
             ->postJson('/research/v21/control', [
                 'control' => 'ai_research',
@@ -80,9 +120,10 @@ class TraderFirstV21Test extends TestCase
                 'objective' => 'Test XAUUSD structure under 1.5x costs',
             ]);
         $rStart->assertOk()
-            ->assertJsonPath('state', 'RUNNING')
+            ->assertJsonPath('state', 'QUEUED')
             ->assertJsonPath('target_duration_minutes', 5)
             ->assertJsonPath('scientific_thresholds_preserved', true);
+        $this->assertGreaterThan(0, (int) $rStart->json('enqueued_jobs'));
 
         $this->withServerVariables(['REMOTE_ADDR' => '127.0.0.1'])
             ->postJson('/research/v21/control', ['control' => 'ai_research', 'action' => 'pause'])
@@ -97,7 +138,7 @@ class TraderFirstV21Test extends TestCase
         $this->withServerVariables(['REMOTE_ADDR' => '127.0.0.1'])
             ->postJson('/research/v21/control', ['control' => 'ai_research', 'action' => 'stop'])
             ->assertOk()
-            ->assertJsonPath('state', 'OFF');
+            ->assertJsonPath('state', 'CANCELLED');
 
         // 4. Auto Trading browser toggle bypass MUST be rejected with HTTP 403!
         $autoBypass = $this->withServerVariables(['REMOTE_ADDR' => '127.0.0.1'])

@@ -307,6 +307,159 @@ export interface V21SmallBalanceFeasibility {
     rounded_up_prohibited: boolean;
 }
 
+export interface V212ResearchCandidateReport {
+    candidate_id: string;
+    blueprint_id: string;
+    family: string;
+    symbol: string;
+    timeframe: string;
+    strategy_name: string;
+    params: Record<string, unknown>;
+    risk_config: Record<string, unknown>;
+    dataset: {
+        filename: string;
+        path: string;
+        sha256: string;
+        exclusive_cutoff_utc: string;
+        holdout_rows_accessed: number;
+        manifest_fingerprint?: string | null;
+        training_period: { start_utc: string; end_utc: string; bars: number };
+        validation_period: { start_utc: string; end_utc: string; bars: number };
+    };
+    training_metrics: {
+        trade_count: number;
+        net_profit_usd: number;
+        win_rate_pct: number | null;
+        profit_factor: number | null;
+        expectancy_usd: number | null;
+        max_drawdown_pct: number;
+        drawdown_halted: boolean;
+    };
+    validation_metrics: {
+        trade_count: number;
+        net_profit_usd: number;
+        total_return_pct: number | null;
+        win_rate_pct: number | null;
+        profit_factor: number | null;
+        expectancy_usd: number | null;
+        max_drawdown_pct: number;
+        sharpe_ratio: number | null;
+        total_costs_usd: number;
+        exposure_pct: number | null;
+        drawdown_halted: boolean;
+        exceeds_5pct_demo_halt: boolean;
+    };
+    cost_stress: {
+        '1_0x_net_usd': number;
+        '1_0x_dd_pct': number;
+        '1_5x_net_usd': number;
+        '1_5x_dd_pct': number;
+        '1_5x_trades': number;
+        '2_0x_net_usd': number;
+        '2_0x_dd_pct': number;
+        '2_0x_trades': number;
+        survives_1_5x: boolean;
+        survives_2_0x: boolean;
+    };
+    benchmark_comparison: {
+        passive_long_net_usd: number;
+        passive_long_dd_pct: number | null;
+        cash_net_usd: number;
+        exposure_matched_net_usd: number;
+        excess_vs_passive_long_usd: number;
+        excess_vs_exposure_matched_usd: number;
+        benchmark_gate_passed: boolean;
+    };
+    statistical_validation: {
+        moving_block_bootstrap?: {
+            ci95_low?: number | null;
+            ci95_high?: number | null;
+            mean_pnl?: number | null;
+            status?: string;
+            reason?: string;
+        } | null;
+        session_holm?: {
+            raw_p_value?: number | null;
+            holm_adjusted_p_value?: number | null;
+            holm_adjusted_p?: number | null;
+            reject_null?: boolean;
+            status?: string;
+            reason?: string;
+        } | null;
+        session_dsr?: {
+            dsr_probability?: number | null;
+            status?: string;
+            reason?: string;
+        } | null;
+    };
+    qualification: {
+        status: string;
+        failed_gates: string[];
+        rejection_reasons?: string[];
+    };
+    duration_seconds: number;
+}
+
+export interface V212ResearchSessionReport {
+    schema_version: string;
+    session_id: string;
+    objective: string;
+    status: string;
+    outcome_summary: string;
+    provider_requested: string;
+    provider_actual: string;
+    provider_disclosure: string;
+    preset: string;
+    target_duration_minutes: number;
+    started_at_utc: string | null;
+    ended_at_utc: string | null;
+    datasets_used: Record<
+        string,
+        {
+            filename?: string;
+            timeframe?: string;
+            pre_exposure_bars?: number;
+            period_start_utc?: string;
+            period_end_utc?: string;
+            sha256?: string;
+        }
+    >;
+    exclusive_holdout_cutoff_utc: string;
+    holdout_rows_accessed: number;
+    qualification_thresholds: Record<string, unknown>;
+    multiple_testing: {
+        cumulative_n_trials: number;
+        cross_trial_sharpe_std: number | null;
+        session_tested_candidates: number;
+    };
+    counts: {
+        planned_evaluations: number;
+        completed_evaluations: number;
+        completed_backtests: number;
+        qualified_candidates: number;
+        rejected_candidates: number;
+        inconclusive_candidates: number;
+        memory_admitted: number;
+        memory_rejected: number;
+    };
+    production_strategy_gate: string;
+    auto_promotion_permitted: boolean;
+    candidates: V212ResearchCandidateReport[];
+    evidence_supported_findings: string[];
+    proposed_next_research_direction: string;
+    memory_governance_outcomes: Array<{
+        candidate_id: string;
+        strategy_name: string;
+        timeframe: string;
+        decision: string;
+        memory_entry_id?: string;
+        category?: string;
+        epistemic_label?: string;
+        reasons?: string[];
+    }>;
+    generated_at_utc: string;
+}
+
 export interface V21TraderWorkspacePayload {
     primary_instrument: string;
     experiment_7_removed_from_active_roadmap: boolean;
@@ -363,10 +516,28 @@ export interface V21TraderWorkspacePayload {
             started_at_utc: string | null;
             paused_at_utc: string | null;
             deadline_utc: string | null;
+            ended_at_utc?: string | null;
+            current_stage?: string | null;
+            current_strategy?: string | null;
+            current_candidate_id?: string | null;
             completed_evaluations: number;
             planned_evaluations: number;
+            completed_backtests?: number;
+            qualified_count?: number;
+            rejected_count?: number;
+            inconclusive_count?: number;
+            worker_pid?: number | null;
+            worker_alive?: boolean;
+            worker_heartbeat_utc?: string | null;
+            worker_error?: string | null;
+            latest_activity?: string | null;
             latest_discovery: string | null;
             current_blocker: string | null;
+            report_available?: boolean;
+            report_path?: string | null;
+            memory_admissions_count?: number;
+            memory_rejections_count?: number;
+            outcome_summary?: string | null;
             scientific_thresholds_preserved: boolean;
             presets: Record<string, number>;
             history: Array<{
@@ -377,6 +548,13 @@ export interface V21TraderWorkspacePayload {
                 provider: string;
                 status: string;
                 completed_evaluations: number;
+                planned_evaluations?: number;
+                completed_backtests?: number;
+                qualified_count?: number;
+                rejected_count?: number;
+                inconclusive_count?: number;
+                report_available?: boolean;
+                outcome_summary?: string | null;
                 ended_at_utc: string;
             }>;
             plain_status: V21PlainStatus;

@@ -195,54 +195,99 @@ def test_v21_data_gathering_states_and_holdout_quarantine_protection(tmp_path: P
     assert r_off["state"] == "OFF"
 
 
+def _seed_pre_exposure_xauusd_parquet(storage: ResearchStorage, *, timeframe: str = "H1", bars: int = 360) -> Path:
+    import numpy as np
+    import pandas as pd
+
+    rng = np.random.default_rng(42)
+    step = "1h" if timeframe == "H1" else ("15min" if timeframe == "M15" else "4h")
+    ts = pd.date_range("2025-01-01T00:00:00Z", periods=bars, freq=step, tz="UTC")
+    close = 2650.0 + np.cumsum(rng.normal(0.05, 4.0, size=bars))
+    open_p = np.roll(close, 1)
+    open_p[0] = close[0]
+    high = np.maximum(open_p, close) + np.abs(rng.normal(2.0, 1.5, size=bars))
+    low = np.minimum(open_p, close) - np.abs(rng.normal(2.0, 1.5, size=bars))
+    df = pd.DataFrame(
+        {
+            "timestamp_utc": ts,
+            "open": open_p,
+            "high": high,
+            "low": low,
+            "close": close,
+            "tick_volume": rng.integers(50, 500, size=bars),
+            "spread": np.full(bars, 20.0),
+        }
+    )
+    rel = Path(f"market_data/processed/XAUUSD_{timeframe}_20250101_20250601_test.parquet")
+    out = storage.resolve_safe_path(rel)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(out, index=False)
+    return out
+
+
 def test_v21_ai_research_duration_presets_pause_resume_cancel_timeout_and_external_block(tmp_path: Path):
     storage = ResearchStorage(tmp_path / "res_lab")
     ctrl = LabControlManager(storage)
     t0 = datetime(2026, 12, 31, 10, 0, 0, tzinfo=timezone.utc)
 
     # External NVIDIA without active scoped grant MUST be blocked
-    nv_block = ctrl.ai_research_control("start", preset="quick", provider="nvidia_nim", now_utc=t0)
+    nv_block = ctrl.ai_research_control("start", preset="quick", provider="nvidia_nim", now_utc=t0, spawn_worker=False)
     assert nv_block["ok"] is False
     assert nv_block["code"] == "EXTERNAL_APPROVAL_REQUIRED"
 
     # Out-of-bounds custom duration rejected
-    bad_custom = ctrl.ai_research_control("start", preset="custom", custom_minutes=500, now_utc=t0)
+    bad_custom = ctrl.ai_research_control("start", preset="custom", custom_minutes=500, now_utc=t0, spawn_worker=False)
     assert bad_custom["ok"] is False
     assert bad_custom["code"] == "invalid_duration"
 
-    # Start Quick (5 min) local deterministic session -> identical scientific thresholds preserved!
-    started = ctrl.ai_research_control("start", objective="Test XAUUSD H1 breakout", preset="quick", now_utc=t0)
+    # V2.1.2 anti-timer-only check: missing validated datasets MUST fail closed
+    no_ds = ctrl.ai_research_control("start", preset="quick", now_utc=t0, spawn_worker=False)
+    assert no_ds["ok"] is False
+    assert no_ds["code"] == "no_eligible_xauusd_datasets"
+
+    # Seed approved pre-exposure XAUUSD H1 dataset
+    _seed_pre_exposure_xauusd_parquet(storage, timeframe="H1", bars=360)
+
+    # Start Quick (5 min) local deterministic session -> enqueues real jobs & preserves scientific thresholds!
+    started = ctrl.ai_research_control(
+        "start", objective="Test XAUUSD H1 breakout", preset="quick", now_utc=t0, spawn_worker=False
+    )
     assert started["ok"] is True
+    assert started["state"] == "QUEUED"
+    assert started["enqueued_jobs"] >= 1
     assert started["target_duration_minutes"] == 5
     assert started["target_duration_seconds"] == 300
     assert started["provider"] == "local_deterministic"
     assert started["scientific_thresholds_preserved"] is True
 
     # Duplicate research session rejected
-    dup = ctrl.ai_research_control("start", preset="standard", now_utc=t0 + timedelta(seconds=10))
+    dup = ctrl.ai_research_control("start", preset="standard", now_utc=t0 + timedelta(seconds=10), spawn_worker=False)
     assert dup["ok"] is False
     assert dup["code"] == "duplicate_research_rejected"
 
     # Pause at +60s, resume at +120s -> paused duration excluded from elapsed budget!
-    paused = ctrl.ai_research_control("pause", now_utc=t0 + timedelta(seconds=60))
+    paused = ctrl.ai_research_control("pause", now_utc=t0 + timedelta(seconds=60), spawn_worker=False)
     assert paused["ok"] is True and paused["state"] == "PAUSED"
     assert paused["elapsed_seconds"] == pytest.approx(60.0, abs=0.5)
 
-    resumed = ctrl.ai_research_control("resume", now_utc=t0 + timedelta(seconds=120))
+    resumed = ctrl.ai_research_control("resume", now_utc=t0 + timedelta(seconds=120), spawn_worker=False)
     assert resumed["ok"] is True and resumed["state"] == "RUNNING"
 
-    # At +350s wall time (290s active < 300s target), still running; at +370s wall (310s active >= 300s), timeout completes!
-    still = ctrl.ai_research_control("status", now_utc=t0 + timedelta(seconds=350))
+    # At +350s wall time (290s active < 300s target), still running;
+    # At +370s wall (310s active >= 300s) with ZERO completed evaluations, V2.1.2 MUST report FAILED (never fake COMPLETED)!
+    still = ctrl.ai_research_control("status", now_utc=t0 + timedelta(seconds=350), spawn_worker=False)
     assert still["state"] == "RUNNING"
-    expired = ctrl.ai_research_control("status", now_utc=t0 + timedelta(seconds=370))
-    assert expired["state"] == "COMPLETED_TIME_BOUNDED"
+    expired = ctrl.ai_research_control("status", now_utc=t0 + timedelta(seconds=370), spawn_worker=False)
+    assert expired["state"] == "FAILED"
     assert len(expired["history"]) == 1
 
-    # Start Custom (20m) and cancel cleanly
-    started2 = ctrl.ai_research_control("start", preset="custom", custom_minutes=20, now_utc=t0 + timedelta(seconds=400))
+    # Start Custom (20m) and cancel cleanly -> CANCELLED
+    started2 = ctrl.ai_research_control(
+        "start", preset="custom", custom_minutes=20, now_utc=t0 + timedelta(seconds=400), spawn_worker=False
+    )
     assert started2["ok"] is True and started2["target_duration_minutes"] == 20
-    stopped = ctrl.ai_research_control("stop", now_utc=t0 + timedelta(seconds=450))
-    assert stopped["ok"] is True and stopped["state"] == "OFF"
+    stopped = ctrl.ai_research_control("stop", now_utc=t0 + timedelta(seconds=450), spawn_worker=False)
+    assert stopped["ok"] is True and stopped["state"] == "CANCELLED"
     assert len(stopped["history"]) == 2
 
 
@@ -447,7 +492,7 @@ def test_v21_small_demo_balances_never_round_volume_upward():
 def test_v21_status_snapshot_six_experiments_and_genesis_iii_reconciliation(tmp_path: Path):
     storage = ResearchStorage(tmp_path / "snap_lab")
     snap = build_v18_laboratory_snapshot(storage, probe_mt5_readonly=False)
-    assert snap["version"] == "2.1.0"
+    assert snap["version"] == "2.1.2"
 
     v21 = snap["v21_trader_workspace"]
     assert v21["primary_instrument"] == "XAUUSD"

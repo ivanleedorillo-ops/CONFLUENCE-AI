@@ -56,7 +56,7 @@ export default function Dashboard(props: DashboardProps) {
     const [controlBusy, setControlBusy] = useState(false);
     const [controlNotice, setControlNotice] = useState<{ tone: 'success' | 'warning' | 'error'; message: string } | null>(null);
 
-    const { status: v19, error: statusError, refresh: refreshV19 } = useV19LiveStatus(6000);
+    const { status: v19, error: statusError, refresh: refreshV19 } = useV19LiveStatus(4000);
 
     const applyTheme = useCallback((next: ThemeMode) => {
         setThemeState(next);
@@ -221,6 +221,7 @@ export default function Dashboard(props: DashboardProps) {
                             uiMode={uiMode}
                             initialTab={activeTab}
                             controlBusy={controlBusy}
+                            controlNotice={controlNotice}
                             onControl={handleControl}
                         />
                     )}

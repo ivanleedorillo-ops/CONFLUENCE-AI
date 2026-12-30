@@ -46,6 +46,10 @@ Route::post('/research/paper/{id}/stop', [PaperController::class, 'stop'])->wher
 Route::get('/api/v18/status', [Mt5LaboratoryController::class, 'status'])->name('api.v18.status');
 Route::post('/research/v18/session/control', [Mt5LaboratoryController::class, 'controlSession'])->name('research.v18.session.control');
 Route::post('/research/v21/control', [Mt5LaboratoryController::class, 'controlV21'])->name('research.v21.control');
+Route::get('/api/v21/research/sessions', [Mt5LaboratoryController::class, 'researchSessions'])->name('api.v21.research.sessions');
+Route::get('/api/v21/research/sessions/{sessionId}', [Mt5LaboratoryController::class, 'researchSessionReport'])
+    ->where('sessionId', '[a-zA-Z0-9_-]{4,64}')
+    ->name('api.v21.research.sessions.show');
 
 // V2.1.1 Strictly Read-Only Real-Time Gold Chart API (never submits broker orders)
 Route::prefix('api/v21/chart')->name('api.v21.chart.')->group(function () {

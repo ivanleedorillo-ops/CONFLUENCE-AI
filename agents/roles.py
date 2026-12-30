@@ -95,6 +95,12 @@ APPROVED_STRATEGY_PARAM_KEYS: dict[str, set[str]] = {
     "ma_crossover": {"fast_window", "slow_window", "allow_short", "direction_mode"},
     "rsi_signal": {"window", "oversold", "overbought", "exit_mid", "allow_short", "direction_mode"},
     "breakout": {"entry_window", "exit_window", "allow_short", "direction_mode"},
+    "trend_continuation": {"fast_window", "slow_window", "macro_window", "pullback_atr_band", "allow_short", "direction_mode"},
+    "breakout_retest": {"range_window", "retest_window_bars", "retest_tolerance_atr", "allow_short", "direction_mode"},
+    "mean_reversion_zscore": {"window", "entry_z", "exit_z", "max_atr_ratio", "allow_short", "direction_mode"},
+    "volatility_filtered_trend": {"fast_window", "slow_window", "atr_window", "vol_rank_window", "min_vol_pct", "max_vol_pct", "allow_short", "direction_mode"},
+    "bidirectional_structure": {"swing_lookback", "exit_lookback", "min_bos_atr", "allow_short", "direction_mode"},
+    "mtf_confluence": {"htf_bar_ratio", "htf_fast_bars", "htf_slow_bars", "ltf_fast_window", "ltf_slow_window", "allow_short", "direction_mode"},
 }
 
 
@@ -114,9 +120,11 @@ def decode_pinned_params_b64(encoded: str) -> dict[str, Any]:
 
 
 def validate_pinned_strategy_params(strategy_name: str, raw_params: Any) -> dict[str, Any]:
-    """Strictly validate pinned strategy parameters against the approved baseline schema (zero silent coercion)."""
+    """Strictly validate pinned strategy parameters against the approved strategy schema (zero silent coercion)."""
+    from backtesting.strategies.rc3_primitives import ALL_APPROVED_RESEARCH_STRATEGIES, create_research_strategy
+
     key = str(strategy_name or "").strip().lower()
-    if key not in STRATEGY_REGISTRY or key not in APPROVED_STRATEGY_PARAM_KEYS:
+    if key not in ALL_APPROVED_RESEARCH_STRATEGIES or key not in APPROVED_STRATEGY_PARAM_KEYS:
         raise ValueError(f"Cannot pin parameters for unapproved strategy [{strategy_name}].")
     if not isinstance(raw_params, dict):
         raise ValueError("Pinned strategy parameters must be a JSON object.")
@@ -145,7 +153,7 @@ def validate_pinned_strategy_params(strategy_name: str, raw_params: Any) -> dict
         if isinstance(param_val, float) and not math.isfinite(param_val):
             raise ValueError(f"Pinned parameter [{param_name}] must be a finite number.")
 
-    strat = create_strategy(key, dict(raw_params))
+    strat = create_research_strategy(key, dict(raw_params))
     return dict(strat.params)
 
 

@@ -7,6 +7,7 @@ use App\Models\AuditEvent;
 use App\Models\TradingSession;
 use App\Services\Research\AuditEventService;
 use App\Services\Research\PythonEngineBridge;
+use App\Services\Research\SafePathValidator;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -18,6 +19,7 @@ final class Mt5LaboratoryController extends Controller
     public function __construct(
         private readonly PythonEngineBridge $engineBridge,
         private readonly AuditEventService $audit,
+        private readonly SafePathValidator $pathValidator,
     ) {
     }
 
@@ -54,7 +56,7 @@ final class Mt5LaboratoryController extends Controller
             } catch (Throwable $e) {
                 $payload = [
                     'ok' => false,
-                    'version' => '2.1.0',
+                    'version' => '2.1.2',
                     'operating_mode' => 'HISTORICAL_RESEARCH',
                     'status_badge' => 'DISCONNECTED',
                     'real_money_execution_prohibited' => true,
@@ -298,9 +300,9 @@ final class Mt5LaboratoryController extends Controller
             ], 403);
         }
 
-        // Never spawn unmanaged background workers during PHPUnit test runs unless explicitly tested via Python CLI
+        // Spawn verified isolated Engine B worker on real dashboard actions; keep PHPUnit unit runs clean
         $options = [
-            'spawn_workers' => false,
+            'spawn_workers' => ! app()->runningUnitTests(),
             'objective' => $validated['objective'] ?? null,
             'preset' => $validated['preset'] ?? null,
             'custom_minutes' => $validated['custom_minutes'] ?? null,
@@ -339,5 +341,104 @@ final class Mt5LaboratoryController extends Controller
         $statusCode = $ok ? 200 : (($res['code'] ?? '') === 'EXTERNAL_APPROVAL_REQUIRED' ? 403 : 409);
 
         return response()->json($res, $statusCode)->header('Cache-Control', 'no-store');
+    }
+
+    /**
+     * V2.1.2 Read-only list of persisted dashboard research sessions (`checkpoints/engine_b_research_sessions.json`).
+     */
+    public function researchSessions(): JsonResponse
+    {
+        $root = $this->pathValidator->dataRoot();
+        $indexPath = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'engine_b_research_sessions.json';
+
+        try {
+            $safePath = $this->pathValidator->assertSafePathWithinRoot($indexPath);
+            if (! is_file($safePath) || ! is_readable($safePath)) {
+                return response()->json([
+                    'ok' => true,
+                    'active_session_id' => null,
+                    'sessions' => [],
+                ])->header('Cache-Control', 'no-store');
+            }
+            $decoded = json_decode((string) file_get_contents($safePath), true);
+            if (! is_array($decoded)) {
+                return response()->json([
+                    'ok' => false,
+                    'error' => 'Persisted research session index could not be decoded.',
+                    'sessions' => [],
+                ], 500)->header('Cache-Control', 'no-store');
+            }
+
+            $sessions = is_array($decoded['sessions'] ?? null) ? array_reverse($decoded['sessions']) : [];
+
+            return response()->json([
+                'ok' => true,
+                'active_session_id' => $decoded['active_session_id'] ?? null,
+                'sessions' => array_slice($sessions, 0, 50),
+                'updated_at_utc' => $decoded['updated_at_utc'] ?? null,
+            ])->header('Cache-Control', 'no-store');
+        } catch (Throwable $e) {
+            return response()->json([
+                'ok' => false,
+                'error' => 'Unable to read research sessions safely.',
+            ], 500)->header('Cache-Control', 'no-store');
+        }
+    }
+
+    /**
+     * V2.1.2 Read-only detailed research session report (`experiments/research_sessions/{sessionId}/report.json`).
+     * Falls back cleanly to live `session.json` while the session is still running.
+     */
+    public function researchSessionReport(string $sessionId): JsonResponse
+    {
+        $cleanId = trim($sessionId);
+        if (preg_match('/^[a-zA-Z0-9_-]{4,64}$/', $cleanId) !== 1) {
+            return response()->json([
+                'ok' => false,
+                'error' => 'Invalid research session identifier.',
+            ], 422)->header('Cache-Control', 'no-store');
+        }
+
+        $root = $this->pathValidator->dataRoot();
+        $sessionDir = $root
+            .DIRECTORY_SEPARATOR.'experiments'
+            .DIRECTORY_SEPARATOR.'research_sessions'
+            .DIRECTORY_SEPARATOR.$cleanId;
+
+        try {
+            $reportPath = $this->pathValidator->assertSafePathWithinRoot($sessionDir.DIRECTORY_SEPARATOR.'report.json');
+            if (is_file($reportPath) && is_readable($reportPath)) {
+                $report = json_decode((string) file_get_contents($reportPath), true);
+                if (is_array($report)) {
+                    return response()->json([
+                        'ok' => true,
+                        'report_ready' => true,
+                        'report' => $report,
+                    ])->header('Cache-Control', 'no-store');
+                }
+            }
+
+            $sessionPath = $this->pathValidator->assertSafePathWithinRoot($sessionDir.DIRECTORY_SEPARATOR.'session.json');
+            if (is_file($sessionPath) && is_readable($sessionPath)) {
+                $session = json_decode((string) file_get_contents($sessionPath), true);
+                if (is_array($session)) {
+                    return response()->json([
+                        'ok' => true,
+                        'report_ready' => false,
+                        'session' => $session,
+                    ])->header('Cache-Control', 'no-store');
+                }
+            }
+
+            return response()->json([
+                'ok' => false,
+                'error' => "Research session [{$cleanId}] was not found.",
+            ], 404)->header('Cache-Control', 'no-store');
+        } catch (Throwable) {
+            return response()->json([
+                'ok' => false,
+                'error' => 'Requested research session path was rejected by storage validation.',
+            ], 403)->header('Cache-Control', 'no-store');
+        }
     }
 }

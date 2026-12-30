@@ -965,7 +965,7 @@ def test_genesis_iii_dashboard_projection_sanitized(tmp_path: Path):
     storage = ResearchStorage(tmp_path)
     storage.ensure_structure()
     snap = build_v18_laboratory_snapshot(storage)
-    assert snap["version"] == "2.1.0"
+    assert snap["version"] == "2.1.2"
     g3 = snap["rc4_live_ai_activation"]["operation_genesis_iii_status"]
     assert g3["present"] is False
     assert g3["execution_authority"] == "DENIED"

@@ -5,6 +5,7 @@ import {
     formatMoney,
     formatUtcDate,
     type V19JournalEntry,
+    type V212ResearchSessionReport,
     type V21TraderWorkspacePayload,
 } from '../../design-system/types';
 
@@ -90,7 +91,7 @@ export function StartResearchDialog({
 
                     <div>
                         <div className="font-bold mb-1.5" style={{ color: 'var(--text-primary)' }}>
-                            Duration preset
+                            Maximum duration preset
                         </div>
                         <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                             {presets.map((p) => {
@@ -132,7 +133,7 @@ export function StartResearchDialog({
                             </div>
                         )}
                         <p className="mt-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                            Shorter sessions preserve identical scientific qualification thresholds and may finish as inconclusive rather than lowering standards.
+                            Presets set the maximum runtime — sessions finish early once all planned evaluations complete, or checkpoint safely at the deadline. Qualification thresholds never weaken.
                         </p>
                     </div>
 
@@ -468,6 +469,355 @@ export function TradeExplanationDrawer({
                     <div className="text-[11px] font-mono pt-1" style={{ color: 'var(--text-muted)' }}>
                         Journal ID: {entry.journal_id} · Session: {entry.session_id} · Class: {entry.record_class}
                     </div>
+                </div>
+            </div>
+        </div>
+    );
+}
+
+export function ResearchSessionReportModal({
+    sessionId,
+    onClose,
+}: {
+    sessionId: string | null;
+    onClose: () => void;
+}) {
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [report, setReport] = useState<V212ResearchSessionReport | null>(null);
+    const [liveSession, setLiveSession] = useState<Record<string, unknown> | null>(null);
+
+    useEffect(() => {
+        if (!sessionId) return;
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') onClose();
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [sessionId, onClose]);
+
+    useEffect(() => {
+        if (!sessionId) {
+            setReport(null);
+            setLiveSession(null);
+            setError(null);
+            return;
+        }
+        let cancelled = false;
+        setLoading(true);
+        setError(null);
+        fetch(`/api/v21/research/sessions/${encodeURIComponent(sessionId)}`, {
+            headers: { Accept: 'application/json' },
+            cache: 'no-store',
+        })
+            .then(async (res) => {
+                const body = (await res.json()) as {
+                    ok?: boolean;
+                    report_ready?: boolean;
+                    report?: V212ResearchSessionReport;
+                    session?: Record<string, unknown>;
+                    error?: string;
+                };
+                if (!res.ok || body.ok === false) {
+                    throw new Error(body.error ?? `HTTP ${res.status}`);
+                }
+                if (!cancelled) {
+                    setReport(body.report_ready && body.report ? body.report : null);
+                    setLiveSession(!body.report_ready && body.session ? body.session : null);
+                }
+            })
+            .catch((err) => {
+                if (!cancelled) {
+                    setError(err instanceof Error ? err.message : 'Unable to load research session report.');
+                }
+            })
+            .finally(() => {
+                if (!cancelled) setLoading(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [sessionId]);
+
+    if (!sessionId) return null;
+
+    const statusTone = (st?: string): 'success' | 'warning' | 'error' | 'info' | 'neutral' => {
+        const up = (st ?? '').toUpperCase();
+        if (up === 'COMPLETED' || up === 'VALIDATION_CANDIDATE') return 'success';
+        if (up === 'FAILED' || up === 'REJECTED') return 'error';
+        if (up === 'PARTIAL' || up === 'INCONCLUSIVE' || up === 'PAUSED') return 'warning';
+        if (up === 'RUNNING' || up === 'QUEUED' || up === 'REVIEWING') return 'info';
+        return 'neutral';
+    };
+
+    return (
+        <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
+            style={{ background: 'rgba(14, 24, 19, 0.58)', backdropFilter: 'blur(3px)' }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="research-report-title"
+        >
+            <div
+                className="cf-card w-full max-w-5xl max-h-[92vh] overflow-y-auto p-5 sm:p-6 space-y-5"
+                style={{ boxShadow: 'var(--shadow-elevated)' }}
+            >
+                <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                        <span className="eyebrow-rule">Research Session Report</span>
+                        <h2 id="research-report-title" className="font-editorial text-2xl mt-1 m-0" style={{ color: 'var(--text-primary)' }}>
+                            {report?.objective ?? String(liveSession?.objective ?? `Session ${sessionId}`)}
+                        </h2>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
+                            <span>ID: {sessionId}</span>
+                            {report && <StatusBadge label={report.status} tone={statusTone(report.status)} compact />}
+                            {!report && liveSession && (
+                                <StatusBadge label={String(liveSession.state ?? 'IN PROGRESS')} tone={statusTone(String(liveSession.state ?? ''))} compact />
+                            )}
+                        </div>
+                    </div>
+                    <button type="button" onClick={onClose} aria-label="Close session report" className="cf-btn cf-btn-ghost p-1.5 min-h-0">
+                        <IconX size={16} />
+                    </button>
+                </div>
+
+                {loading && (
+                    <div className="cf-card-soft p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                        Loading persisted research session evidence…
+                    </div>
+                )}
+
+                {error && (
+                    <div className="rounded-xl border p-4 text-xs" style={{ background: 'var(--error-bg)', borderColor: 'var(--error-border)', color: 'var(--error)' }}>
+                        {error}
+                    </div>
+                )}
+
+                {!loading && !error && !report && liveSession && (
+                    <div className="space-y-3 text-xs">
+                        <div className="cf-card-soft p-4 space-y-1.5">
+                            <div className="font-bold">Session still in progress — live checkpoint snapshot</div>
+                            <div style={{ color: 'var(--text-secondary)' }}>
+                                Stage: <strong>{String(liveSession.current_stage ?? liveSession.state)}</strong> · Evaluations:{' '}
+                                <strong>{Number(liveSession.completed_evaluations ?? 0)}/{Number(liveSession.planned_evaluations ?? 0)}</strong> · Backtests:{' '}
+                                <strong>{Number(liveSession.completed_backtests ?? 0)}</strong>
+                            </div>
+                            <div style={{ color: 'var(--text-muted)' }}>{String(liveSession.latest_activity ?? 'Executing deterministic historical backtests…')}</div>
+                        </div>
+                    </div>
+                )}
+
+                {!loading && !error && report && (
+                    <div className="space-y-5 text-xs">
+                        {/* Provider & Integrity Disclosure */}
+                        <div className="cf-card-soft p-3.5 space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                    Provider: {report.provider_actual === 'local_deterministic' ? 'Local Deterministic Engine (0 External LLM Requests)' : report.provider_actual}
+                                </span>
+                                <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    {report.preset} ({report.target_duration_minutes}m max) · {formatUtcDate(report.started_at_utc)} → {formatUtcDate(report.ended_at_utc)}
+                                </span>
+                            </div>
+                            <p className="m-0 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                {report.provider_disclosure}
+                            </p>
+                        </div>
+
+                        {/* KPI Summary Grid */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
+                            <div className="cf-card-soft p-3">
+                                <div style={{ color: 'var(--text-muted)' }}>Evaluations / Backtests</div>
+                                <div className="mt-0.5 text-base font-extrabold">
+                                    {report.counts.completed_evaluations}/{report.counts.planned_evaluations} ({report.counts.completed_backtests} runs)
+                                </div>
+                            </div>
+                            <div className="cf-card-soft p-3">
+                                <div style={{ color: 'var(--text-muted)' }}>Qualification Outcome</div>
+                                <div className="mt-0.5 text-sm font-extrabold">
+                                    {report.counts.qualified_candidates} Cand · {report.counts.rejected_candidates} Rej · {report.counts.inconclusive_candidates} Inc
+                                </div>
+                            </div>
+                            <div className="cf-card-soft p-3">
+                                <div style={{ color: 'var(--text-muted)' }}>Sealed Holdout Integrity</div>
+                                <div className="mt-0.5 text-sm font-extrabold">
+                                    0 rows (&lt; {report.exclusive_holdout_cutoff_utc.slice(0, 10)})
+                                </div>
+                            </div>
+                            <div className="cf-card-soft p-3">
+                                <div style={{ color: 'var(--text-muted)' }}>Cumulative Multiple-Testing</div>
+                                <div className="mt-0.5 text-sm font-extrabold font-mono">
+                                    N_trials = {report.multiple_testing.cumulative_n_trials}
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Datasets Verified */}
+                        <div>
+                            <h3 className="text-xs font-extrabold uppercase tracking-wide mb-2" style={{ color: 'var(--text-muted)' }}>
+                                Approved Pre-Exposure XAUUSD Datasets Used
+                            </h3>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                {Object.entries(report.datasets_used ?? {}).map(([tf, ds]) => (
+                                    <div key={tf} className="cf-card-soft p-2.5 font-mono text-[11px]">
+                                        <div className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                            XAUUSD {tf} · {(ds.pre_exposure_bars ?? 0).toLocaleString()} pre-exposure bars
+                                        </div>
+                                        <div className="truncate" style={{ color: 'var(--text-muted)' }} title={ds.filename}>
+                                            {ds.filename}
+                                        </div>
+                                        <div style={{ color: 'var(--text-muted)' }}>
+                                            {ds.period_start_utc?.slice(0, 10)} → {ds.period_end_utc?.slice(0, 10)}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Complete Candidate Evaluation Table */}
+                        <div>
+                            <h3 className="text-xs font-extrabold uppercase tracking-wide mb-2" style={{ color: 'var(--text-muted)' }}>
+                                Evaluated Strategy Configurations ({report.candidates.length})
+                            </h3>
+                            {report.candidates.length === 0 ? (
+                                <p className="m-0 text-xs" style={{ color: 'var(--text-muted)' }}>
+                                    No strategy candidates completed evaluation in this session.
+                                </p>
+                            ) : (
+                                <div className="overflow-x-auto rounded-lg border" style={{ borderColor: 'var(--border-subtle)' }}>
+                                    <table className="w-full text-left font-mono text-[11px] tabular-nums">
+                                        <thead>
+                                            <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface-2)', color: 'var(--text-muted)' }}>
+                                                <th className="py-2 px-2.5">Strategy / TF</th>
+                                                <th className="py-2 px-2">Tr/Val</th>
+                                                <th className="py-2 px-2">Val 1.0x</th>
+                                                <th className="py-2 px-2">1.5x Stress</th>
+                                                <th className="py-2 px-2">2.0x Stress</th>
+                                                <th className="py-2 px-2">WR / PF</th>
+                                                <th className="py-2 px-2">Exp</th>
+                                                <th className="py-2 px-2">Max DD</th>
+                                                <th className="py-2 px-2">vs Bench</th>
+                                                <th className="py-2 px-2">Holm / DSR</th>
+                                                <th className="py-2 px-2.5">Status</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {report.candidates.map((c) => {
+                                                const holmP =
+                                                    c.statistical_validation?.session_holm?.holm_adjusted_p_value ??
+                                                    c.statistical_validation?.session_holm?.holm_adjusted_p;
+                                                const dsrP = c.statistical_validation?.session_dsr?.dsr_probability;
+                                                return (
+                                                    <React.Fragment key={c.candidate_id}>
+                                                        <tr className="border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                                                            <td className="py-2 px-2.5 font-sans">
+                                                                <div className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                                                    {c.strategy_name} <span className="font-mono text-[10px]">({c.timeframe})</span>
+                                                                </div>
+                                                                <div className="text-[10px] font-mono truncate max-w-[200px]" style={{ color: 'var(--text-muted)' }} title={JSON.stringify(c.params)}>
+                                                                    {Object.entries(c.params).map(([k, v]) => `${k}=${String(v)}`).join(' · ')}
+                                                                </div>
+                                                            </td>
+                                                            <td className="py-2 px-2">{c.training_metrics.trade_count}/{c.validation_metrics.trade_count}</td>
+                                                            <td className="py-2 px-2 font-bold" style={{ color: c.validation_metrics.net_profit_usd >= 0 ? 'var(--pnl-pos)' : 'var(--pnl-neg)' }}>
+                                                                {formatMoney(c.validation_metrics.net_profit_usd, true)}
+                                                            </td>
+                                                            <td className="py-2 px-2" style={{ color: c.cost_stress['1_5x_net_usd'] >= 0 ? 'var(--pnl-pos)' : 'var(--pnl-neg)' }}>
+                                                                {formatMoney(c.cost_stress['1_5x_net_usd'], true)}
+                                                            </td>
+                                                            <td className="py-2 px-2" style={{ color: c.cost_stress['2_0x_net_usd'] >= 0 ? 'var(--pnl-pos)' : 'var(--pnl-neg)' }}>
+                                                                {formatMoney(c.cost_stress['2_0x_net_usd'], true)}
+                                                            </td>
+                                                            <td className="py-2 px-2">
+                                                                {c.validation_metrics.win_rate_pct !== null ? `${c.validation_metrics.win_rate_pct.toFixed(1)}%` : 'N/A'} /{' '}
+                                                                {c.validation_metrics.profit_factor !== null ? c.validation_metrics.profit_factor.toFixed(2) : 'N/A'}
+                                                            </td>
+                                                            <td className="py-2 px-2">
+                                                                {c.validation_metrics.expectancy_usd !== null ? formatMoney(c.validation_metrics.expectancy_usd, true) : 'N/A'}
+                                                            </td>
+                                                            <td className="py-2 px-2" style={{ color: c.validation_metrics.exceeds_5pct_demo_halt ? 'var(--warning)' : 'var(--text-primary)' }}>
+                                                                {c.validation_metrics.max_drawdown_pct.toFixed(2)}%
+                                                            </td>
+                                                            <td className="py-2 px-2">
+                                                                {formatMoney(c.benchmark_comparison.excess_vs_exposure_matched_usd, true)}
+                                                            </td>
+                                                            <td className="py-2 px-2">
+                                                                {holmP !== null && holmP !== undefined ? `p=${Number(holmP).toFixed(3)}` : 'p=N/A'} ·{' '}
+                                                                {dsrP !== null && dsrP !== undefined ? `DSR=${Number(dsrP).toFixed(2)}` : 'DSR=N/A'}
+                                                            </td>
+                                                            <td className="py-2 px-2.5">
+                                                                <StatusBadge label={c.qualification.status.replace(/_/g, ' ')} tone={statusTone(c.qualification.status)} compact />
+                                                            </td>
+                                                        </tr>
+                                                        {(c.qualification.rejection_reasons?.length ?? 0) > 0 && (
+                                                            <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface-2)' }}>
+                                                                <td colSpan={11} className="py-1.5 px-3 font-sans text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                                                    <strong>Gate review:</strong> {c.qualification.rejection_reasons!.join(' · ')}
+                                                                </td>
+                                                            </tr>
+                                                        )}
+                                                    </React.Fragment>
+                                                );
+                                            })}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Findings & Next Research Direction */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            <div className="cf-card-soft p-3.5 space-y-1.5">
+                                <div className="font-bold" style={{ color: 'var(--text-primary)' }}>Evidence-Supported Findings</div>
+                                <ul className="list-disc pl-4 space-y-1 m-0" style={{ color: 'var(--text-secondary)' }}>
+                                    {report.evidence_supported_findings.map((f, i) => (
+                                        <li key={i}>{f}</li>
+                                    ))}
+                                </ul>
+                            </div>
+                            <div className="cf-card-soft p-3.5 space-y-2">
+                                <div className="font-bold" style={{ color: 'var(--text-primary)' }}>Proposed Next Research Direction</div>
+                                <p className="m-0 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                                    {report.proposed_next_research_direction}
+                                </p>
+                                <div className="pt-2 border-t text-[11px]" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                                    <strong>Production gate:</strong> {report.production_strategy_gate} · Auto-promotion: Disabled
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Memory Governance Outcomes */}
+                        <div className="cf-card-soft p-3.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                    Research Memory Governance ({report.counts.memory_admitted} admitted · {report.counts.memory_rejected} rejected)
+                                </span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                                {report.memory_governance_outcomes.map((m, idx) => (
+                                    <div key={idx} className="rounded border px-2.5 py-1.5 flex items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="min-w-0">
+                                            <span className="font-bold">{m.strategy_name}</span> <span className="font-mono">({m.timeframe})</span>
+                                            {m.reasons && m.reasons.length > 0 && (
+                                                <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>{m.reasons.join(', ')}</div>
+                                            )}
+                                        </div>
+                                        <StatusBadge
+                                            label={m.decision === 'ADMITTED' ? 'Admitted' : 'Skipped'}
+                                            tone={m.decision === 'ADMITTED' ? 'success' : 'neutral'}
+                                            compact
+                                        />
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                <div className="flex justify-end pt-1">
+                    <button type="button" onClick={onClose} className="cf-btn cf-btn-primary text-xs">
+                        Close Report
+                    </button>
                 </div>
             </div>
         </div>

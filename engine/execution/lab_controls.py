@@ -21,24 +21,37 @@ SECURITY & SAFETY INVARIANTS:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agents.external_grants import ExternalGrantStore
 from agents.statistical_audit import FROZEN_RC3_QUALIFICATION_THRESHOLDS
 from agents.strategy_lifecycle import StrategyLifecycleRegistry
+from agents.worker import BackgroundResearchWorker
+from engine.data.protocol import PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE
 from engine.execution.dual_engine import DualEngineCoordinator
-from engine.execution.engine_b_runtime import EngineBControlStore, EngineBWorkloadState
+from engine.execution.engine_b_runtime import EngineBControlStore, EngineBWorkloadState, ResearchOrchestrationPhase
 from engine.execution.grants import DemoSessionGrantStore
 from engine.execution.intervention import PositionOwnershipRegistry
 from engine.execution.isolation import build_isolated_engine_b_env
 from engine.execution.plain_status import translate_status
+from engine.execution.research_sessions import (
+    SEALED_HOLDOUT_CUTOFF_UTC,
+    ResearchSessionStore,
+    build_prioritized_candidate_plan,
+    discover_approved_xauusd_datasets,
+    finalize_research_session,
+    planned_evaluations_for_preset,
+)
+from engine.execution.resource_guard import LocalHardwareResourceGuard
 from engine.storage import ResearchStorage
 
 RESEARCH_DURATION_PRESETS_MINUTES: dict[str, int] = {
@@ -202,10 +215,28 @@ class LabControlManager:
                 "paused_at_utc": None,
                 "accumulated_paused_seconds": 0.0,
                 "deadline_utc": None,
+                "current_stage": "IDLE",
+                "current_strategy": None,
+                "current_candidate_id": None,
                 "completed_evaluations": 0,
-                "planned_evaluations": 10,
+                "planned_evaluations": 0,
+                "completed_backtests": 0,
+                "qualified_count": 0,
+                "rejected_count": 0,
+                "inconclusive_count": 0,
+                "worker_pid": None,
+                "worker_alive": False,
+                "worker_heartbeat_utc": None,
+                "worker_error": None,
+                "spawned_worker": False,
+                "latest_activity": None,
                 "latest_discovery": None,
                 "current_blocker": None,
+                "report_available": False,
+                "report_path": None,
+                "memory_admissions_count": 0,
+                "memory_rejections_count": 0,
+                "outcome_summary": None,
                 "scientific_thresholds_preserved": True,
                 "history": [],
             },
@@ -242,60 +273,325 @@ class LabControlManager:
         with audit_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
 
+    def _inspect_engine_b_worker(self) -> dict[str, Any]:
+        """Inspect actual live Engine B worker lock, PID liveness, and latest checkpoint heartbeat."""
+        from engine.execution.runtime_workers import EngineBRuntimeLock
+
+        lock_info = EngineBRuntimeLock(self.storage).inspect(stale_after_seconds=90.0)
+        lock_pid = lock_info.get("pid")
+        lock_alive = bool(lock_info.get("locked") and _pid_is_alive(lock_pid))
+
+        chk_res = self.storage.read_json_safe(Path("checkpoints/engine_b_checkpoint.json"))
+        chk = chk_res["data"] if (chk_res["ok"] and isinstance(chk_res["data"], dict)) else {}
+        chk_pid = chk.get("pid")
+        chk_alive = _pid_is_alive(chk_pid) if isinstance(chk_pid, int) else False
+        hb_utc = lock_info.get("heartbeat_utc") or chk.get("last_tick_utc")
+
+        effective_pid = lock_pid if lock_alive else (chk_pid if chk_alive else None)
+        return {
+            "alive": bool(lock_alive or chk_alive),
+            "pid": effective_pid,
+            "lock_held": bool(lock_info.get("locked")),
+            "stale_lock": bool(lock_info.get("stale_heartbeat")),
+            "heartbeat_utc": hb_utc,
+            "workload_state": chk.get("workload_state"),
+            "activity": chk.get("activity"),
+        }
+
+    def _ensure_engine_b_worker(
+        self,
+        *,
+        session_id: str,
+        worker_spawn_fn: Callable[[list[str], dict[str, str], Path], Any] | None = None,
+        startup_wait_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        """Reuse an existing healthy Engine B worker or spawn & verify exactly one isolated Engine B process."""
+        from engine.execution.runtime_workers import EngineBRuntimeLock
+
+        existing = self._inspect_engine_b_worker()
+        if existing["alive"] and existing["pid"]:
+            return {"ok": True, "reused": True, "pid": int(existing["pid"]), "heartbeat_utc": existing["heartbeat_utc"]}
+
+        # Reclaim any dead stale lock cleanly before launching
+        EngineBRuntimeLock(self.storage).try_reclaim_dead_lock()
+
+        # Clear prior graceful-shutdown stop flag when operator explicitly starts a fresh research session
+        stop_flag = self.storage.resolve_safe_path(self.STOP_FLAG_REL)
+        if stop_flag.is_file():
+            try:
+                stop_flag.unlink()
+            except OSError:
+                pass
+
+        stderr_rel = Path("experiments/research_sessions") / session_id / "worker_stderr.log"
+        stderr_path = self.storage.resolve_safe_path(stderr_rel)
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+
+        eb_env = build_isolated_engine_b_env(allow_nvidia_key=False)
+        eb_env["PYTHONPATH"] = str(self.repo_root)
+        eb_cmd = [
+            sys.executable,
+            "-m",
+            "engine.cli",
+            "--data-root",
+            str(self.storage.root),
+            "engine-b-run",
+            "--poll-interval",
+            "1.0",
+        ]
+
+        try:
+            if worker_spawn_fn is not None:
+                proc = worker_spawn_fn(eb_cmd, eb_env, stderr_path)
+            else:
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                with stderr_path.open("wb") as err_fh:
+                    proc = subprocess.Popen(
+                        eb_cmd,
+                        cwd=str(self.repo_root),
+                        env=eb_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=err_fh,
+                        creationflags=creation_flags,
+                    )
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to launch Engine B process: {exc}", "pid": None}
+
+        pid = getattr(proc, "pid", None)
+        deadline = time.monotonic() + max(0.5, float(startup_wait_seconds))
+        verified_hb = None
+        while time.monotonic() < deadline:
+            rc = proc.poll() if hasattr(proc, "poll") else None
+            if rc is not None:
+                err_tail = ""
+                if stderr_path.is_file():
+                    err_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                return {
+                    "ok": False,
+                    "error": f"Engine B worker exited immediately (code={rc}). {err_tail}".strip(),
+                    "pid": pid,
+                }
+            info = self._inspect_engine_b_worker()
+            if info["alive"] and info["pid"] == pid and (info["lock_held"] or info["heartbeat_utc"]):
+                verified_hb = info["heartbeat_utc"]
+                break
+            time.sleep(0.2)
+
+        if not _pid_is_alive(pid):
+            err_tail = ""
+            if stderr_path.is_file():
+                err_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+            return {
+                "ok": False,
+                "error": f"Engine B worker failed liveness verification after startup. {err_tail}".strip(),
+                "pid": pid,
+            }
+
+        info_final = self._inspect_engine_b_worker()
+        if not info_final["alive"]:
+            return {
+                "ok": False,
+                "error": "Engine B worker did not establish a healthy lock or checkpoint within startup window.",
+                "pid": pid,
+            }
+
+        return {
+            "ok": True,
+            "reused": False,
+            "pid": int(pid),
+            "heartbeat_utc": verified_hb or info_final["heartbeat_utc"],
+        }
+
     def _reconcile_live_state(self, state: dict[str, Any], *, now_utc: datetime | None = None) -> dict[str, Any]:
-        """Reconcile worker PIDs and research duration deadlines honestly against actual OS/time state."""
+        """Reconcile worker PIDs and V2.1.2 research session telemetry honestly against persisted execution records.
+
+        NEVER fabricates progress or completion from elapsed wall-clock time!
+        """
         now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         mutated = False
 
-        # Reconcile managed worker PIDs
+        # Reconcile managed worker PIDs (including externally reused live Engine B)
         workers = state["power_ai"].get("managed_workers") or {}
         ea_pid = workers.get("engine_a_pid")
         eb_pid = workers.get("engine_b_pid")
         ea_alive = _pid_is_alive(ea_pid)
-        eb_alive = _pid_is_alive(eb_pid)
+        eb_info = self._inspect_engine_b_worker()
+        eb_alive = _pid_is_alive(eb_pid) or eb_info["alive"]
         if ea_pid is not None and not ea_alive:
             workers["engine_a_pid"] = None
             mutated = True
-        if eb_pid is not None and not eb_alive:
-            workers["engine_b_pid"] = None
+        if eb_pid is not None and not _pid_is_alive(eb_pid):
+            workers["engine_b_pid"] = eb_info["pid"] if eb_info["alive"] else None
+            mutated = True
+        elif eb_pid is None and eb_info["alive"] and eb_info["pid"]:
+            workers["engine_b_pid"] = eb_info["pid"]
             mutated = True
         state["power_ai"]["managed_workers"] = workers
 
-        # Reconcile AI Research elapsed / remaining time and timeout expiration
+        # Reconcile AI Research directly from persisted ResearchSessionStore (authoritative source of truth!)
         res = state["ai_research"]
-        if res.get("state") == "RUNNING" and res.get("started_at_utc"):
-            try:
-                started = datetime.fromisoformat(str(res["started_at_utc"]).replace("Z", "+00:00")).astimezone(timezone.utc)
-                paused_sec = float(res.get("accumulated_paused_seconds") or 0.0)
-                elapsed = max(0.0, (now - started).total_seconds() - paused_sec)
-                target_sec = float(res.get("target_duration_seconds") or 900.0)
-                if elapsed >= target_sec:
-                    res["state"] = "COMPLETED_TIME_BOUNDED"
-                    res["current_blocker"] = (
-                        "Configured research duration elapsed. Preserved scientific thresholds were NOT reduced; "
-                        "results below minimum sample remain inconclusive."
+        sess_store = ResearchSessionStore(self.storage)
+        sid = res.get("session_id")
+        sess = sess_store.load_session(str(sid)) if sid else sess_store.get_active_session()
+
+        if sess is not None:
+            # Check if an active session's worker died unexpectedly when a real worker was spawned!
+            if (
+                sess.get("state") in ("QUEUED", "RUNNING")
+                and bool(sess.get("spawned_worker"))
+                and not eb_alive
+            ):
+                # Re-read once in case Engine B finished and exited cleanly in the last millisecond
+                fresh_sess = sess_store.load_session(str(sess["session_id"])) or sess
+                if fresh_sess.get("state") in ("QUEUED", "RUNNING"):
+                    done_n = int(fresh_sess.get("completed_evaluations") or 0)
+                    term_st = "PARTIAL" if done_n > 0 else "FAILED"
+                    reason = (
+                        f"Engine B research worker (PID {fresh_sess.get('worker_pid')}) exited unexpectedly "
+                        f"after {done_n}/{fresh_sess.get('planned_evaluations')} completed evaluations."
                     )
-                    hist = list(res.get("history") or [])
-                    hist.append(
-                        {
-                            "session_id": res.get("session_id"),
-                            "objective": res.get("objective"),
-                            "preset": res.get("preset"),
-                            "target_duration_minutes": res.get("target_duration_minutes"),
-                            "provider": res.get("provider"),
-                            "status": "completed_time_bounded",
-                            "completed_evaluations": int(res.get("completed_evaluations") or 0),
-                            "ended_at_utc": now.isoformat(),
-                        }
+                    finalize_research_session(
+                        storage=self.storage,
+                        session_store=sess_store,
+                        session=fresh_sess,
+                        terminal_state=term_st,
+                        outcome_note=reason,
+                        admit_eligible_memory=(done_n > 0),
                     )
-                    res["history"] = hist[-25:]
+                    self._cancel_session_queue_jobs(str(fresh_sess["session_id"]), reason="worker_exited_unexpectedly")
+                    sess = sess_store.load_session(str(fresh_sess["session_id"])) or fresh_sess
                     mutated = True
-            except Exception:
-                pass
+
+            # Check if active deadline elapsed without Engine B finalizing (e.g. unit test without spawned worker)
+            if sess.get("state") in ("QUEUED", "RUNNING") and sess.get("started_at_utc"):
+                try:
+                    started = datetime.fromisoformat(str(sess["started_at_utc"]).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    paused_sec = float(sess.get("accumulated_paused_seconds") or 0.0)
+                    elapsed = max(0.0, (now - started).total_seconds() - paused_sec)
+                    target_sec = float(sess.get("target_duration_seconds") or 900.0)
+                    if elapsed >= target_sec:
+                        done_n = int(sess.get("completed_evaluations") or 0)
+                        term_st = "PARTIAL" if done_n > 0 else "FAILED"
+                        note = (
+                            f"Maximum session duration ({sess.get('target_duration_minutes')}m) reached with "
+                            f"{done_n}/{sess.get('planned_evaluations')} completed evaluations."
+                            if done_n > 0
+                            else f"Maximum session duration ({sess.get('target_duration_minutes')}m) elapsed with ZERO genuine evaluations completed."
+                        )
+                        finalize_research_session(
+                            storage=self.storage,
+                            session_store=sess_store,
+                            session=sess,
+                            terminal_state=term_st,
+                            outcome_note=note,
+                            admit_eligible_memory=(done_n > 0),
+                        )
+                        self._cancel_session_queue_jobs(str(sess["session_id"]), reason="session_deadline_expired")
+                        sess = sess_store.load_session(str(sess["session_id"])) or sess
+                        mutated = True
+                except Exception:
+                    pass
+
+            # Mirror authoritative persisted fields from session.json into ai_research control state
+            res.update(
+                {
+                    "session_id": sess.get("session_id"),
+                    "state": sess.get("state", "OFF"),
+                    "objective": sess.get("objective"),
+                    "preset": sess.get("preset", res.get("preset", "standard")),
+                    "target_duration_minutes": int(sess.get("target_duration_minutes") or 15),
+                    "target_duration_seconds": int(sess.get("target_duration_seconds") or 900),
+                    "provider": sess.get("provider", "local_deterministic"),
+                    "historical_period": sess.get("historical_period") or res.get("historical_period"),
+                    "strategy_scope": sess.get("strategy_scope") or res.get("strategy_scope"),
+                    "permitted_evidence": sess.get("permitted_evidence") or res.get("permitted_evidence"),
+                    "started_at_utc": sess.get("started_at_utc"),
+                    "paused_at_utc": sess.get("paused_at_utc"),
+                    "accumulated_paused_seconds": float(sess.get("accumulated_paused_seconds") or 0.0),
+                    "deadline_utc": sess.get("deadline_utc"),
+                    "ended_at_utc": sess.get("ended_at_utc"),
+                    "current_stage": sess.get("current_stage") or sess.get("state", "IDLE"),
+                    "current_strategy": sess.get("current_strategy"),
+                    "current_candidate_id": sess.get("current_candidate_id"),
+                    "completed_evaluations": int(sess.get("completed_evaluations") or 0),
+                    "planned_evaluations": int(sess.get("planned_evaluations") or 0),
+                    "completed_backtests": int(sess.get("completed_backtests") or 0),
+                    "qualified_count": int(sess.get("qualified_count") or 0),
+                    "rejected_count": int(sess.get("rejected_count") or 0),
+                    "inconclusive_count": int(sess.get("inconclusive_count") or 0),
+                    "worker_pid": eb_info["pid"] if eb_alive else sess.get("worker_pid"),
+                    "worker_alive": eb_alive,
+                    "worker_heartbeat_utc": eb_info["heartbeat_utc"] or sess.get("worker_heartbeat_utc"),
+                    "worker_error": sess.get("failure_reason"),
+                    "spawned_worker": bool(sess.get("spawned_worker")),
+                    "latest_activity": sess.get("latest_activity"),
+                    "latest_discovery": sess.get("latest_discovery"),
+                    "current_blocker": sess.get("failure_reason") or sess.get("current_blocker"),
+                    "report_available": bool(sess.get("report_available")),
+                    "report_path": sess.get("report_path"),
+                    "memory_admissions_count": int(sess.get("memory_admissions_count") or 0),
+                    "memory_rejections_count": int(sess.get("memory_rejections_count") or 0),
+                    "outcome_summary": sess.get("outcome_summary"),
+                    "scientific_thresholds_preserved": True,
+                }
+            )
+            mutated = True
+
+        # Always keep history synced from persisted ResearchSessionStore summaries
+        persisted_history = sess_store.list_session_summaries(limit=25)
+        if persisted_history:
+            res["history"] = [
+                {
+                    "session_id": h.get("session_id"),
+                    "objective": h.get("objective"),
+                    "preset": h.get("preset"),
+                    "target_duration_minutes": h.get("target_duration_minutes"),
+                    "provider": h.get("provider"),
+                    "status": str(h.get("state") or "unknown").lower(),
+                    "completed_evaluations": int(h.get("completed_evaluations") or 0),
+                    "planned_evaluations": int(h.get("planned_evaluations") or 0),
+                    "completed_backtests": int(h.get("completed_backtests") or 0),
+                    "qualified_count": int(h.get("qualified_count") or 0),
+                    "rejected_count": int(h.get("rejected_count") or 0),
+                    "inconclusive_count": int(h.get("inconclusive_count") or 0),
+                    "report_available": bool(h.get("report_available")),
+                    "outcome_summary": h.get("outcome_summary"),
+                    "ended_at_utc": h.get("ended_at_utc") or h.get("updated_at_utc"),
+                }
+                for h in reversed(persisted_history)
+            ]
+
+        res["worker_alive"] = eb_alive
+        if eb_alive and eb_info["pid"]:
+            res["worker_pid"] = eb_info["pid"]
+            res["worker_heartbeat_utc"] = eb_info["heartbeat_utc"]
 
         if mutated:
             self._save(state)
         return state
+
+    def _cancel_session_queue_jobs(self, session_id: str, *, reason: str) -> int:
+        """Cancel any remaining non-terminal worker_queue jobs tied to a session & disable worker if idle."""
+        worker = BackgroundResearchWorker(self.storage)
+        cancelled = 0
+        try:
+            for job in worker.load_queue():
+                if job.session_id == session_id and job.status in ("queued", "validating", "paused", "recoverable"):
+                    try:
+                        worker.cancel_job(job.job_id)
+                        cancelled += 1
+                    except Exception:
+                        pass
+            remaining = [j for j in worker.load_queue() if j.status in ("queued", "validating", "running")]
+            if not remaining:
+                ws = worker.load_state()
+                ws.enabled = False
+                ws.status = "stopped"
+                ws.current_job_id = None
+                worker.save_state(ws)
+        except Exception:
+            pass
+        return cancelled
 
     # ------------------------------------------------------------------
     # 9.1 POWER AI
@@ -589,7 +885,7 @@ class LabControlManager:
         }
 
     # ------------------------------------------------------------------
-    # 9.3 AI RESEARCH (WITH DURATION PRESETS & IMMUTABLE SCIENTIFIC GATES)
+    # 9.3 AI RESEARCH (V2.1.2 GENUINE ENGINE B DISPATCH & FULL LIFECYCLE)
     # ------------------------------------------------------------------
     def ai_research_control(
         self,
@@ -604,10 +900,12 @@ class LabControlManager:
         completed_evaluations_delta: int = 0,
         latest_discovery: str | None = None,
         now_utc: datetime | None = None,
+        spawn_worker: bool = True,
+        worker_spawn_fn: Callable[[list[str], dict[str, str], Path], Any] | None = None,
     ) -> dict[str, Any]:
-        """Start, pause, resume, stop, or inspect bounded AI Research sessions."""
+        """Start, pause, resume, stop, or inspect genuine bounded AI Research sessions via Engine B."""
         act = action.strip().lower()
-        if act not in ("start", "pause", "resume", "stop", "status", "tick_progress"):
+        if act not in ("start", "pause", "resume", "stop", "status"):
             return {"ok": False, "error": "invalid_action", "message": f"Unsupported AI Research action: {action}"}
 
         now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -615,22 +913,26 @@ class LabControlManager:
         state = self._reconcile_live_state(self.load(), now_utc=now)
         res = state["ai_research"]
         eb_store = EngineBControlStore(self.storage)
+        sess_store = ResearchSessionStore(self.storage)
 
         if act == "status":
             return {"ok": True, "control": "ai_research", **self._decorate_research_timing(res, now)}
 
         if act == "start":
-            if res.get("state") in ("RUNNING", "PAUSED"):
-                self._audit("ai_research", "start", "duplicate_rejected", {"active_session_id": res.get("session_id")})
+            # 1. Duplicate session prevention (authoritative check across control state, session store & queue)
+            active_sess = sess_store.get_active_session()
+            if res.get("state") in ("QUEUED", "RUNNING", "PAUSED", "REVIEWING") or active_sess is not None:
+                active_id = (active_sess or {}).get("session_id") or res.get("session_id")
+                self._audit("ai_research", "start", "duplicate_rejected", {"active_session_id": active_id})
                 return {
                     "ok": False,
                     "code": "duplicate_research_rejected",
-                    "state": res["state"],
-                    "session_id": res.get("session_id"),
+                    "state": (active_sess or {}).get("state") or res["state"],
+                    "session_id": active_id,
                     "message": "An AI Research session is already active or paused. Stop or resume it before starting another.",
                 }
 
-            # Check emergency stop
+            # 2. Emergency stop fail-closed check
             estop_res = self.storage.read_json_safe(Path("checkpoints/gateway_emergency_stop.json"))
             if estop_res["ok"] and isinstance(estop_res["data"], dict) and estop_res["data"].get("emergency_stop_active"):
                 return {
@@ -640,6 +942,19 @@ class LabControlManager:
                     "message": "Emergency Stop is active. Clear Emergency Stop before starting research.",
                 }
 
+            # 3. Local workstation resource guard check
+            res_health = LocalHardwareResourceGuard(data_root=self.storage.root).evaluate()
+            if res_health.get("pause_engine_b_recommended"):
+                reasons = "; ".join(res_health.get("engine_b_pause_reasons") or ["Insufficient local RAM/disk headroom"])
+                self._audit("ai_research", "start", "blocked_resource_limits", {"reasons": reasons})
+                return {
+                    "ok": False,
+                    "code": "resource_limits_exceeded",
+                    "state": "FAILED",
+                    "message": f"Cannot start research due to local workstation resource limits: {reasons}",
+                }
+
+            # 4. Provider validation (Local Deterministic default; NVIDIA strictly gated)
             prov = (provider or "local_deterministic").strip().lower()
             if prov not in ("local_deterministic", "nvidia_nim"):
                 return {"ok": False, "code": "invalid_provider", "message": "Research provider must be local_deterministic or nvidia_nim."}
@@ -652,9 +967,18 @@ class LabControlManager:
                         "ok": False,
                         "code": "EXTERNAL_APPROVAL_REQUIRED",
                         "plain_status": translate_status("EXTERNAL_APPROVAL_REQUIRED"),
-                        "message": "External NVIDIA research requires a separate scoped external grant. Use Local Deterministic mode (default) or authorize an external grant first.",
+                        "message": "External NVIDIA research requires a separate scoped external grant and verified provider authorization. Use Local Deterministic mode (default) for local research.",
                     }
+                # Never bypass unresolved Genesis III external verification requirements
+                self._audit("ai_research", "start", "blocked_genesis_iii_external_verification", {"provider": prov})
+                return {
+                    "ok": False,
+                    "code": "EXTERNAL_APPROVAL_REQUIRED",
+                    "plain_status": translate_status("EXTERNAL_APPROVAL_REQUIRED"),
+                    "message": "Live NVIDIA five-agent streaming verification remains pending separate operator authorization. Use Local Deterministic mode.",
+                }
 
+            # 5. Duration preset validation (never weakens qualification thresholds!)
             preset_key = (preset or "standard").strip().lower()
             if preset_key == "custom":
                 if custom_minutes is None or not (MIN_CUSTOM_RESEARCH_MINUTES <= int(custom_minutes) <= MAX_CUSTOM_RESEARCH_MINUTES):
@@ -673,151 +997,391 @@ class LabControlManager:
                     "message": "Research preset must be one of: quick, standard, deep, extended, custom.",
                 }
 
+            # 6. Approved pre-exposure historical XAUUSD dataset verification (NO silent mock/synthetic substitution!)
+            datasets = discover_approved_xauusd_datasets(self.storage, exclusive_cutoff_utc=SEALED_HOLDOUT_CUTOFF_UTC)
+            if not datasets:
+                self._audit("ai_research", "start", "blocked_no_eligible_datasets", {"symbol": "XAUUSD"})
+                return {
+                    "ok": False,
+                    "code": "no_eligible_xauusd_datasets",
+                    "state": "FAILED",
+                    "message": (
+                        "No validated pre-exposure XAUUSD historical Parquet datasets (< 2026-09-28 UTC) were found in "
+                        "market_data/processed/. Refusing to start a timer-only or synthetic research session."
+                    ),
+                }
+
             dur_sec = minutes * 60
             sid = f"res-{uuid.uuid4().hex[:10]}"
-            clean_obj = (objective or "Evaluate deterministic XAUUSD strategies under cost stress").strip()[:200]
-            planned_evals = max(4, min(24, minutes // 2 + 2))
+            clean_obj = (objective or "Evaluate deterministic XAUUSD strategies under execution-aware cost stress").strip()[:200]
+            desired_evals = planned_evaluations_for_preset(preset_key, minutes)
+            candidates, prior_ctx = build_prioritized_candidate_plan(
+                storage=self.storage,
+                available_datasets=datasets,
+                planned_count=desired_evals,
+                strategy_scope=strategy_scope,
+            )
+            if not candidates:
+                return {
+                    "ok": False,
+                    "code": "no_eligible_candidates",
+                    "state": "FAILED",
+                    "message": "No approved XAUUSD strategy configurations matched the available datasets and scope.",
+                }
 
+            # 7. Freeze immutable experiment manifest before dispatching any job
+            manifest = {
+                "schema_version": "v2.1.2-research-manifest-v1",
+                "session_id": sid,
+                "objective": clean_obj,
+                "instrument": "XAUUSD",
+                "preset": preset_key,
+                "target_duration_minutes": minutes,
+                "target_duration_seconds": dur_sec,
+                "provider": prov,
+                "evaluation_protocol": PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE,
+                "exclusive_holdout_cutoff_utc": SEALED_HOLDOUT_CUTOFF_UTC,
+                "holdout_locked": True,
+                "datasets_used": datasets,
+                "prior_evidence_context": prior_ctx,
+                "qualification_thresholds": dict(FROZEN_RC3_QUALIFICATION_THRESHOLDS),
+                "candidates": candidates,
+                "created_at_utc": now_iso,
+            }
+            manifest_fp = hashlib.sha256(json.dumps(manifest, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
+            manifest["manifest_fingerprint"] = manifest_fp
+            self.storage.atomic_write_json(sess_store.manifest_file_rel(sid), manifest, overwrite=True)
+
+            # 8. Enqueue genuine bounded research jobs into checkpoints/worker_queue.json & enable local worker state
+            worker = BackgroundResearchWorker(self.storage)
+            w_state = worker.load_state()
+            w_state.max_queue_depth = max(int(w_state.max_queue_depth), len(candidates) + 10)
+            w_state.max_experiments_per_session = max(int(w_state.max_experiments_per_session), len(candidates))
+            w_state.session_completed_count = 0
+            w_state.enabled = True
+            w_state.status = "running"
+            w_state.allow_external_provider = False
+            w_state.shutdown_requested = False
+            worker.save_state(w_state)
+
+            enqueued_job_ids: list[str] = []
+            for idx, cand in enumerate(candidates):
+                try:
+                    qjob = worker.enqueue(
+                        dataset_path=cand["dataset_path"],
+                        symbol=cand["symbol"],
+                        timeframe=cand["timeframe"],
+                        experiment_name=f"{sid}:{cand['strategy_name']}:{cand['timeframe']}",
+                        strategy_override=cand["strategy_name"],
+                        pinned_params=cand["params"],
+                        requested_provider="local_deterministic",
+                        initial_equity=10000.0,
+                        fixed_lots=0.01,
+                        random_seed=42 + idx,
+                        max_rounds=1,
+                        deadline_seconds=float(min(dur_sec, 660)),
+                        evaluation_mode=PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE,
+                        end_utc=SEALED_HOLDOUT_CUTOFF_UTC,
+                        unlock_final_holdout=False,
+                        risk_config=cand["risk"],
+                        dataset_id=cand["dataset_filename"],
+                        dataset_sha256=cand["dataset_sha256"],
+                        reconsideration_reason=f"v212_dashboard_session:{sid}",
+                        session_id=sid,
+                        candidate_id=cand["candidate_id"],
+                        fail_on_holdout_exposure_overlap=False,
+                    )
+                    cand["job_id"] = qjob.job_id
+                    enqueued_job_ids.append(qjob.job_id)
+                except Exception as exc:
+                    # Roll back any partially enqueued jobs if queue admission fails
+                    self._cancel_session_queue_jobs(sid, reason="enqueue_rollback")
+                    return {
+                        "ok": False,
+                        "code": "research_queue_enqueue_failed",
+                        "state": "FAILED",
+                        "message": f"Failed to enqueue bounded research job for {cand['strategy_name']} ({cand['timeframe']}): {exc}",
+                    }
+
+            # 9. Persist durable session record BEFORE starting worker
+            session_record = {
+                "schema_version": "v2.1.2-research-session-v1",
+                "session_id": sid,
+                "manifest_fingerprint": manifest_fp,
+                "manifest_path": sess_store.manifest_file_rel(sid).as_posix(),
+                "objective": clean_obj,
+                "preset": preset_key,
+                "target_duration_minutes": minutes,
+                "target_duration_seconds": dur_sec,
+                "provider": prov,
+                "historical_period": (historical_period or f"XAUUSD pre-exposure training/validation (< {SEALED_HOLDOUT_CUTOFF_UTC})").strip()[:120],
+                "strategy_scope": (strategy_scope or "XAUUSD approved deterministic primitives & baselines").strip()[:120],
+                "permitted_evidence": "Training & validation partitions only (sealed holdout permanently locked)",
+                "datasets_used": datasets,
+                "prior_evidence_context": prior_ctx,
+                "state": "QUEUED",
+                "current_stage": "MANIFEST_REGISTERED",
+                "current_strategy": None,
+                "current_candidate_id": None,
+                "started_at_utc": now_iso,
+                "paused_at_utc": None,
+                "accumulated_paused_seconds": 0.0,
+                "deadline_utc": (now + timedelta(seconds=dur_sec)).isoformat(),
+                "ended_at_utc": None,
+                "planned_evaluations": len(candidates),
+                "completed_evaluations": 0,
+                "completed_backtests": 0,
+                "qualified_count": 0,
+                "rejected_count": 0,
+                "inconclusive_count": 0,
+                "memory_admissions_count": 0,
+                "memory_rejections_count": 0,
+                "enqueued_job_ids": enqueued_job_ids,
+                "candidates": candidates,
+                "worker_pid": None,
+                "worker_heartbeat_utc": None,
+                "spawned_worker": bool(spawn_worker),
+                "latest_activity": f"Manifest frozen ({len(candidates)} XAUUSD candidates enqueued); starting verified Engine B worker.",
+                "latest_discovery": None,
+                "failure_reason": None,
+                "current_blocker": None,
+                "report_available": False,
+                "report_path": None,
+                "report_markdown_path": None,
+                "outcome_summary": None,
+                "scientific_thresholds_preserved": True,
+                "qualification_thresholds": dict(FROZEN_RC3_QUALIFICATION_THRESHOLDS),
+            }
+            sess_store.save_session(session_record)
+            eb_store.resume(reason=f"v212_research_start:{sid}")
+            eb_store.set_state(
+                EngineBWorkloadState.QUEUED,
+                task_id=sid,
+                summary=clean_obj,
+                research_phase=ResearchOrchestrationPhase.MANIFEST_REGISTRATION,
+            )
+
+            # 10. Start or reuse exactly ONE verified Engine B worker (fail-closed if startup fails!)
+            worker_pid = None
+            worker_hb = None
+            if spawn_worker:
+                w_launch = self._ensure_engine_b_worker(session_id=sid, worker_spawn_fn=worker_spawn_fn)
+                if not w_launch["ok"]:
+                    err_msg = str(w_launch.get("error") or "Engine B worker failed to start.")
+                    session_record["state"] = "FAILED"
+                    session_record["current_stage"] = "FAILED"
+                    session_record["ended_at_utc"] = datetime.now(timezone.utc).isoformat()
+                    session_record["failure_reason"] = err_msg
+                    session_record["current_blocker"] = err_msg
+                    session_record["latest_activity"] = f"Worker startup failed: {err_msg}"
+                    session_record["outcome_summary"] = f"FAILED: {err_msg}"
+                    sess_store.save_session(session_record)
+                    self._cancel_session_queue_jobs(sid, reason="worker_startup_failed")
+                    eb_store.set_state(EngineBWorkloadState.FAILED, task_id=sid, failure_reason=err_msg)
+                    state = self._reconcile_live_state(state, now_utc=now)
+                    self._audit("ai_research", "start", "worker_startup_failed", {"session_id": sid, "error": err_msg})
+                    return {
+                        "ok": False,
+                        "code": "worker_startup_failed",
+                        "control": "ai_research",
+                        "action": "start",
+                        "session_id": sid,
+                        "state": "FAILED",
+                        "worker_error": err_msg,
+                        "message": f"Research session failed to start because Engine B worker could not be verified: {err_msg}",
+                    }
+                worker_pid = w_launch["pid"]
+                worker_hb = w_launch["heartbeat_utc"]
+                session_record["worker_pid"] = worker_pid
+                session_record["worker_heartbeat_utc"] = worker_hb
+                session_record["latest_activity"] = (
+                    f"Verified Engine B worker (PID {worker_pid}) active; executing {len(candidates)} queued XAUUSD evaluations."
+                )
+                sess_store.save_session(session_record)
+                state["power_ai"]["managed_workers"]["engine_b_pid"] = worker_pid
+
+            # Sync control view immediately from authoritative session record
             res.update(
                 {
-                    "state": "RUNNING",
+                    "state": session_record["state"],
                     "session_id": sid,
                     "objective": clean_obj,
                     "preset": preset_key,
                     "target_duration_minutes": minutes,
                     "target_duration_seconds": dur_sec,
                     "provider": prov,
-                    "historical_period": (historical_period or "XAUUSD pre-exposure training/validation (<= 2026-09-28 UTC)").strip()[:120],
-                    "strategy_scope": (strategy_scope or "XAUUSD approved deterministic templates").strip()[:120],
-                    "permitted_evidence": "Training & validation partitions only (sealed holdout permanently locked)",
+                    "historical_period": session_record["historical_period"],
+                    "strategy_scope": session_record["strategy_scope"],
+                    "permitted_evidence": session_record["permitted_evidence"],
                     "started_at_utc": now_iso,
                     "paused_at_utc": None,
                     "accumulated_paused_seconds": 0.0,
-                    "deadline_utc": (now + timedelta(seconds=dur_sec)).isoformat(),
+                    "deadline_utc": session_record["deadline_utc"],
+                    "current_stage": session_record["current_stage"],
+                    "current_strategy": None,
                     "completed_evaluations": 0,
-                    "planned_evaluations": planned_evals,
+                    "planned_evaluations": len(candidates),
+                    "completed_backtests": 0,
+                    "qualified_count": 0,
+                    "rejected_count": 0,
+                    "inconclusive_count": 0,
+                    "worker_pid": worker_pid,
+                    "worker_alive": bool(worker_pid and _pid_is_alive(worker_pid)),
+                    "worker_heartbeat_utc": worker_hb,
+                    "worker_error": None,
+                    "spawned_worker": bool(spawn_worker),
+                    "latest_activity": session_record["latest_activity"],
                     "latest_discovery": None,
                     "current_blocker": None,
+                    "report_available": False,
+                    "report_path": None,
+                    "outcome_summary": None,
                     "scientific_thresholds_preserved": True,
                     "qualification_thresholds": dict(FROZEN_RC3_QUALIFICATION_THRESHOLDS),
                 }
             )
-            eb_store.resume(reason=f"v21_research_start:{sid}")
-            eb_store.set_state(EngineBWorkloadState.QUEUED, task_id=sid, summary=clean_obj)
             state["ai_research"] = res
             self._save(state)
-            self._audit("ai_research", "start", "running", {"session_id": sid, "preset": preset_key, "minutes": minutes, "provider": prov})
+            self._audit(
+                "ai_research",
+                "start",
+                "queued_for_engine_b",
+                {
+                    "session_id": sid,
+                    "preset": preset_key,
+                    "minutes": minutes,
+                    "provider": prov,
+                    "planned_evaluations": len(candidates),
+                    "enqueued_jobs": len(enqueued_job_ids),
+                    "worker_pid": worker_pid,
+                },
+            )
             return {
                 "ok": True,
                 "control": "ai_research",
                 "action": "start",
                 **self._decorate_research_timing(res, now),
+                "enqueued_jobs": len(enqueued_job_ids),
+                "datasets_verified": sorted(datasets.keys()),
+                "manifest_fingerprint": manifest_fp,
                 "message": (
-                    f"Started {preset_key.title()} ({minutes} min) local deterministic research session. "
-                    "Scientific qualification thresholds remain unchanged."
+                    f"Started {preset_key.title()} ({minutes} min max) local deterministic XAUUSD research session "
+                    f"with {len(candidates)} queued historical evaluations. Scientific qualification thresholds remain unchanged."
                 ),
             }
 
         if act == "pause":
-            if res.get("state") != "RUNNING":
-                return {"ok": False, "code": "not_running", "state": res.get("state"), "message": "No running research session to pause."}
-            res["state"] = "PAUSED"
-            res["paused_at_utc"] = now_iso
+            sess = sess_store.get_active_session() or (sess_store.load_session(str(res.get("session_id"))) if res.get("session_id") else None)
+            if not sess or sess.get("state") not in ("QUEUED", "RUNNING"):
+                return {"ok": False, "code": "not_running", "state": res.get("state"), "message": "No active research session to pause."}
+            sess["state"] = "PAUSED"
+            sess["current_stage"] = "PAUSED"
+            sess["paused_at_utc"] = now_iso
+            sess["latest_activity"] = "Paused by operator; completed evaluations and checkpoints preserved."
+            sess_store.save_session(sess)
             eb_store.pause("operator_research_pause")
-            state["ai_research"] = res
-            self._save(state)
-            self._audit("ai_research", "pause", "paused", {"session_id": res.get("session_id")})
+            state = self._reconcile_live_state(state, now_utc=now)
+            self._audit("ai_research", "pause", "paused", {"session_id": sess.get("session_id")})
             return {
                 "ok": True,
                 "control": "ai_research",
                 "action": "pause",
-                **self._decorate_research_timing(res, now),
-                "message": "AI Research paused. Progress and checkpoints are preserved.",
+                **self._decorate_research_timing(state["ai_research"], now),
+                "message": "AI Research paused cleanly. Completed evaluations and checkpoints are preserved.",
             }
 
         if act == "resume":
-            if res.get("state") != "PAUSED":
+            sess = sess_store.get_active_session() or (sess_store.load_session(str(res.get("session_id"))) if res.get("session_id") else None)
+            if not sess or sess.get("state") != "PAUSED":
                 return {"ok": False, "code": "not_paused", "state": res.get("state"), "message": "No paused research session to resume."}
-            paused_at = res.get("paused_at_utc")
+            paused_at = sess.get("paused_at_utc")
             if paused_at:
                 try:
                     dt_p = datetime.fromisoformat(str(paused_at).replace("Z", "+00:00")).astimezone(timezone.utc)
-                    res["accumulated_paused_seconds"] = round(
-                        float(res.get("accumulated_paused_seconds") or 0.0) + max(0.0, (now - dt_p).total_seconds()),
+                    sess["accumulated_paused_seconds"] = round(
+                        float(sess.get("accumulated_paused_seconds") or 0.0) + max(0.0, (now - dt_p).total_seconds()),
                         3,
                     )
                 except Exception:
                     pass
-            res["paused_at_utc"] = None
-            res["state"] = "RUNNING"
+            sess["paused_at_utc"] = None
+            sess["state"] = "RUNNING"
+            sess["current_stage"] = "RESUMING"
+            sess["latest_activity"] = "Resumed by operator; continuing queued XAUUSD evaluations."
+            if spawn_worker and bool(sess.get("spawned_worker")):
+                w_launch = self._ensure_engine_b_worker(session_id=str(sess["session_id"]), worker_spawn_fn=worker_spawn_fn)
+                if not w_launch["ok"]:
+                    err_msg = str(w_launch.get("error") or "Engine B worker failed to restart on resume.")
+                    sess["state"] = "FAILED"
+                    sess["failure_reason"] = err_msg
+                    sess_store.save_session(sess)
+                    state = self._reconcile_live_state(state, now_utc=now)
+                    return {"ok": False, "code": "worker_startup_failed", "state": "FAILED", "message": err_msg}
+                sess["worker_pid"] = w_launch["pid"]
+                sess["worker_heartbeat_utc"] = w_launch["heartbeat_utc"]
+            sess_store.save_session(sess)
             eb_store.resume("operator_research_resume")
-            eb_store.set_state(EngineBWorkloadState.ANALYZING, task_id=res.get("session_id"))
-            state["ai_research"] = res
-            self._save(state)
-            self._audit("ai_research", "resume", "running", {"session_id": res.get("session_id")})
+            eb_store.set_state(EngineBWorkloadState.QUEUED, task_id=str(sess["session_id"]))
+            state = self._reconcile_live_state(state, now_utc=now)
+            self._audit("ai_research", "resume", "running", {"session_id": sess.get("session_id")})
             return {
                 "ok": True,
                 "control": "ai_research",
                 "action": "resume",
-                **self._decorate_research_timing(res, now),
+                **self._decorate_research_timing(state["ai_research"], now),
                 "message": "AI Research resumed cleanly.",
             }
 
-        if act == "tick_progress":
-            if res.get("state") == "RUNNING":
-                res["completed_evaluations"] = min(
-                    int(res.get("planned_evaluations") or 10),
-                    int(res.get("completed_evaluations") or 0) + max(0, int(completed_evaluations_delta)),
+        # STOP / CANCEL action: cleanly cancel queued jobs and finalize any completed work into a report
+        sess = sess_store.get_active_session() or (sess_store.load_session(str(res.get("session_id"))) if res.get("session_id") else None)
+        prev_sid = (sess or {}).get("session_id") or res.get("session_id")
+        if sess is not None and sess.get("state") in ("QUEUED", "RUNNING", "PAUSED", "REVIEWING"):
+            self._cancel_session_queue_jobs(str(sess["session_id"]), reason="stopped_by_operator")
+            done_n = int(sess.get("completed_evaluations") or 0)
+            if done_n > 0:
+                finalize_research_session(
+                    storage=self.storage,
+                    session_store=sess_store,
+                    session=sess,
+                    terminal_state="CANCELLED",
+                    outcome_note=f"Cancelled by operator after {done_n}/{sess.get('planned_evaluations')} completed evaluations; partial report preserved.",
+                    admit_eligible_memory=True,
                 )
-                if latest_discovery:
-                    res["latest_discovery"] = latest_discovery[:240]
-                state["ai_research"] = res
-                self._save(state)
-            return {"ok": True, "control": "ai_research", "action": "tick_progress", **self._decorate_research_timing(res, now)}
-
-        # STOP / CANCEL action
-        prev_sid = res.get("session_id")
-        if res.get("state") in ("RUNNING", "PAUSED"):
-            hist = list(res.get("history") or [])
-            hist.append(
-                {
-                    "session_id": prev_sid,
-                    "objective": res.get("objective"),
-                    "preset": res.get("preset"),
-                    "target_duration_minutes": res.get("target_duration_minutes"),
-                    "provider": res.get("provider"),
-                    "status": "stopped_by_operator",
-                    "completed_evaluations": int(res.get("completed_evaluations") or 0),
-                    "ended_at_utc": now_iso,
-                }
-            )
-            res["history"] = hist[-25:]
-        res["state"] = "OFF"
-        res["paused_at_utc"] = None
+            else:
+                sess["state"] = "CANCELLED"
+                sess["current_stage"] = "CANCELLED"
+                sess["ended_at_utc"] = now_iso
+                sess["outcome_summary"] = "Cancelled by operator before any candidate evaluation completed."
+                sess["latest_activity"] = sess["outcome_summary"]
+                sess_store.save_session(sess)
         eb_store.pause("operator_research_stop")
-        state["ai_research"] = res
-        self._save(state)
-        self._audit("ai_research", "stop", "stopped", {"session_id": prev_sid})
+        state = self._reconcile_live_state(state, now_utc=now)
+        self._audit("ai_research", "stop", "cancelled", {"session_id": prev_sid})
         return {
             "ok": True,
             "control": "ai_research",
             "action": "stop",
-            **self._decorate_research_timing(res, now),
-            "message": "AI Research stopped cleanly and completed findings were preserved.",
+            **self._decorate_research_timing(state["ai_research"], now),
+            "message": "AI Research cancelled cleanly and any completed evaluations were preserved.",
         }
 
     def _decorate_research_timing(self, res: dict[str, Any], now: datetime) -> dict[str, Any]:
         out = dict(res)
         elapsed_sec = 0.0
         remaining_sec: float | None = None
-        if res.get("started_at_utc") and res.get("state") in ("RUNNING", "PAUSED"):
+        if res.get("started_at_utc"):
             try:
                 started = datetime.fromisoformat(str(res["started_at_utc"]).replace("Z", "+00:00")).astimezone(timezone.utc)
-                ref = now
-                if res.get("state") == "PAUSED" and res.get("paused_at_utc"):
-                    ref = datetime.fromisoformat(str(res["paused_at_utc"]).replace("Z", "+00:00")).astimezone(timezone.utc)
-                elapsed_sec = round(max(0.0, (ref - started).total_seconds() - float(res.get("accumulated_paused_seconds") or 0.0)), 1)
-                remaining_sec = round(max(0.0, float(res.get("target_duration_seconds") or 900.0) - elapsed_sec), 1)
+                if res.get("state") in ("QUEUED", "RUNNING", "PAUSED", "REVIEWING"):
+                    ref = now
+                    if res.get("state") == "PAUSED" and res.get("paused_at_utc"):
+                        ref = datetime.fromisoformat(str(res["paused_at_utc"]).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    elapsed_sec = round(max(0.0, (ref - started).total_seconds() - float(res.get("accumulated_paused_seconds") or 0.0)), 1)
+                    remaining_sec = round(max(0.0, float(res.get("target_duration_seconds") or 900.0) - elapsed_sec), 1)
+                elif res.get("ended_at_utc"):
+                    ended = datetime.fromisoformat(str(res["ended_at_utc"]).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    elapsed_sec = round(max(0.0, (ended - started).total_seconds() - float(res.get("accumulated_paused_seconds") or 0.0)), 1)
+                    remaining_sec = 0.0
             except Exception:
                 pass
         out["elapsed_seconds"] = elapsed_sec

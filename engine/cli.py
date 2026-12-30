@@ -1498,6 +1498,7 @@ def main(argv: list[str] | None = None) -> int:
                 provider=args.provider,
                 historical_period=args.historical_period,
                 strategy_scope=args.strategy_scope,
+                spawn_worker=bool(args.spawn_workers),
             )
             return _emit(res, exit_code=0 if res.get("ok") else 1)
 

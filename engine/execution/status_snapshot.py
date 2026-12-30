@@ -1203,7 +1203,7 @@ def build_v18_laboratory_snapshot(
     }
 
     return {
-        "version": "2.1.0",
+        "version": "2.1.2",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,

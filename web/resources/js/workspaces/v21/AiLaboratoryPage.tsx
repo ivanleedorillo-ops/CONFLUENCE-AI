@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { router } from '@inertiajs/react';
 import {
     IconBrain,
     IconDatabase,
@@ -14,8 +15,29 @@ import {
     type UiComplexityMode,
     type V19StatusPayload,
 } from '../../design-system/types';
-import { StartResearchDialog } from './ControlDialogs';
+import { ResearchSessionReportModal, StartResearchDialog } from './ControlDialogs';
 import type { V21ControlActionFn } from './OverviewPage';
+
+function fmtDurationMmSs(sec: number | null | undefined): string {
+    if (sec === null || sec === undefined || !Number.isFinite(sec)) return '—';
+    const total = Math.max(0, Math.round(sec));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+function researchStateBadge(state?: string): { label: string; tone: 'success' | 'warning' | 'error' | 'info' | 'neutral' } {
+    const up = (state ?? 'OFF').toUpperCase();
+    if (up === 'QUEUED') return { label: 'Queued', tone: 'info' };
+    if (up === 'RUNNING') return { label: 'Researching', tone: 'info' };
+    if (up === 'REVIEWING') return { label: 'Reviewing', tone: 'info' };
+    if (up === 'PAUSED') return { label: 'Paused', tone: 'warning' };
+    if (up === 'COMPLETED') return { label: 'Completed', tone: 'success' };
+    if (up === 'PARTIAL') return { label: 'Partial (Time Limit)', tone: 'warning' };
+    if (up === 'FAILED') return { label: 'Failed', tone: 'error' };
+    if (up === 'CANCELLED' || up === 'STOPPED') return { label: 'Cancelled', tone: 'neutral' };
+    return { label: 'Standby', tone: 'neutral' };
+}
 
 type LabTab = 'research' | 'team' | 'data' | 'knowledge' | 'experiments';
 
@@ -66,6 +88,7 @@ export default function AiLaboratoryPage({
     uiMode,
     initialTab,
     controlBusy,
+    controlNotice,
     onControl,
 }: {
     props: DashboardProps;
@@ -73,6 +96,7 @@ export default function AiLaboratoryPage({
     uiMode: UiComplexityMode;
     initialTab?: string;
     controlBusy: boolean;
+    controlNotice?: { tone: 'success' | 'warning' | 'error'; message: string } | null;
     onControl: V21ControlActionFn;
 }) {
     const [tab, setTab] = useState<LabTab>(() => {
@@ -82,6 +106,7 @@ export default function AiLaboratoryPage({
         return 'research';
     });
     const [researchDialogOpen, setResearchDialogOpen] = useState(false);
+    const [selectedReportSessionId, setSelectedReportSessionId] = useState<string | null>(null);
     const [knowledgeFilter, setKnowledgeFilter] = useState<KnowledgeCategory>('all');
     const [knowledgeQuery, setKnowledgeQuery] = useState('');
 
@@ -93,8 +118,21 @@ export default function AiLaboratoryPage({
 
     const v21 = v19?.v21_trader_workspace;
     const resCtrl = v21?.controls?.ai_research;
-    const resRunning = resCtrl?.state === 'RUNNING';
-    const resPaused = resCtrl?.state === 'PAUSED';
+    const resState = (resCtrl?.state ?? 'OFF').toUpperCase();
+    const resActive = resState === 'QUEUED' || resState === 'RUNNING' || resState === 'REVIEWING';
+    const resPaused = resState === 'PAUSED';
+    const prevResActiveRef = useRef(false);
+
+    useEffect(() => {
+        if (prevResActiveRef.current && !resActive && !resPaused) {
+            router.reload({ only: ['researchMemory', 'overview'] });
+        }
+        prevResActiveRef.current = resActive;
+    }, [resActive, resPaused]);
+    const resBadge = researchStateBadge(resState);
+    const completedEvals = resCtrl?.completed_evaluations ?? 0;
+    const plannedEvals = resCtrl?.planned_evaluations ?? 0;
+    const progressPct = plannedEvals > 0 ? Math.min(100, Math.round((completedEvals / plannedEvals) * 100)) : 0;
     const genesisIii = v19?.rc4_live_ai_activation?.operation_genesis_iii_status;
     const reconciliation = v21?.genesis_iii_reconciliation;
     const roadmap = v21?.experiment_roadmap ?? [];
@@ -132,7 +170,7 @@ export default function AiLaboratoryPage({
                 </div>
                 <button
                     type="button"
-                    disabled={controlBusy || resRunning || resPaused}
+                    disabled={controlBusy || resActive || resPaused}
                     onClick={() => setResearchDialogOpen(true)}
                     className="cf-btn cf-btn-primary text-xs font-bold"
                 >
@@ -140,6 +178,35 @@ export default function AiLaboratoryPage({
                     <span>Start Research</span>
                 </button>
             </div>
+
+            {controlNotice && (
+                <div
+                    role="status"
+                    className="rounded-xl border px-4 py-2.5 text-xs font-semibold"
+                    style={{
+                        background:
+                            controlNotice.tone === 'success'
+                                ? 'var(--success-bg)'
+                                : controlNotice.tone === 'error'
+                                ? 'var(--error-bg)'
+                                : 'var(--warning-bg)',
+                        borderColor:
+                            controlNotice.tone === 'success'
+                                ? 'var(--success-border)'
+                                : controlNotice.tone === 'error'
+                                ? 'var(--error-border)'
+                                : 'var(--warning-border)',
+                        color:
+                            controlNotice.tone === 'success'
+                                ? 'var(--success)'
+                                : controlNotice.tone === 'error'
+                                ? 'var(--error)'
+                                : 'var(--warning)',
+                    }}
+                >
+                    {controlNotice.message}
+                </div>
+            )}
 
             {/* Five Contextual Tabs (Section 12) */}
             <div
@@ -171,27 +238,37 @@ export default function AiLaboratoryPage({
                 })}
             </div>
 
-            {/* TAB 1: RESEARCH (Section 12.1) */}
+            {/* TAB 1: RESEARCH (V2.1.2 Authoritative Live Telemetry & Readable Reports) */}
             {tab === 'research' && (
                 <div className="space-y-4">
                     <div className="cf-card p-5 space-y-4">
                         <div className="flex flex-wrap items-start justify-between gap-3">
                             <div>
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
                                     <h2 className="text-base font-extrabold m-0">Active Research Session</h2>
-                                    <StatusBadge
-                                        label={resRunning ? 'Researching' : resPaused ? 'Paused' : 'Standby'}
-                                        tone={resRunning ? 'info' : resPaused ? 'warning' : 'neutral'}
-                                        compact
-                                    />
+                                    <StatusBadge label={resBadge.label} tone={resBadge.tone} compact />
+                                    {resCtrl?.session_id && (
+                                        <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                            {resCtrl.session_id}
+                                        </span>
+                                    )}
                                 </div>
                                 <p className="mt-1 mb-0 text-xs" style={{ color: 'var(--text-secondary)' }}>
-                                    {resCtrl?.objective ?? 'No active research session. Start a 5, 15, 30, or 60-minute local deterministic session.'}
+                                    {resCtrl?.objective ?? 'No active research session. Start a 5, 15, 30, or 60-minute local deterministic XAUUSD session.'}
                                 </p>
                             </div>
                             <div className="flex flex-wrap gap-2">
-                                {!resRunning && !resPaused ? (
-                                    <button type="button" onClick={() => setResearchDialogOpen(true)} className="cf-btn cf-btn-primary text-xs">
+                                {resCtrl?.report_available && resCtrl?.session_id && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelectedReportSessionId(resCtrl.session_id)}
+                                        className="cf-btn cf-btn-outline text-xs font-bold"
+                                    >
+                                        View Session Report
+                                    </button>
+                                )}
+                                {!resActive && !resPaused ? (
+                                    <button type="button" disabled={controlBusy} onClick={() => setResearchDialogOpen(true)} className="cf-btn cf-btn-primary text-xs">
                                         Start Research
                                     </button>
                                 ) : (
@@ -217,30 +294,88 @@ export default function AiLaboratoryPage({
                             </div>
                         </div>
 
+                        {/* Genuine Evaluation Progress Bar */}
+                        {(resActive || resPaused || plannedEvals > 0) && (
+                            <div className="space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                    <span style={{ color: 'var(--text-secondary)' }}>
+                                        <strong>Stage:</strong> {(resCtrl?.current_stage ?? resState).replace(/_/g, ' ')}
+                                        {resCtrl?.current_strategy ? ` · Evaluating ${resCtrl.current_strategy}` : ''}
+                                    </span>
+                                    <span className="font-mono tabular-nums font-bold" style={{ color: 'var(--text-primary)' }}>
+                                        {completedEvals} / {plannedEvals} evaluations ({progressPct}%)
+                                    </span>
+                                </div>
+                                <div className="h-2 w-full rounded-full overflow-hidden" style={{ background: 'var(--bg-surface-2)' }}>
+                                    <div
+                                        className="h-full rounded-full transition-all"
+                                        style={{
+                                            width: `${progressPct}%`,
+                                            background: resState === 'FAILED' ? 'var(--error)' : resState === 'COMPLETED' ? 'var(--success)' : 'var(--accent)',
+                                        }}
+                                    />
+                                </div>
+                            </div>
+                        )}
+
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                             <div className="cf-card-soft p-3">
-                                <div style={{ color: 'var(--text-muted)' }}>Duration Preset</div>
+                                <div style={{ color: 'var(--text-muted)' }}>Preset / Max Duration</div>
                                 <div className="mt-0.5 font-bold capitalize">{resCtrl?.preset ?? 'Standard'} ({resCtrl?.target_duration_minutes ?? 15}m)</div>
                             </div>
                             <div className="cf-card-soft p-3">
-                                <div style={{ color: 'var(--text-muted)' }}>Evaluations</div>
-                                <div className="mt-0.5 font-bold tabular-nums">{resCtrl?.completed_evaluations ?? 0} / {resCtrl?.planned_evaluations ?? 10}</div>
+                                <div style={{ color: 'var(--text-muted)' }}>Evaluations / Backtests</div>
+                                <div className="mt-0.5 font-bold tabular-nums">
+                                    {completedEvals} / {plannedEvals} ({resCtrl?.completed_backtests ?? 0} runs)
+                                </div>
                             </div>
                             <div className="cf-card-soft p-3">
                                 <div style={{ color: 'var(--text-muted)' }}>Elapsed / Remaining</div>
                                 <div className="mt-0.5 font-bold font-mono tabular-nums">
-                                    {Math.round((resCtrl?.elapsed_seconds ?? 0) / 60)}m / {resCtrl?.remaining_seconds !== null && resCtrl?.remaining_seconds !== undefined ? `${Math.round(resCtrl.remaining_seconds / 60)}m` : '—'}
+                                    {fmtDurationMmSs(resCtrl?.elapsed_seconds)} / {fmtDurationMmSs(resCtrl?.remaining_seconds)}
                                 </div>
                             </div>
                             <div className="cf-card-soft p-3">
-                                <div style={{ color: 'var(--text-muted)' }}>Provider</div>
-                                <div className="mt-0.5 font-bold">
-                                    {resCtrl?.provider === 'nvidia_nim' ? 'NVIDIA NIM (Grant-bound)' : 'Local Deterministic'}
+                                <div style={{ color: 'var(--text-muted)' }}>Qualification Tally</div>
+                                <div className="mt-0.5 font-bold tabular-nums">
+                                    {resCtrl?.qualified_count ?? 0} Cand · {resCtrl?.rejected_count ?? 0} Rej · {resCtrl?.inconclusive_count ?? 0} Inc
                                 </div>
                             </div>
                         </div>
 
-                        {resCtrl?.current_blocker && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                            <div className="cf-card-soft p-3">
+                                <div style={{ color: 'var(--text-muted)' }}>Provider &amp; Worker Health</div>
+                                <div className="mt-0.5 font-bold flex flex-wrap items-center gap-2">
+                                    <span>{resCtrl?.provider === 'nvidia_nim' ? 'NVIDIA NIM (Grant-bound)' : 'Local Deterministic (0 LLM calls)'}</span>
+                                    <StatusBadge
+                                        label={resCtrl?.worker_alive ? `Engine B Active (PID ${resCtrl.worker_pid ?? '—'})` : 'Engine B Idle'}
+                                        tone={resCtrl?.worker_alive ? 'success' : 'neutral'}
+                                        compact
+                                    />
+                                </div>
+                                {resCtrl?.worker_heartbeat_utc && (
+                                    <div className="mt-1 font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                        Heartbeat: {formatUtcDate(resCtrl.worker_heartbeat_utc)}
+                                    </div>
+                                )}
+                            </div>
+                            <div className="cf-card-soft p-3">
+                                <div style={{ color: 'var(--text-muted)' }}>Latest Research Activity</div>
+                                <div className="mt-0.5 text-[11px] leading-snug" style={{ color: 'var(--text-primary)' }}>
+                                    {resCtrl?.latest_activity ?? resCtrl?.outcome_summary ?? 'Ready for operator-initiated historical XAUUSD research.'}
+                                </div>
+                            </div>
+                        </div>
+
+                        {(resState === 'FAILED' || resCtrl?.worker_error) && (
+                            <div className="rounded-lg border px-3.5 py-2.5 text-xs" style={{ background: 'var(--error-bg)', borderColor: 'var(--error-border)', color: 'var(--error)' }}>
+                                <strong>Worker / Session Failure: </strong>
+                                {resCtrl?.worker_error ?? resCtrl?.outcome_summary ?? 'Research session failed before completing evaluations.'}
+                            </div>
+                        )}
+
+                        {resState !== 'FAILED' && resCtrl?.current_blocker && (
                             <div className="rounded-lg border px-3 py-2 text-xs" style={{ background: 'var(--warning-bg)', borderColor: 'var(--warning-border)', color: 'var(--warning)' }}>
                                 <strong>Current note: </strong>{resCtrl.current_blocker}
                             </div>
@@ -250,29 +385,67 @@ export default function AiLaboratoryPage({
                             <div className="space-y-1 text-xs">
                                 <div>• Permitted evidence: {resCtrl?.permitted_evidence ?? 'Training & validation partitions only (sealed holdout locked)'}</div>
                                 <div>• Scientific qualification thresholds stay identical regardless of duration: ≥30 train trades, ≥30 validation trades, Holm-adjusted p &lt; 0.05, DSR ≥ 0.95, 5% drawdown halt, 1.5x cost stress.</div>
-                                <div>• Short sessions (e.g. Quick 5m) may finish inconclusive rather than weakening standards.</div>
+                                <div>• Research runs in the isolated local Engine B process and continues even if you close this browser tab.</div>
                             </div>
                         </TechnicalDetails>
                     </div>
 
                     {/* Previous Research History */}
                     <div className="cf-card p-4">
-                        <h3 className="text-sm font-extrabold m-0 mb-3">Research History</h3>
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                            <h3 className="text-sm font-extrabold m-0">Research History</h3>
+                            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                Click any completed session to inspect its full evaluation report
+                            </span>
+                        </div>
                         {(resCtrl?.history?.length ?? 0) === 0 && props.experiments.length === 0 ? (
                             <p className="text-xs m-0" style={{ color: 'var(--text-muted)' }}>No completed research sessions yet.</p>
                         ) : (
                             <div className="space-y-2 text-xs">
-                                {(resCtrl?.history ?? []).slice().reverse().slice(0, 5).map((h, i) => (
-                                    <div key={i} className="cf-card-soft p-3 flex flex-wrap items-center justify-between gap-2">
-                                        <div>
-                                            <div className="font-bold">{h.objective ?? 'Research session'}</div>
-                                            <div style={{ color: 'var(--text-muted)' }}>
-                                                {h.preset} ({h.target_duration_minutes}m) · {h.provider} · {h.completed_evaluations} evaluations
+                                {(resCtrl?.history ?? []).slice().reverse().slice(0, 10).map((h, i) => {
+                                    const hb = researchStateBadge(h.status);
+                                    const canOpen = Boolean(h.session_id);
+                                    return (
+                                        <div
+                                            key={h.session_id ?? i}
+                                            className="cf-card-soft p-3 flex flex-wrap items-center justify-between gap-2"
+                                        >
+                                            <div className="min-w-0 flex-1">
+                                                <div className="font-bold flex flex-wrap items-center gap-2">
+                                                    <span>{h.objective ?? 'Research session'}</span>
+                                                    {h.session_id && (
+                                                        <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                                            {h.session_id}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                                    {h.preset} ({h.target_duration_minutes}m) · {h.provider === 'nvidia_nim' ? 'NVIDIA NIM' : 'Local Deterministic'} ·{' '}
+                                                    {h.completed_evaluations}/{h.planned_evaluations ?? h.completed_evaluations} evaluations
+                                                    {h.completed_backtests ? ` (${h.completed_backtests} backtests)` : ''}
+                                                    {h.ended_at_utc ? ` · ${formatUtcDate(h.ended_at_utc).slice(0, 16)}` : ''}
+                                                </div>
+                                                {h.outcome_summary && (
+                                                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                                        {h.outcome_summary}
+                                                    </div>
+                                                )}
+                                            </div>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                                <StatusBadge label={hb.label} tone={hb.tone} compact />
+                                                {canOpen && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setSelectedReportSessionId(h.session_id)}
+                                                        className="cf-btn cf-btn-outline text-[11px] py-1 px-2.5 min-h-0 font-bold"
+                                                    >
+                                                        {h.report_available ? 'Open Report' : 'Inspect'}
+                                                    </button>
+                                                )}
                                             </div>
                                         </div>
-                                        <StatusBadge label={h.status.replace(/_/g, ' ')} tone="info" compact />
-                                    </div>
-                                ))}
+                                    );
+                                })}
                                 {props.experiments.slice(0, 5).map((ex) => (
                                     <div key={ex.uuid} className="cf-card-soft p-3 flex flex-wrap items-center justify-between gap-2">
                                         <div>
@@ -295,10 +468,10 @@ export default function AiLaboratoryPage({
                 <div className="space-y-4">
                     <div className="cf-card-soft p-3.5 text-xs flex flex-wrap items-center justify-between gap-2">
                         <span>
-                            <strong>Provider transparency:</strong> Local Deterministic analysis runs offline without API usage. Live NVIDIA inference remains unavailable unless an explicit external grant is approved.
+                            <strong>Provider transparency:</strong> Local Deterministic research executes numerical backtesting and statistical validation offline (0 LLM calls; not live LLM reasoning). Live NVIDIA five-agent inference requires separate operator authorization and an active external grant.
                         </span>
                         <StatusBadge
-                            label={genesisIii?.live_nvidia_active ? 'Live NVIDIA Active' : 'External Inference Unavailable'}
+                            label={genesisIii?.live_nvidia_active ? 'Live NVIDIA Active' : 'Local Numerical Engine · External LLM Off'}
                             tone={genesisIii?.live_nvidia_active ? 'success' : 'neutral'}
                             compact
                         />
@@ -306,13 +479,15 @@ export default function AiLaboratoryPage({
                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5">
                         {TRADER_AGENT_ROLES.map((role) => {
                             const dbAgent = props.agents.find((a) => a.role === role.key || a.name === role.name);
-                            const runtimeMode = resRunning ? 'Local Deterministic (Active)' : 'Idle — Waiting for research';
+                            const runtimeMode = resActive
+                                ? 'Local Deterministic Pipeline (Numerical · 0 LLM calls)'
+                                : 'Idle — Waiting for research';
                             return (
                                 <div key={role.key} className="cf-card p-4 flex flex-col justify-between gap-3">
                                     <div>
                                         <div className="flex items-center justify-between gap-1.5">
                                             <span className="text-xs font-extrabold" style={{ color: 'var(--text-primary)' }}>{role.name}</span>
-                                            <StatusBadge label={resRunning ? 'Active' : 'Idle'} tone={resRunning ? 'info' : 'neutral'} compact />
+                                            <StatusBadge label={resActive ? 'Active (Local)' : 'Idle'} tone={resActive ? 'info' : 'neutral'} compact />
                                         </div>
                                         <div className="mt-1 text-xs font-semibold" style={{ color: 'var(--accent)' }}>
                                             {role.friendlyRole}
@@ -591,6 +766,10 @@ export default function AiLaboratoryPage({
                 onStart={async (payload) => {
                     await onControl('ai_research', 'start', payload);
                 }}
+            />
+            <ResearchSessionReportModal
+                sessionId={selectedReportSessionId}
+                onClose={() => setSelectedReportSessionId(null)}
             />
         </div>
     );
