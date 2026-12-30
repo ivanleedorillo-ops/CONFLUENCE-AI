@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-124c37?style=flat-square" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/Version-V2.0.0--rc5.2-146043?style=flat-square" alt="Version V2.0.0-rc5.2" />
+  <img src="https://img.shields.io/badge/Version-V2.0.0--rc5.3-146043?style=flat-square" alt="Version V2.0.0-rc5.3" />
   <img src="https://img.shields.io/badge/Python-3.12-287353?style=flat-square" alt="Python 3.12" />
   <img src="https://img.shields.io/badge/Laravel-13-124c37?style=flat-square" alt="Laravel 13" />
   <img src="https://img.shields.io/badge/React-19_%2B_TypeScript-146043?style=flat-square" alt="React 19 + TypeScript" />
