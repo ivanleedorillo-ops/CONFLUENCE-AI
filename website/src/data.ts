@@ -22,9 +22,9 @@ export const PRODUCT_PILLARS: ProductPillar[] = [
   },
   {
     title: 'Evidence-Based Research',
-    tag: 'Five AI Roles',
+    tag: 'Engine B Pipeline',
     description:
-      'Run timed local deterministic research sessions (5m to 60m) or separately authorized NVIDIA NIM sessions governed by strict evidence rules.',
+      'Launch real background deterministic XAUUSD research sessions (5m–60m) directly from the dashboard with immutable manifests, 1x–2x cost stress, Holm/DSR review, and clickable reports.',
   },
   {
     title: 'Deterministic Backtesting',
@@ -350,10 +350,10 @@ export const TECH_STACK = [
 ];
 
 export const DOC_LINKS = [
-  { title: 'README & Quick Start', desc: 'Complete V2.1.1 overview, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
+  { title: 'README & Quick Start', desc: 'Complete V2.1.2 overview, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
   { title: 'System Architecture', desc: 'Engine A / Engine B separation, real-time chart pipeline, and local storage design.', href: `${REPO_URL}/blob/main/docs/ARCHITECTURE.md` },
   { title: 'Research Methodology', desc: 'Chronological splits, locked holdouts, statistical qualification, and cost realism.', href: `${REPO_URL}/blob/main/docs/RESEARCH_METHODOLOGY.md` },
   { title: 'Native MT5 Integration', desc: 'Zero-DLL MQL5 bridge, authenticated local IPC, and 5-ID reconciliation.', href: `${REPO_URL}/blob/main/docs/MT5_INTEGRATION.md` },
   { title: 'Risk Management Policy', desc: 'Allocated capital cap, strict 0.01-lot flooring, and manual override precedence.', href: `${REPO_URL}/blob/main/docs/RISK_MANAGEMENT.md` },
-  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.1.1 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
+  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.1.2 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
 ];
