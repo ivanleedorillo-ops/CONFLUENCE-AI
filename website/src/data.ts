@@ -15,10 +15,10 @@ export interface ProductPillar {
 
 export const PRODUCT_PILLARS: ProductPillar[] = [
   {
-    title: 'Market Observation',
-    tag: 'XAUUSD Focus',
+    title: 'Real-Time Gold Charting',
+    tag: 'Lightweight Charts v5',
     description:
-      'Watch live gold prices, spreads, and multi-timeframe completed candlesticks from MetaTrader 5 locally without exposing execution authority.',
+      'Interactive TradingView Lightweight Charts powered by authoritative read-only MetaTrader 5 operational bars, forming candles, Bid/Ask lines, and honest 10-state feed status.',
   },
   {
     title: 'Evidence-Based Research',
@@ -123,50 +123,74 @@ export interface ScreenshotItem {
 export const SCREENSHOTS: ScreenshotItem[] = [
   {
     id: 'overview-light',
-    title: 'Overview',
+    title: 'Overview (Light)',
     category: 'Daily Workspace',
     src: 'screenshots/overview-light.png',
-    alt: 'CONFLUENCE AI V2.1 Overview workspace in Light Editorial theme showing four primary controls, XAUUSD chart, and plain-English AI activity (Synthetic Sandbox).',
-    caption: 'Daily trader-first command screen with Power AI, Data Gathering, AI Research, Auto Trading status, XAUUSD chart, and live plain-English activity (Synthetic Sandbox).',
+    alt: 'CONFLUENCE AI V2.1.1 Overview workspace in Light Editorial theme with interactive TradingView Lightweight Charts gold chart, four primary controls, and AI activity (Synthetic Sandbox).',
+    caption: 'Daily trader-first command screen with Power AI, Data Gathering, AI Research, Auto Trading status, live-capable XAUUSD Lightweight Chart, and plain-English AI activity (Synthetic Sandbox).',
+  },
+  {
+    id: 'overview-dark',
+    title: 'Overview (Dark)',
+    category: 'Deep Pine Theme',
+    src: 'screenshots/overview-dark.png',
+    alt: 'CONFLUENCE AI V2.1.1 Overview workspace in Deep Pine dark theme with high-contrast TradingView Lightweight Charts candlestick view (Synthetic Sandbox).',
+    caption: 'Deep Pine dark mode tuned for extended chart monitoring with calm gold and pine highlights (Synthetic Sandbox).',
   },
   {
     id: 'trading-light',
-    title: 'Trading',
+    title: 'Trading Workspace (Light)',
     category: 'Gold Terminal',
     src: 'screenshots/trading-light.png',
-    alt: 'CONFLUENCE AI V2.1 Trading workspace showing interactive XAUUSD candlestick chart with overlays and contextual Positions/History tabs (Synthetic Sandbox).',
-    caption: 'Chart-first XAUUSD terminal with M1–D1 selector, SMA/EMA overlays, bid/ask/spread display, and click-to-open Trade Explanation Drawer (Synthetic Sandbox).',
+    alt: 'CONFLUENCE AI V2.1.1 Trading workspace showing full-width TradingView Lightweight Charts XAUUSD candlestick terminal with Bid/Ask lines and contextual tabs (Synthetic Sandbox).',
+    caption: 'Chart-first XAUUSD terminal featuring TradingView Lightweight Charts v5, M1–D1 selector, forming candle support, Go to Live button, and Positions/History/Risk tabs (Synthetic Sandbox).',
+  },
+  {
+    id: 'trading-dark',
+    title: 'Trading Workspace (Dark)',
+    category: 'Gold Terminal',
+    src: 'screenshots/trading-dark.png',
+    alt: 'CONFLUENCE AI V2.1.1 Trading workspace in Deep Pine dark theme with interactive XAUUSD chart and bid/ask strip (Synthetic Sandbox).',
+    caption: 'Dark-theme gold charting workspace with consistent bid-aligned price scale, OHLC crosshair readout, and honest feed status badge (Synthetic Sandbox).',
+  },
+  {
+    id: 'trading-indicators',
+    title: 'Interactive Indicator Chart',
+    category: 'Technical Overlays',
+    src: 'screenshots/trading-indicators.png',
+    alt: 'CONFLUENCE AI V2.1.1 TradingView Lightweight Charts displaying SMA 20, EMA 50, broker tick volume histogram, and RSI 14 sub-pane on synthetic XAUUSD data (Synthetic Sandbox).',
+    caption: 'Optional display-only overlays (SMA 20, EMA 50, Broker Tick Volume, RSI 14, ATR 14) derived from displayed bars without mutating frozen strategy parameters (Synthetic Sandbox).',
   },
   {
     id: 'laboratory-research-light',
-    title: 'Research',
-    category: 'AI Laboratory',
+    title: 'AI Laboratory',
+    category: 'Research',
     src: 'screenshots/laboratory-research-light.png',
-    alt: 'CONFLUENCE AI V2.1 AI Laboratory Research tab with duration presets, progress tracking, and preserved scientific guardrails (Synthetic Sandbox).',
+    alt: 'CONFLUENCE AI V2.1.1 AI Laboratory Research tab with duration presets, progress tracking, and preserved scientific guardrails (Synthetic Sandbox).',
     caption: 'Timed research control (Quick 5m, Standard 15m, Deep 30m, Extended 60m, Custom) defaulting to local deterministic analysis (Synthetic Sandbox).',
   },
   {
     id: 'agents-light',
-    title: 'AI Team',
+    title: 'Five-Agent Team',
     category: 'AI Laboratory',
     src: 'screenshots/agents-light.png',
-    alt: 'CONFLUENCE AI V2.1 Five-Agent Research Team showing trader-friendly roles and honest idle/unavailable external inference states (Synthetic Sandbox).',
+    alt: 'CONFLUENCE AI V2.1.1 Five-Agent Research Team showing trader-friendly roles and honest idle/unavailable external inference states (Synthetic Sandbox).',
     caption: 'Five specialized research roles with plain-English duties and transparent Local Deterministic vs. grant-gated NVIDIA status (Synthetic Sandbox).',
   },
   {
-    id: 'data-library-light',
-    title: 'Data Library',
+    id: 'memory-light',
+    title: 'Research Knowledge',
     category: 'AI Laboratory',
-    src: 'screenshots/data-library-light.png',
-    alt: 'CONFLUENCE AI V2.1 Data Library showing XAUUSD primary datasets, locked sealed holdouts, and 2,721 locked quarantined observations (Synthetic Sandbox).',
-    caption: 'Checksummed gold historical library displaying locked sealed confirmation partitions and preserved read-only EURUSD archives (Synthetic Sandbox).',
+    src: 'screenshots/memory-light.png',
+    alt: 'CONFLUENCE AI V2.1.1 Research Knowledge memory archive showing preserved hypotheses, negative findings, and correction overlays (Synthetic Sandbox).',
+    caption: 'Append-only structured research memory preserving verified observations, falsified hypotheses, and non-destructive correction overlays (Synthetic Sandbox).',
   },
   {
     id: 'performance-light',
     title: 'Performance',
     category: 'Analytics',
     src: 'screenshots/performance-light.png',
-    alt: 'CONFLUENCE AI V2.1 Performance workspace showing mandatory 5-bucket evidence separation and honest empty state for autonomous demo trades (Synthetic Sandbox).',
+    alt: 'CONFLUENCE AI V2.1.1 Performance workspace showing mandatory 5-bucket evidence separation and honest empty state for autonomous demo trades (Synthetic Sandbox).',
     caption: 'Independent performance filters separating Autonomous Demo Trades, Historical Backtests, Paper Simulation, Infrastructure Tests, and Manual Overrides (Synthetic Sandbox).',
   },
   {
@@ -174,7 +198,7 @@ export const SCREENSHOTS: ScreenshotItem[] = [
     title: 'Account Settings',
     category: 'Settings',
     src: 'screenshots/account-settings-light.png',
-    alt: 'CONFLUENCE AI V2.1 Trading Account Settings showing masked MT5 demo details, allocated capital configuration, and small-balance lot-flooring table (Synthetic Sandbox).',
+    alt: 'CONFLUENCE AI V2.1.1 Trading Account Settings showing masked MT5 demo details, allocated capital configuration, and small-balance lot-flooring table (Synthetic Sandbox).',
     caption: 'Password-free MT5 account detection, automatic switch protection, allocated capital cap, and small-balance sizing disclosure (Synthetic Sandbox).',
   },
   {
@@ -182,8 +206,16 @@ export const SCREENSHOTS: ScreenshotItem[] = [
     title: 'Advanced Diagnostics',
     category: 'Governance',
     src: 'screenshots/advanced-diagnostics-light.png',
-    alt: 'CONFLUENCE AI V2.1 Advanced Diagnostics showing activation gates, clock checks, bridge protocol identity, and durable audit trail (Synthetic Sandbox).',
+    alt: 'CONFLUENCE AI V2.1.1 Advanced Diagnostics showing activation gates, clock checks, bridge protocol identity, and durable audit trail (Synthetic Sandbox).',
     caption: 'Deep engineering visibility tucked cleanly into Settings — exposing gates, clock integrity, boot IDs, and audit logs without cluttering daily trading (Synthetic Sandbox).',
+  },
+  {
+    id: 'mobile-trading',
+    title: 'Mobile Trading View',
+    category: 'Responsive',
+    src: 'screenshots/mobile-trading.png',
+    alt: 'CONFLUENCE AI V2.1.1 responsive mobile Trading workspace showing touch-friendly Lightweight Charts XAUUSD view (Synthetic Sandbox).',
+    caption: 'Responsive mobile viewport with zero horizontal overflow, touch-enabled panning/zooming, and compact quote/OHLC readout (Synthetic Sandbox).',
   },
 ];
 
@@ -310,6 +342,7 @@ export const AGENT_ROLES: AgentRole[] = [
 
 export const TECH_STACK = [
   { layer: 'Web Workspace', stack: 'Laravel 13 · Inertia · React 19 · TypeScript · Tailwind CSS 4 · Vite 7' },
+  { layer: 'Interactive Charting', stack: 'TradingView Lightweight Charts v5.4.0 (Apache 2.0, locally bundled) · MT5 Read-Only Operational Buffer' },
   { layer: 'Quantitative Engine', stack: 'Python 3.12 · Pandas · NumPy · PyArrow Parquet · Pydantic v2' },
   { layer: 'Native MT5 Bridge', stack: 'MQL5 Zero-DLL Expert Advisor · Local HMAC-SHA256 `.cmd.txt` IPC' },
   { layer: 'Storage & Memory', stack: 'MariaDB / SQLite · Atomic NTFS Checkpoints · Append-Only JSONL Ledgers' },
@@ -317,10 +350,10 @@ export const TECH_STACK = [
 ];
 
 export const DOC_LINKS = [
-  { title: 'README & Quick Start', desc: 'Complete V2.1 overview, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
-  { title: 'System Architecture', desc: 'Engine A / Engine B separation, authority boundaries, and local storage design.', href: `${REPO_URL}/blob/main/docs/ARCHITECTURE.md` },
+  { title: 'README & Quick Start', desc: 'Complete V2.1.1 overview, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
+  { title: 'System Architecture', desc: 'Engine A / Engine B separation, real-time chart pipeline, and local storage design.', href: `${REPO_URL}/blob/main/docs/ARCHITECTURE.md` },
   { title: 'Research Methodology', desc: 'Chronological splits, locked holdouts, statistical qualification, and cost realism.', href: `${REPO_URL}/blob/main/docs/RESEARCH_METHODOLOGY.md` },
   { title: 'Native MT5 Integration', desc: 'Zero-DLL MQL5 bridge, authenticated local IPC, and 5-ID reconciliation.', href: `${REPO_URL}/blob/main/docs/MT5_INTEGRATION.md` },
   { title: 'Risk Management Policy', desc: 'Allocated capital cap, strict 0.01-lot flooring, and manual override precedence.', href: `${REPO_URL}/blob/main/docs/RISK_MANAGEMENT.md` },
-  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.1 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
+  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.1.1 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
 ];

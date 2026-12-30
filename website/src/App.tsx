@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { SyntheticChartDemo } from './SyntheticChartDemo';
 import {
   assetUrl,
   AUTHORITY_BOUNDARIES,
@@ -153,7 +154,7 @@ export const App: React.FC = () => {
         <section id="hero" className="hero">
           <div className="container hero-grid">
             <div>
-              <span className="eyebrow">V2.1 Trader-First Experience · XAUUSD Gold</span>
+              <span className="eyebrow">V2.1.1 Real-Time Gold Workspace · XAUUSD</span>
               <h1 className="font-editorial hero-title">
                 CONFLUENCE <em>AI</em>
               </h1>
@@ -184,12 +185,12 @@ export const App: React.FC = () => {
 
             <div className="hero-frame">
               <img
-                src={assetUrl(theme === 'dark' ? 'screenshots/overview-dark.png' : 'screenshots/overview-light.png')}
-                alt="CONFLUENCE AI V2.1 redesigned Overview workspace rendered in Synthetic Demo Sandbox mode."
+                src={assetUrl(theme === 'dark' ? 'screenshots/trading-dark.png' : 'screenshots/trading-light.png')}
+                alt="CONFLUENCE AI V2.1.1 Real-Time Gold Workspace featuring TradingView Lightweight Charts rendered in Synthetic Demo Sandbox mode."
               />
               <div className="hero-caption">
-                <span>Redesigned CONFLUENCE AI V2.1 Workspace (Synthetic Sandbox)</span>
-                <span className="font-mono">5 Pages · 4 Primary Controls</span>
+                <span>CONFLUENCE AI V2.1.1 Trading Workspace (Synthetic Sandbox)</span>
+                <span className="font-mono">TradingView Lightweight Charts · 5 Pages</span>
               </div>
             </div>
           </div>
@@ -284,19 +285,23 @@ export const App: React.FC = () => {
           </div>
         </section>
 
-        {/* 4. INTERFACE GALLERY (8 SANITIZED SCREENSHOTS + KEYBOARD LIGHTBOX) */}
+        {/* 4. INTERFACE GALLERY (12 SANITIZED SCREENSHOTS + INTERACTIVE SYNTHETIC CHART DEMO + LIGHTBOX) */}
         <section id="interface" className="section section-alt">
-          <div className="container">
-            <div className="section-head">
-              <span className="eyebrow">Interface Gallery</span>
+          <div className="container" style={{ display: 'grid', gap: '2rem' }}>
+            <div className="section-head" style={{ marginBottom: 0 }}>
+              <span className="eyebrow">Interface &amp; Interactive Chart</span>
               <h2 className="font-editorial section-title">
-                Eight sanitized views of the <em>V2.1 workspace</em>
+                Professional gold charting and <em>twelve sanitized views</em>
               </h2>
               <p className="section-lead">
-                Every screenshot below was generated from an isolated synthetic sandbox containing zero private accounts,
-                zero real broker history, and zero secret paths. Click any view to open the keyboard-navigable lightbox.
+                Try the locally bundled TradingView Lightweight Charts demonstration below using deterministic synthetic
+                data, or browse all twelve V2.1.1 workspace screenshots captured from an isolated sandbox with zero
+                private accounts or real broker history.
               </p>
             </div>
+
+            <SyntheticChartDemo theme={theme} />
+
             <div className="grid-4">
               {SCREENSHOTS.map((shot, idx) => (
                 <button
@@ -518,9 +523,10 @@ python -m venv .venv
       <footer className="site-footer">
         <div className="container" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', fontSize: '0.83rem' }}>
           <div>
-            <strong>CONFLUENCE AI</strong> · Imagine. Plan. Build. · Apache 2.0 License
+            <strong>CONFLUENCE AI V2.1.1</strong> · Imagine. Plan. Build. · Apache 2.0 License
             <div style={{ color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-              Maintained by <a href={PORTFOLIO_URL} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Ivan Lee Dorillo</a> · Static showcase site (zero live localhost or broker connections).
+              Maintained by <a href={PORTFOLIO_URL} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Ivan Lee Dorillo</a> · Charting powered by{' '}
+              <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>TradingView Lightweight Charts™</a> (Apache 2.0) · Static showcase site (zero localhost or broker connections).
             </div>
           </div>
           <div style={{ display: 'flex', gap: '1rem' }}>

@@ -452,6 +452,15 @@ img {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
   padding: 1.4rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.container > *,
+.grid-2 > *,
+.grid-3 > *,
+.grid-4 > * {
+  min-width: 0;
 }
 
 .card-soft {

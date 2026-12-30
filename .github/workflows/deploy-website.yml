@@ -14,14 +14,14 @@ permissions:
   pages: write
   id-token: write
 
-concurrency:
-  group: "pages-website"
-  cancel-in-progress: false
-
 jobs:
   build:
     name: Build & Audit Static Website
     runs-on: ubuntu-latest
+    # Supersede older queued builds for the same branch so stale queued workflows never race ahead of newer commits.
+    concurrency:
+      group: "pages-build-${{ github.ref }}"
+      cancel-in-progress: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,18 +41,32 @@ jobs:
         working-directory: website
         run: npm run typecheck
 
-      - name: Build static production artifact (/CONFLUENCE-AI/ base path)
+      - name: Build static production artifact (/CONFLUENCE-AI/ base path + release-meta.json)
         working-directory: website
+        env:
+          GITHUB_SHA: ${{ github.sha }}
         run: npm run build
 
-      - name: Audit static artifact for secret patterns, localhost calls, and forbidden files
+      - name: Audit static artifact for secret patterns, localhost calls, release identity, and forbidden files
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
         run: |
           python3 - <<'PY'
-          import pathlib, re, sys
+          import json, os, pathlib, re, sys
 
           dist = pathlib.Path("website/dist")
           assert dist.is_dir(), "Missing website/dist artifact directory"
           assert (dist / "index.html").is_file(), "Missing index.html"
+          assert (dist / "release-meta.json").is_file(), "Missing release-meta.json public build identity"
+
+          meta = json.loads((dist / "release-meta.json").read_text(encoding="utf-8"))
+          expected_sha = os.environ.get("EXPECTED_SHA", "").strip().lower()
+          assert meta.get("version"), "Missing version in release-meta.json"
+          assert meta.get("build_time_utc"), "Missing build_time_utc in release-meta.json"
+          if expected_sha:
+              assert meta.get("commit", "").lower() == expected_sha, (
+                  f"release-meta.json commit mismatch: {meta.get('commit')} != {expected_sha}"
+              )
 
           forbidden_ext = (".env", ".key", ".pem", ".parquet", ".sqlite", ".sqlite3", ".jsonl", ".ex5")
           secret_patterns = [
@@ -79,11 +93,11 @@ jobs:
           if "/CONFLUENCE-AI/" not in index_html:
               hits.append("MISSING_BASE_PATH: /CONFLUENCE-AI/ not found in dist/index.html")
 
-          print(f"Audited {len(files)} static website artifact files.")
+          print(f"Audited {len(files)} static website artifact files (release={meta['version']} commit={meta['commit'][:10]}).")
           if hits:
               print("ARTIFACT AUDIT FAILED:", hits)
               sys.exit(1)
-          print("ARTIFACT AUDIT PASSED: Zero secrets, zero localhost URLs, zero private artifacts.")
+          print("ARTIFACT AUDIT PASSED: Zero secrets, zero localhost URLs, valid release-meta.json, zero private artifacts.")
           PY
 
       - name: Configure GitHub Pages
@@ -101,6 +115,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     needs: build
+    # Protect active deployments from mid-flight cancellation while ensuring sequential atomic publication.
+    concurrency:
+      group: "pages-deploy"
+      cancel-in-progress: false
     steps:
       - name: Deploy static artifact to GitHub Pages
         id: deployment
