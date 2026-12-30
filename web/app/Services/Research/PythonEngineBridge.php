@@ -153,6 +153,111 @@ class PythonEngineBridge
     }
 
     /**
+     * V2.1.1 Bounded read-only operational chart snapshot via MT5ReadOnlyAdapter (never submits orders).
+     *
+     * @return array<string, mixed>
+     */
+    public function chartSnapshot(string $symbol = 'XAUUSD', string $timeframe = 'M15', int $count = 400): array
+    {
+        return $this->invokeCli(
+            [
+                'chart-snapshot',
+                '--symbol', strtoupper(trim($symbol)),
+                '--timeframe', strtoupper(trim($timeframe)),
+                '--count', (string) max(50, min($count, 1000)),
+            ],
+            timeoutSeconds: 20,
+            forwardNimEnv: false,
+        );
+    }
+
+    /**
+     * V2.1.1 Bounded read-only operational chart history pagination (never accesses sealed holdout archives).
+     *
+     * @return array<string, mixed>
+     */
+    public function chartHistory(
+        string $symbol = 'XAUUSD',
+        string $timeframe = 'M15',
+        int $before = 0,
+        int $limit = 250,
+    ): array {
+        return $this->invokeCli(
+            [
+                'chart-history',
+                '--symbol', strtoupper(trim($symbol)),
+                '--timeframe', strtoupper(trim($timeframe)),
+                '--before', (string) max(1, $before),
+                '--limit', (string) max(20, min($limit, 500)),
+            ],
+            timeoutSeconds: 25,
+            forwardNimEnv: false,
+        );
+    }
+
+    /**
+     * Launch the detached singleton read-only chart observer daemon (non-blocking; NEVER runs in unit tests).
+     * Uses one persistent read-only MT5 session instead of spawning Python per browser refresh.
+     */
+    public function ensureChartDaemonStarted(string $symbol = 'XAUUSD', string $timeframe = 'M15'): bool
+    {
+        if (app()->runningUnitTests() || ! $this->isPythonAvailable()) {
+            return false;
+        }
+
+        $dataRoot = (string) config('confluence.data_root');
+        $lockFile = $dataRoot.DIRECTORY_SEPARATOR.'chart_buffer'.DIRECTORY_SEPARATOR.'chart_daemon.lock';
+        if (is_file($lockFile)) {
+            $mtime = @filemtime($lockFile);
+            if ($mtime !== false && (time() - $mtime) <= 12) {
+                return true;
+            }
+        }
+
+        $python = $this->pythonBinary();
+        $repo = $this->repoRoot();
+        $sym = strtoupper(trim($symbol));
+        $tf = strtoupper(trim($timeframe));
+
+        try {
+            if (PHP_OS_FAMILY === 'Windows') {
+                $cmd = sprintf(
+                    'start "" /B %s -m engine.cli --data-root %s chart-daemon-run --symbol %s --timeframe %s --poll-seconds 0.25 --reconcile-seconds 1.25 --idle-timeout 180 > NUL 2>&1',
+                    escapeshellarg($python),
+                    escapeshellarg($dataRoot),
+                    escapeshellarg($sym),
+                    escapeshellarg($tf),
+                );
+                $prevCwd = getcwd();
+                @chdir($repo);
+                $handle = @popen($cmd, 'r');
+                if ($handle !== false) {
+                    @pclose($handle);
+                }
+                if ($prevCwd !== false) {
+                    @chdir($prevCwd);
+                }
+
+                return true;
+            }
+
+            $cmd = sprintf(
+                'cd %s && %s -m engine.cli --data-root %s chart-daemon-run --symbol %s --timeframe %s --poll-seconds 0.25 --reconcile-seconds 1.25 --idle-timeout 180 >/dev/null 2>&1 &',
+                escapeshellarg($repo),
+                escapeshellarg($python),
+                escapeshellarg($dataRoot),
+                escapeshellarg($sym),
+                escapeshellarg($tf),
+            );
+            @exec($cmd);
+
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
      * Execute read-only diagnostics on the Python engine, E: drive, and MT5 terminal.
      *
      * @return array<string, mixed>

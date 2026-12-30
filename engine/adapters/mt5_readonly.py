@@ -15,6 +15,9 @@ import pandas as pd
 
 from engine.config import ALLOWED_RESEARCH_TIMEFRAMES, PRIMARY_RESEARCH_TIMEFRAMES
 
+ALLOWED_OPERATIONAL_CHART_TIMEFRAMES: tuple[str, ...] = ("M1", "M5", "M15", "H1", "H4", "D1")
+ALLOWED_OPERATIONAL_CHART_SYMBOLS: tuple[str, ...] = ("XAUUSD",)
+
 
 APPROVED_READ_ONLY_MT5_CALLS: frozenset[str] = frozenset(
     {
@@ -85,6 +88,17 @@ class MT5ReadOnlyAdapter:
         if tf not in ALLOWED_RESEARCH_TIMEFRAMES:
             raise ValueError(
                 f"Unsupported timeframe [{tf}]. Allowed: {', '.join(ALLOWED_RESEARCH_TIMEFRAMES)}"
+            )
+        attr = f"TIMEFRAME_{tf}"
+        if not hasattr(self._mt5, attr):
+            raise MT5ReadOnlyError(f"MT5 module missing timeframe constant [{attr}].")
+        return int(getattr(self._mt5, attr))
+
+    def _resolve_chart_timeframe_constant(self, timeframe: str) -> int:
+        tf = timeframe.upper().strip()
+        if tf not in ALLOWED_OPERATIONAL_CHART_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported chart timeframe [{tf}]. Allowed: {', '.join(ALLOWED_OPERATIONAL_CHART_TIMEFRAMES)}"
             )
         attr = f"TIMEFRAME_{tf}"
         if not hasattr(self._mt5, attr):
@@ -615,3 +629,198 @@ class MT5ReadOnlyAdapter:
             }
         finally:
             self._call("shutdown")
+
+    def inspect_operational_chart_context_in_session(self, symbol: str = "XAUUSD") -> dict[str, Any]:
+        """Collect sanitized account, terminal, and symbol chart metadata inside an open read-only session.
+
+        NEVER returns raw MT5 account login IDs or credentials.
+        """
+        import hashlib
+        import math
+
+        sym = symbol.upper().strip()
+        if sym not in ALLOWED_OPERATIONAL_CHART_SYMBOLS:
+            raise ValueError(f"Unsupported operational chart symbol [{sym}].")
+
+        tinfo = self._call("terminal_info")
+        ainfo = self._call("account_info")
+        connected = bool(getattr(tinfo, "connected", False)) if tinfo is not None else False
+        trade_mode_map = {0: "DEMO", 1: "CONTEST", 2: "REAL"}
+        margin_mode_map = {0: "RETAIL_NETTING", 1: "EXCHANGE", 2: "RETAIL_HEDGING"}
+
+        login_str = str(getattr(ainfo, "login", "")) if ainfo is not None else ""
+        masked_login = f"****{login_str[-4:]}" if len(login_str) >= 4 else "****"
+        broker_server = str(getattr(ainfo, "server", "") or "") if ainfo is not None else ""
+        term_data_path = str(getattr(tinfo, "data_path", "") or "") if tinfo is not None else ""
+        term_path = str(getattr(tinfo, "path", "") or "") if tinfo is not None else ""
+        terminal_id = term_data_path or term_path
+        trade_mode_str = (
+            trade_mode_map.get(int(getattr(ainfo, "trade_mode", -1)), "UNKNOWN")
+            if ainfo is not None
+            else "DISCONNECTED"
+        )
+        from engine.execution.account import AccountTradeMode, compute_account_fingerprint
+
+        tm_enum = (
+            AccountTradeMode(trade_mode_str)
+            if trade_mode_str in AccountTradeMode._value2member_map_
+            else AccountTradeMode.UNKNOWN
+        )
+        account_fp = (
+            compute_account_fingerprint(
+                login=login_str,
+                server=broker_server,
+                trade_mode=tm_enum,
+                terminal_identity=terminal_id,
+            )
+            if (login_str and broker_server and terminal_id)
+            else ""
+        )
+
+        info = self._call("symbol_info", sym)
+        if info is not None and not getattr(info, "visible", False):
+            self._call("symbol_select", sym, True)
+            info = self._call("symbol_info", sym) or info
+
+        if info is None:
+            symbol_meta = None
+        else:
+            raw_chart_mode = int(getattr(info, "chart_mode", 0))
+            digits = int(getattr(info, "digits", 2))
+            point = float(getattr(info, "point", 0.01))
+            if not math.isfinite(point) or point <= 0:
+                point = 10.0 ** (-digits)
+            symbol_meta = {
+                "symbol": sym,
+                "broker_symbol": str(getattr(info, "name", sym) or sym),
+                "visible": bool(getattr(info, "visible", False)),
+                "digits": digits,
+                "point": point,
+                "spread_points": int(getattr(info, "spread", 0)),
+                "chart_mode": raw_chart_mode,
+                "chart_price_basis": "LAST" if raw_chart_mode == 1 else "BID",
+                "symbol_trade_mode": int(getattr(info, "trade_mode", 4)),
+                "contract_size": float(getattr(info, "trade_contract_size", 100.0)),
+                "currency_profit": str(getattr(info, "currency_profit", "USD") or "USD"),
+            }
+
+        return {
+            "connected": connected,
+            "account_fingerprint": account_fp,
+            "masked_login": masked_login,
+            "broker_server": broker_server,
+            "terminal_identity": terminal_id,
+            "trade_mode": trade_mode_map.get(int(getattr(ainfo, "trade_mode", -1)), "UNKNOWN") if ainfo is not None else "DISCONNECTED",
+            "margin_mode": margin_mode_map.get(int(getattr(ainfo, "margin_mode", -1)), "UNKNOWN") if ainfo is not None else "UNKNOWN",
+            "symbol_meta": symbol_meta,
+            "read_only_enforced": True,
+        }
+
+    def fetch_operational_chart_rates_in_session(
+        self,
+        *,
+        symbol: str = "XAUUSD",
+        timeframe: str = "M15",
+        start_pos: int = 0,
+        count: int = 400,
+    ) -> list[dict[str, Any]]:
+        """Retrieve bounded recent operational OHLCV bars (including forming bar when start_pos=0).
+
+        Strictly read-only via `copy_rates_from_pos`. Filters invalid/non-finite rows and enforces
+        strictly ascending broker timestamps.
+        """
+        import math
+
+        sym = symbol.upper().strip()
+        if sym not in ALLOWED_OPERATIONAL_CHART_SYMBOLS:
+            raise ValueError(f"Unsupported operational chart symbol [{sym}].")
+        tf = timeframe.upper().strip()
+        tf_const = self._resolve_chart_timeframe_constant(tf)
+        pos = max(0, min(int(start_pos), 5000))
+        cnt = max(1, min(int(count), 1000))
+
+        rates = self._call("copy_rates_from_pos", sym, tf_const, pos, cnt)
+        if rates is None or len(rates) == 0:
+            return []
+
+        dedup: dict[int, dict[str, Any]] = {}
+        for row in rates:
+            try:
+                raw_t = int(row["time"])
+                o = float(row["open"])
+                h = float(row["high"])
+                l = float(row["low"])
+                c = float(row["close"])
+                tv = int(row["tick_volume"]) if "tick_volume" in row.dtype.names else int(row.get("tick_volume", 0))
+                sp = int(row["spread"]) if "spread" in row.dtype.names else int(row.get("spread", 0))
+            except Exception:
+                try:
+                    raw_t = int(row["time"])
+                    o = float(row["open"])
+                    h = float(row["high"])
+                    l = float(row["low"])
+                    c = float(row["close"])
+                    tv = int(row["tick_volume"])
+                    sp = int(row["spread"])
+                except Exception:
+                    continue
+
+            if raw_t <= 0:
+                continue
+            if not all(math.isfinite(x) for x in (o, h, l, c)):
+                continue
+            if not (0.0 < l <= min(o, c) <= max(o, c) <= h):
+                continue
+            dedup[raw_t] = {
+                "raw_broker_time": raw_t,
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "tick_volume": max(0, tv),
+                "spread": max(0, sp),
+            }
+
+        ordered = [dedup[k] for k in sorted(dedup.keys())]
+        return ordered
+
+    def fetch_operational_chart_tick_in_session(self, symbol: str = "XAUUSD") -> dict[str, Any] | None:
+        """Retrieve a single read-only operational tick inside an already-open MT5 session."""
+        import math
+
+        sym = symbol.upper().strip()
+        if sym not in ALLOWED_OPERATIONAL_CHART_SYMBOLS:
+            raise ValueError(f"Unsupported operational chart symbol [{sym}].")
+        tinfo = self._call("terminal_info")
+        connected = bool(getattr(tinfo, "connected", False)) if tinfo is not None else False
+        tick = self._call("symbol_info_tick", sym)
+        info = self._call("symbol_info", sym)
+        if tick is None:
+            return {"connected": connected, "tick_available": False}
+        bid = float(getattr(tick, "bid", 0.0))
+        ask = float(getattr(tick, "ask", 0.0))
+        last = float(getattr(tick, "last", 0.0))
+        if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask >= bid):
+            return {"connected": connected, "tick_available": False}
+        digits = int(getattr(info, "digits", 2)) if info is not None else 2
+        point = float(getattr(info, "point", 0.01)) if info is not None else 0.01
+        if not math.isfinite(point) or point <= 0.0:
+            point = 10.0 ** (-digits)
+        spread_pts = int(round((ask - bid) / point)) if point > 0 else int(getattr(info, "spread", 0) or 0)
+        raw_chart_mode = int(getattr(info, "chart_mode", 0)) if info is not None else 0
+        return {
+            "connected": connected,
+            "tick_available": True,
+            "symbol": sym,
+            "bid": round(bid, digits),
+            "ask": round(ask, digits),
+            "last": round(last, digits) if math.isfinite(last) and last > 0 else 0.0,
+            "spread_points": max(0, spread_pts),
+            "digits": digits,
+            "point": point,
+            "chart_mode": raw_chart_mode,
+            "chart_price_basis": "LAST" if raw_chart_mode == 1 else "BID",
+            "symbol_trade_mode": int(getattr(info, "trade_mode", 4)) if info is not None else 4,
+            "quote_time_s": int(getattr(tick, "time", 0)),
+            "quote_time_msc": int(getattr(tick, "time_msc", 0)),
+        }

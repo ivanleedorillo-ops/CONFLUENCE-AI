@@ -377,6 +377,34 @@ def main(argv: list[str] | None = None) -> int:
     qrec_cmd.add_argument("--archive-dir", default=None)
     qrec_cmd.add_argument("--stale-inbox-filename", default=None)
 
+    ch_snap = sub.add_parser(
+        "chart-snapshot",
+        help="Capture one bounded strictly read-only operational chart snapshot into chart_buffer/.",
+    )
+    ch_snap.add_argument("--symbol", default="XAUUSD")
+    ch_snap.add_argument("--timeframe", default="M15")
+    ch_snap.add_argument("--count", type=int, default=400)
+
+    ch_hist = sub.add_parser(
+        "chart-history",
+        help="Paginate bounded read-only operational chart history before a given epoch (seconds).",
+    )
+    ch_hist.add_argument("--symbol", default="XAUUSD")
+    ch_hist.add_argument("--timeframe", default="M15")
+    ch_hist.add_argument("--before", type=int, required=True)
+    ch_hist.add_argument("--limit", type=int, default=250)
+
+    ch_daemon = sub.add_parser(
+        "chart-daemon-run",
+        help="Run the singleton read-only MT5 operational chart observer daemon (zero orders).",
+    )
+    ch_daemon.add_argument("--symbol", default="XAUUSD")
+    ch_daemon.add_argument("--timeframe", default="M15")
+    ch_daemon.add_argument("--poll-seconds", type=float, default=0.25)
+    ch_daemon.add_argument("--reconcile-seconds", type=float, default=1.25)
+    ch_daemon.add_argument("--idle-timeout", type=float, default=180.0)
+    ch_daemon.add_argument("--max-ticks", type=int, default=0)
+
     args = parser.parse_args(argv)
     cfg = ResearchConfig.from_env(args.data_root)
     storage = ResearchStorage(cfg.data_root)
@@ -1545,6 +1573,52 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return _emit({"control": "account", "action": "configure_allocation", **cfg_res}, exit_code=0 if cfg_res.get("ok") else 1)
             return _emit({"ok": False, "message": f"Unsupported account action: {args.action}"}, exit_code=1)
+
+    if args.command == "chart-snapshot":
+        from engine.execution.chart_feed import capture_chart_snapshot_once
+
+        try:
+            res = capture_chart_snapshot_once(
+                storage=storage,
+                symbol=args.symbol,
+                timeframe=args.timeframe,
+                count=args.count,
+            )
+            return _emit(res, exit_code=0 if res.get("ok") else 1)
+        except ValueError as exc:
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+    if args.command == "chart-history":
+        from engine.execution.chart_feed import fetch_chart_history_once
+
+        try:
+            res = fetch_chart_history_once(
+                storage=storage,
+                symbol=args.symbol,
+                timeframe=args.timeframe,
+                before_time=args.before,
+                limit=args.limit,
+            )
+            return _emit(res, exit_code=0 if res.get("ok") else 1)
+        except ValueError as exc:
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
+
+    if args.command == "chart-daemon-run":
+        from engine.execution.chart_feed import run_chart_feed_daemon
+
+        try:
+            res = run_chart_feed_daemon(
+                storage=storage,
+                symbol=args.symbol,
+                initial_timeframe=args.timeframe,
+                poll_interval_seconds=max(0.1, float(args.poll_seconds)),
+                reconcile_interval_seconds=max(0.5, float(args.reconcile_seconds)),
+                idle_timeout_seconds=max(0.0, float(args.idle_timeout)),
+                max_ticks=max(0, int(args.max_ticks)),
+            )
+            return _emit(res, exit_code=0 if res.get("ok") else 1)
+        except ValueError as exc:
+            return _emit({"ok": False, "error": str(exc)}, exit_code=1)
 
     return 1
 
