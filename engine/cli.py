@@ -330,6 +330,22 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("v20-curriculum-status", help="Inspect validated historical research curriculum windows and holdout cutoffs.")
 
+    v21c = sub.add_parser("v21-control", help="Allow-listed V2.1 operational control handler (never enables broker execution).")
+    v21c.add_argument("--control", required=True, choices=["power_ai", "data_gathering", "ai_research", "auto_trading", "account", "emergency_stop"])
+    v21c.add_argument("--action", required=True, choices=["start", "stop", "pause", "resume", "status", "refresh", "detect", "verify", "configure_allocation", "clear"])
+    v21c.add_argument("--spawn-workers", action="store_true")
+    v21c.add_argument("--objective", default=None)
+    v21c.add_argument("--preset", default="standard", choices=["quick", "standard", "deep", "extended", "custom"])
+    v21c.add_argument("--custom-minutes", type=int, default=None)
+    v21c.add_argument("--provider", default="local_deterministic", choices=["local_deterministic", "nvidia_nim"])
+    v21c.add_argument("--historical-period", default=None)
+    v21c.add_argument("--strategy-scope", default=None)
+    v21c.add_argument("--allocated-budget-usd", type=float, default=None)
+    v21c.add_argument("--risk-per-trade-pct", type=float, default=None)
+    v21c.add_argument("--reason", default="operator_ui_control")
+
+    sub.add_parser("v21-plain-status-map", help="Emit centralized V2.1 plain-English status translation map.")
+
     sub.add_parser("v18-conditional-smoke-spec", help="Emit read-only frozen V1.9.2 conditional smoke policy and SHA-256 fingerprints.")
     cs_run = sub.add_parser("v18-conditional-smoke-run", help="Launch bounded V1.9.2 conditional demo smoke test inside Engine A (explicit confirmation required).")
     cs_run.add_argument("--confirm-conditional-smoke-phase-h", action="store_true")
@@ -1405,6 +1421,130 @@ def main(argv: list[str] | None = None) -> int:
 
         res = HistoricalResearchCurriculum(storage).inspect_available_curriculum()
         return _emit({"ok": True, **res})
+
+    if args.command == "v21-plain-status-map":
+        from engine.execution.plain_status import export_plain_language_mapping
+
+        return _emit({"ok": True, **export_plain_language_mapping()})
+
+    if args.command == "v21-control":
+        from engine.execution.account_manager import AccountRegistryStore
+        from engine.execution.lab_controls import LabControlManager
+        from engine.execution.status_snapshot import (
+            _authoritative_account_from_fresh_heartbeat,
+            _discover_configured_bridge_root,
+            build_v18_laboratory_snapshot,
+        )
+        from engine.execution.bridge_protocol import LocalBridgeFilesystem
+
+        ctrl = LabControlManager(storage)
+        broot = _discover_configured_bridge_root(storage)
+
+        if args.control == "power_ai":
+            res = ctrl.power_ai_control(
+                args.action,
+                spawn_workers=bool(args.spawn_workers),
+                bridge_root=broot,
+            )
+            return _emit(res, exit_code=0 if res.get("ok") else 1)
+
+        if args.control == "data_gathering":
+            snap = build_v18_laboratory_snapshot(storage, bridge_root=broot, probe_mt5_readonly=False)
+            mt5_ok = bool(snap["account"]["connected"])
+            clock_ok = bool(snap["clock_integrity"]["gate_passed"])
+            live_feed = snap["clock_integrity"].get("live_ea_feed") or {}
+            res = ctrl.data_gathering_control(
+                args.action,
+                mt5_connected=mt5_ok,
+                market_closed_or_frozen=bool(mt5_ok and not live_feed.get("heartbeat_fresh", True)),
+                data_quality_issue=bool(mt5_ok and not clock_ok and snap["mql5_bridge"].get("storage_fail_closed")),
+            )
+            return _emit(res, exit_code=0 if res.get("ok") else 1)
+
+        if args.control == "ai_research":
+            res = ctrl.ai_research_control(
+                args.action,
+                objective=args.objective,
+                preset=args.preset,
+                custom_minutes=args.custom_minutes,
+                provider=args.provider,
+                historical_period=args.historical_period,
+                strategy_scope=args.strategy_scope,
+            )
+            return _emit(res, exit_code=0 if res.get("ok") else 1)
+
+        if args.control == "auto_trading":
+            if args.action != "status":
+                return _emit(
+                    {
+                        "ok": False,
+                        "code": "auto_trading_browser_bypass_blocked",
+                        "message": "Auto Trading cannot be activated from a single browser toggle. Explicit multi-gate verification and signed operator authorization are required.",
+                    },
+                    exit_code=1,
+                )
+            snap = build_v18_laboratory_snapshot(storage, bridge_root=broot, probe_mt5_readonly=False)
+            return _emit({"ok": True, "control": "auto_trading", **snap["v21_trader_workspace"]["controls"]["auto_trading"]})
+
+        if args.control == "emergency_stop":
+            if args.action == "clear":
+                storage.atomic_write_json(
+                    Path("checkpoints/gateway_emergency_stop.json"),
+                    {
+                        "emergency_stop_active": False,
+                        "reason": f"operator_cleared:{args.reason}",
+                        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+                    },
+                    overwrite=True,
+                )
+                return _emit(
+                    {
+                        "ok": True,
+                        "control": "emergency_stop",
+                        "action": "clear",
+                        "emergency_stop_active": False,
+                        "broker_execution_enabled": False,
+                        "message": "Emergency Stop cleared. System remains in safe non-executing mode.",
+                    }
+                )
+            from engine.execution.dual_engine import DualEngineCoordinator
+
+            res = DualEngineCoordinator(storage).emergency_stop(args.reason)
+            return _emit({"ok": True, "control": "emergency_stop", **res})
+
+        if args.control == "account":
+            reg = AccountRegistryStore(storage)
+            hb_data = None
+            hb_fresh = False
+            if broot is not None and broot.is_dir():
+                try:
+                    hb = LocalBridgeFilesystem(broot).read_heartbeat()
+                    if hb is not None:
+                        hb_data = hb.model_dump()
+                        hb_fresh = -5.0 <= hb.age_seconds() <= 15.0
+                except Exception:
+                    hb_data = None
+            acct_snap = _authoritative_account_from_fresh_heartbeat(hb_data, heartbeat_fresh=hb_fresh)
+            if args.action in ("refresh", "detect"):
+                rec = reg.reconcile_observation(
+                    acct_snap,
+                    ea_boot_id=(hb_data.get("ea_boot_id") if hb_data else None),
+                    heartbeat_fresh=hb_fresh,
+                    persist=True,
+                )
+                return _emit({"ok": True, "control": "account", "action": args.action, **rec})
+            if args.action == "verify":
+                ver = reg.verify_current_account(acct_snap, heartbeat_fresh=hb_fresh)
+                return _emit({"control": "account", "action": "verify", **ver}, exit_code=0 if ver.get("ok") else 1)
+            if args.action == "configure_allocation":
+                cfg_res = reg.configure_allocated_capital(
+                    allocated_strategy_budget_usd=float(args.allocated_budget_usd or 10000.0),
+                    risk_per_trade_pct=float(args.risk_per_trade_pct if args.risk_per_trade_pct is not None else 0.5),
+                    broker_balance=(acct_snap.balance if acct_snap else None),
+                    currency=(acct_snap.currency if acct_snap else "USD"),
+                )
+                return _emit({"control": "account", "action": "configure_allocation", **cfg_res}, exit_code=0 if cfg_res.get("ok") else 1)
+            return _emit({"ok": False, "message": f"Unsupported account action: {args.action}"}, exit_code=1)
 
     return 1
 

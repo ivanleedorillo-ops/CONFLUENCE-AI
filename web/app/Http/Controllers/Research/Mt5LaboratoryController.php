@@ -9,6 +9,7 @@ use App\Services\Research\AuditEventService;
 use App\Services\Research\PythonEngineBridge;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -20,25 +21,47 @@ final class Mt5LaboratoryController extends Controller
     ) {
     }
 
-    /**
-     * Read-only V1.8 MT5 Trading Laboratory snapshot (never submits orders or exposes secrets).
-     */
-    public function status(): JsonResponse
+    private function statusCacheKey(): string
     {
-        try {
-            $payload = $this->engineBridge->v18Status(
-                probeMt5Readonly: ! app()->runningUnitTests(),
-            );
-        } catch (Throwable $e) {
-            $payload = [
-                'ok' => false,
-                'version' => '1.8.0',
-                'operating_mode' => 'HISTORICAL_RESEARCH',
-                'status_badge' => 'DISCONNECTED',
-                'real_money_execution_prohibited' => true,
-                'demo_execution_currently_active' => false,
-                'error' => 'Python V1.8 laboratory status bridge unavailable.',
-            ];
+        return 'confluence:v21:status:'.md5((string) config('confluence.data_root'));
+    }
+
+    /**
+     * Read-only V2.1 / V1.8 MT5 Trading Laboratory snapshot (never submits orders or exposes secrets).
+     * Uses a 2-second per-data-root micro-cache outside unit tests (bypassed with ?fresh=1 or after control writes).
+     */
+    public function status(Request $request): JsonResponse
+    {
+        $useCache = ! app()->runningUnitTests() && ! $request->boolean('fresh');
+        $cacheKey = $this->statusCacheKey();
+
+        $payload = null;
+        if ($useCache) {
+            $cached = Cache::get($cacheKey);
+            if (is_array($cached) && ($cached['ok'] ?? true) !== false) {
+                $payload = $cached;
+            }
+        }
+
+        if ($payload === null) {
+            try {
+                $payload = $this->engineBridge->v18Status(
+                    probeMt5Readonly: ! app()->runningUnitTests(),
+                );
+                if ($useCache && ($payload['ok'] ?? true) !== false) {
+                    Cache::put($cacheKey, $payload, now()->addSeconds(2));
+                }
+            } catch (Throwable $e) {
+                $payload = [
+                    'ok' => false,
+                    'version' => '2.1.0',
+                    'operating_mode' => 'HISTORICAL_RESEARCH',
+                    'status_badge' => 'DISCONNECTED',
+                    'real_money_execution_prohibited' => true,
+                    'demo_execution_currently_active' => false,
+                    'error' => 'Python laboratory status bridge unavailable.',
+                ];
+            }
         }
 
         $recentSessions = TradingSession::query()
@@ -147,6 +170,7 @@ final class Mt5LaboratoryController extends Controller
                 context: ['reason' => $reason, 'grants_revoked' => $cliResult['grants_revoked'] ?? 0],
                 severity: AuditEvent::SEVERITY_WARNING,
             );
+            Cache::forget($this->statusCacheKey());
 
             return response()->json([
                 'ok' => true,
@@ -181,6 +205,7 @@ final class Mt5LaboratoryController extends Controller
                 context: ['session_key' => $session->session_key, 'operating_mode' => $mode, 'symbol' => $symbol],
                 severity: AuditEvent::SEVERITY_INFO,
             );
+            Cache::forget($this->statusCacheKey());
 
             return response()->json([
                 'ok' => true,
@@ -226,10 +251,93 @@ final class Mt5LaboratoryController extends Controller
             severity: AuditEvent::SEVERITY_INFO,
         );
 
+        Cache::forget($this->statusCacheKey());
+
         return response()->json([
             'ok' => true,
             'action' => $action,
             'session_key' => $latest?->session_key,
         ]);
+    }
+
+    /**
+     * V2.1 Allow-listed Trader Operational Control endpoint (Sections 9, 14, 17, 18).
+     * Strictly loopback-only + CSRF-protected; NEVER submits broker orders or executes arbitrary commands.
+     */
+    public function controlV21(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'control' => ['required', 'string', 'in:power_ai,data_gathering,ai_research,auto_trading,account,emergency_stop'],
+            'action' => ['required', 'string', 'in:start,stop,pause,resume,status,refresh,detect,verify,configure_allocation,clear'],
+            'objective' => ['nullable', 'string', 'max:200'],
+            'preset' => ['sometimes', 'string', 'in:quick,standard,deep,extended,custom'],
+            'custom_minutes' => ['nullable', 'integer', 'min:1', 'max:120'],
+            'provider' => ['sometimes', 'string', 'in:local_deterministic,nvidia_nim'],
+            'historical_period' => ['nullable', 'string', 'max:120'],
+            'strategy_scope' => ['nullable', 'string', 'max:120'],
+            'allocated_budget_usd' => ['nullable', 'numeric', 'min:100', 'max:1000000'],
+            'risk_per_trade_pct' => ['nullable', 'numeric', 'min:0.05', 'max:1.0'],
+            'reason' => ['nullable', 'string', 'max:160'],
+        ]);
+
+        $control = (string) $validated['control'];
+        $action = (string) $validated['action'];
+
+        // Hard browser-bypass barrier: Auto Trading cannot be turned on from a UI toggle!
+        if ($control === 'auto_trading' && $action !== 'status') {
+            $this->audit->record(
+                eventType: 'v21.auto_trading_browser_bypass_blocked',
+                context: ['control' => $control, 'action' => $action],
+                severity: AuditEvent::SEVERITY_WARNING,
+            );
+
+            return response()->json([
+                'ok' => false,
+                'code' => 'auto_trading_browser_bypass_blocked',
+                'message' => 'Auto Trading is unavailable and cannot be enabled from a single browser toggle. Validated XAUUSD strategy, demo account verification, clock integrity, and signed operator authorization are required.',
+            ], 403);
+        }
+
+        // Never spawn unmanaged background workers during PHPUnit test runs unless explicitly tested via Python CLI
+        $options = [
+            'spawn_workers' => false,
+            'objective' => $validated['objective'] ?? null,
+            'preset' => $validated['preset'] ?? null,
+            'custom_minutes' => $validated['custom_minutes'] ?? null,
+            'provider' => $validated['provider'] ?? null,
+            'historical_period' => $validated['historical_period'] ?? null,
+            'strategy_scope' => $validated['strategy_scope'] ?? null,
+            'allocated_budget_usd' => $validated['allocated_budget_usd'] ?? null,
+            'risk_per_trade_pct' => $validated['risk_per_trade_pct'] ?? null,
+            'reason' => $validated['reason'] ?? "v21_ui:{$control}:{$action}",
+        ];
+
+        try {
+            $res = $this->engineBridge->v21Control($control, $action, $options);
+        } catch (Throwable $e) {
+            return response()->json([
+                'ok' => false,
+                'control' => $control,
+                'action' => $action,
+                'message' => 'Control action failed safely: '.$e->getMessage(),
+            ], 500);
+        }
+
+        Cache::forget($this->statusCacheKey());
+
+        $ok = (bool) ($res['ok'] ?? false);
+        $this->audit->record(
+            eventType: "v21.control.{$control}.{$action}",
+            context: [
+                'ok' => $ok,
+                'code' => $res['code'] ?? null,
+                'state' => $res['state'] ?? null,
+            ],
+            severity: $ok ? AuditEvent::SEVERITY_INFO : AuditEvent::SEVERITY_WARNING,
+        );
+
+        $statusCode = $ok ? 200 : (($res['code'] ?? '') === 'EXTERNAL_APPROVAL_REQUIRED' ? 403 : 409);
+
+        return response()->json($res, $statusCode)->header('Cache-Control', 'no-store');
     }
 }

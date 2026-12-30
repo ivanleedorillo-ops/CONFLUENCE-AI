@@ -127,6 +127,9 @@ class TradeJournalEntry(BaseModel):
     session_id: str
     intent_id: str
     symbol: str
+    account_fingerprint: str | None = None
+    account_masked_login: str | None = None
+    account_broker_server: str | None = None
     record_class: ExecutionRecordClass = ExecutionRecordClass.NATIVE_DEMO_FILL
     status: Literal["open", "closed", "cancelled"] = "open"
     before_entry: BeforeEntryRecord
@@ -275,12 +278,18 @@ class TradeJournalStore:
         before_entry: BeforeEntryRecord,
         during_position: DuringPositionRecord | None = None,
         record_class: ExecutionRecordClass = ExecutionRecordClass.NATIVE_DEMO_FILL,
+        account_fingerprint: str | None = None,
+        account_masked_login: str | None = None,
+        account_broker_server: str | None = None,
     ) -> TradeJournalEntry:
         entry = TradeJournalEntry(
             journal_id=f"jrn-{uuid.uuid4().hex[:12]}",
             session_id=session_id,
             intent_id=intent_id,
             symbol=symbol.upper().strip(),
+            account_fingerprint=account_fingerprint,
+            account_masked_login=account_masked_login,
+            account_broker_server=account_broker_server,
             record_class=record_class,
             status="open",
             before_entry=before_entry,

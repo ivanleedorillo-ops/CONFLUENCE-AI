@@ -34,8 +34,11 @@ from engine.data.exposure_ledger import DataExposureLedger
 from engine.research.lifecycle import ResearchLifecyclePolicy
 from engine.research.risk_accounting import RESEARCH_RISK_POLICY_V3, ResearchRiskPolicyV3
 from engine.execution.account import AccountMarginMode, AccountTradeMode, MT5AccountSnapshot, compute_equity_allocation
+from engine.execution.account_manager import AccountRegistryStore
 from engine.execution.autonomous_session import AutonomousSessionStateStore, V195BoundedDemoPolicy
 from engine.execution.bridge_protocol import BRIDGE_PROTOCOL_VERSION, LocalBridgeFilesystem
+from engine.execution.lab_controls import LabControlManager
+from engine.execution.plain_status import translate_status
 from engine.execution.clock_normalizer import (
     WinterClockPolicyAuthorizationStore,
     capture_fresh_windows_clock_evidence,
@@ -1055,8 +1058,152 @@ def build_v18_laboratory_snapshot(
         },
     ]
 
+    # V2.1 Trader-First Experience: plain-English status, account separation, 4-control backend state,
+    # revised 6-experiment XAUUSD roadmap (Exp 7 removed), and Section 24 Genesis III reconciliations.
+    latest_journal_entries = journal.list_latest_entries()
+    acct_registry = AccountRegistryStore(storage)
+    acct_mgmt = acct_registry.build_public_summary(
+        active_snapshot=authoritative_ea_account,
+        journal_entries=latest_journal_entries,
+        symbol_spec=market_info.get("spec"),
+    )
+    lab_ctrl = LabControlManager(storage, repo_root=repo_root)
+    v21_controls = lab_ctrl.build_controls_snapshot(
+        strategy_eligibility=strategy_eligibility,
+        account_connected=hb_connected,
+        account_trade_mode=hb_trade_mode or "DISCONNECTED",
+        clock_gate_passed=bool(clock_gate.get("gate_passed")),
+        ea_boot_id=heartbeat_data.get("ea_boot_id") if heartbeat_data else None,
+        emergency_stop_active=effective_emergency,
+        active_grants_count=len(active_grants),
+        allocated_budget_usd=float(acct_mgmt["allocated_strategy_budget_usd"]),
+        risk_per_trade_pct=float(acct_mgmt["risk_per_trade_pct"]),
+        small_balance_feasible=bool(acct_mgmt["small_balance_feasibility"]["trade_available"]),
+        expert_trade_allowed=bool(acct_src.get("expert_trade_allowed")) if acct_src else False,
+        open_positions_count=len(open_pos_list),
+        now_utc=now_dt,
+    )
+
+    # Build trader-friendly active warnings (never mutates machine status codes)
+    active_warnings: list[dict[str, Any]] = []
+    if effective_emergency:
+        active_warnings.append(translate_status("EMERGENCY_STOP"))
+    if (hb_trade_mode or "") == "REAL":
+        active_warnings.append(translate_status("REAL_ACCOUNT_READ_ONLY"))
+    if not strategy_eligibility.get("autonomous_demo_entry_permitted", False):
+        active_warnings.append(translate_status("NO_VALIDATED_STRATEGY_AVAILABLE"))
+    if not bool(clock_gate.get("gate_passed")):
+        active_warnings.append(translate_status("CLOCK_INTEGRITY_FAILED"))
+    if bool(ea_uncertain or unresolved_intents > 0):
+        active_warnings.append(translate_status("UNKNOWN_OUTCOME_QUARANTINED"))
+    if manual_override_open:
+        active_warnings.append(translate_status("MANUAL_TAKEOVER"))
+    if not acct_mgmt["small_balance_feasibility"]["trade_available"]:
+        active_warnings.append(translate_status("NO_TRADE_MINIMUM_VOLUME"))
+
+    # Section 4 — Official revised 6-experiment XAUUSD-focused roadmap (Experiment 7 removed)
+    v21_experiment_roadmap = [
+        {
+            "experiment": 1,
+            "name": "Experiment 1",
+            "objective": "Native demo execution and human override",
+            "instrument": "XAUUSD",
+            "status": "COMPLETED",
+            "summary": "Verified native MT5 demo fill, 5-ID reconciliation, 0.31s manual SL override precedence, and halt-first closure (+$12.29 infrastructure test, excluded from strategy metrics).",
+        },
+        {
+            "experiment": 2,
+            "name": "Experiment 2",
+            "objective": "Dual-engine operational reliability",
+            "instrument": "XAUUSD",
+            "status": "COMPLETED",
+            "summary": "Completed 120-minute uninterrupted concurrent Engine A + Engine B soak plus Genesis III 30-minute live passive soak (179/179 live heartbeats, 0 broker orders).",
+        },
+        {
+            "experiment": 3,
+            "name": "Experiment 3",
+            "objective": "Autonomous XAUUSD demo trading",
+            "instrument": "XAUUSD",
+            "status": "NOT_READY",
+            "summary": "Blocked pending a statistically validated XAUUSD strategy, fresh Windows Time synchronization, current boot-ID IPC handshake, and explicit operator authorization.",
+        },
+        {
+            "experiment": 4,
+            "name": "Experiment 4",
+            "objective": "Repeated autonomous trading consistency",
+            "instrument": "XAUUSD",
+            "status": "PENDING",
+            "summary": "Planned multi-session XAUUSD demo consistency verification after Experiment 3 completes.",
+        },
+        {
+            "experiment": 5,
+            "name": "Experiment 5",
+            "objective": "Controlled learning-effectiveness measurement",
+            "instrument": "XAUUSD",
+            "status": "PENDING",
+            "summary": "Predeclared V1.6.2 Arms A/B/C matched comparison preserved; awaits separate operator approval.",
+        },
+        {
+            "experiment": 6,
+            "name": "Experiment 6",
+            "objective": "Long-term system reliability and performance",
+            "instrument": "XAUUSD",
+            "status": "PENDING",
+            "summary": "Extended operational stability, cost calibration, and long-horizon risk discipline on XAUUSD.",
+        },
+    ]
+
+    # Section 24 — Non-destructive Genesis III Evidence Reconciliations (10 exact items)
+    genesis_iii_reconciliation = {
+        "non_destructive": True,
+        "cumulative_trial_denominator_binding": 146,
+        "cumulative_trial_denominator_inclusive": 148,
+        "op08_t04_dual_finding": {
+            "trial_id": "OP08-T04",
+            "statistical_classification": "INCONCLUSIVE_STATISTICAL_POWER",
+            "validation_trades": 21,
+            "required_validation_trades": 30,
+            "drawdown_halt_reached": True,
+            "validation_max_drawdown_pct": 5.05,
+            "drawdown_halt_threshold_pct": 5.00,
+            "note": "OP08-T04 BOTH breached the 5% drawdown halt (5.05%) AND had insufficient validation trades (21/30).",
+        },
+        "op08_t01_stress_period_comparison": {
+            "trial_id": "OP08-T01 (OP06-T23 reproduction)",
+            "instrument": "XAUUSD",
+            "timeframe": "H1",
+            "common_window_bars": 3585,
+            "common_window_end_utc": "2025-06-05T16:00:00+00:00",
+            "rows": [
+                {"multiplier": "1.0x", "full_policy_bars": 3585, "full_policy_net_usd": 1500.94, "common_window_net_usd": 1500.94, "full_policy_dd_pct": 5.01, "common_window_dd_pct": 5.01},
+                {"multiplier": "1.5x", "full_policy_bars": 3587, "full_policy_net_usd": 1403.89, "common_window_net_usd": 1459.91, "full_policy_dd_pct": 5.27, "common_window_dd_pct": 4.80},
+                {"multiplier": "2.0x", "full_policy_bars": 3586, "full_policy_net_usd": 1399.89, "common_window_net_usd": 1422.47, "full_policy_dd_pct": 5.05, "common_window_dd_pct": 4.86},
+                {"multiplier": "3.0x", "full_policy_bars": 3586, "full_policy_net_usd": 1137.68, "common_window_net_usd": 1149.19, "full_policy_dd_pct": 5.07, "common_window_dd_pct": 4.97},
+            ],
+        },
+        "confirmation_duration_estimate_scope": {
+            "estimated_days": 373,
+            "applies_strictly_to": "EURUSD H4 (OP07-T11)",
+            "applies_to_xauusd": False,
+        },
+        "soak_vs_clock_separation": {
+            "soak_gate_id": "E3-05",
+            "soak_status": "PASS (30.11m continuous, 179/179 live heartbeats, 0 orders)",
+            "clock_gate_id": "E3-03",
+            "clock_status": "EXPIRED (host W32Time drift 0.985s->1.028s, Leap=3 observed during soak)",
+        },
+        "ipc_verification_separation": {
+            "archived_live_proof": "v192_infra_fill_test_002 (10/10 mutual HMAC handshakes)",
+            "current_boot_id_handshake_verified": mutual_ipc_handshake_verified,
+        },
+        "historical_unresolved_nvidia_tokens_preserved": 7805,
+        "live_five_agent_verification_complete": False,
+        "offline_contract_tests_distinct_from_live_nvidia": True,
+        "live_mt5_sampling_distinct_from_isolated_engine_a": True,
+    }
+
     return {
-        "version": "2.0.0-rc5.3",
+        "version": "2.1.0",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
@@ -1204,4 +1351,19 @@ def build_v18_laboratory_snapshot(
         "rc3_research_intelligence": rc3_research_intelligence,
         "rc4_live_ai_activation": rc4_live_ai_activation,
         "phase18_readiness": readiness,
+        "v21_trader_workspace": {
+            "primary_instrument": "XAUUSD",
+            "experiment_7_removed_from_active_roadmap": True,
+            "historical_eurusd_archives_preserved": True,
+            "plain_status": {
+                "operating_mode": translate_status(op_mode.value),
+                "system_badge": translate_status(badge.value),
+                "strategy_eligibility": translate_status(strategy_eligibility["eligibility_status"]),
+                "active_warnings": active_warnings,
+            },
+            "controls": v21_controls,
+            "account_management": acct_mgmt,
+            "experiment_roadmap": v21_experiment_roadmap,
+            "genesis_iii_reconciliation": genesis_iii_reconciliation,
+        },
     }

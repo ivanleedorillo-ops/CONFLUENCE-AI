@@ -44,3 +44,4 @@ Route::post('/research/paper/{id}/stop', [PaperController::class, 'stop'])->wher
 
 Route::get('/api/v18/status', [Mt5LaboratoryController::class, 'status'])->name('api.v18.status');
 Route::post('/research/v18/session/control', [Mt5LaboratoryController::class, 'controlSession'])->name('research.v18.session.control');
+Route::post('/research/v21/control', [Mt5LaboratoryController::class, 'controlV21'])->name('research.v21.control');

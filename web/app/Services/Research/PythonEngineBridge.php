@@ -99,6 +99,60 @@ class PythonEngineBridge
     }
 
     /**
+     * V2.1 Allow-listed local operational control (Power AI, Data Gathering, AI Research, Auto Trading status, Account).
+     * Strictly non-executing and NEVER forwards NVIDIA credentials or shell strings.
+     *
+     * @param  array<string, mixed>  $options
+     * @return array<string, mixed>
+     */
+    public function v21Control(string $control, string $action, array $options = []): array
+    {
+        $args = ['v21-control', '--control', $control, '--action', $action];
+
+        if (! empty($options['spawn_workers'])) {
+            $args[] = '--spawn-workers';
+        }
+        if (isset($options['objective']) && trim((string) $options['objective']) !== '') {
+            $args[] = '--objective';
+            $args[] = substr(trim((string) $options['objective']), 0, 200);
+        }
+        if (isset($options['preset']) && trim((string) $options['preset']) !== '') {
+            $args[] = '--preset';
+            $args[] = trim((string) $options['preset']);
+        }
+        if (isset($options['custom_minutes']) && is_numeric($options['custom_minutes'])) {
+            $args[] = '--custom-minutes';
+            $args[] = (string) ((int) $options['custom_minutes']);
+        }
+        if (isset($options['provider']) && trim((string) $options['provider']) !== '') {
+            $args[] = '--provider';
+            $args[] = trim((string) $options['provider']);
+        }
+        if (isset($options['historical_period']) && trim((string) $options['historical_period']) !== '') {
+            $args[] = '--historical-period';
+            $args[] = substr(trim((string) $options['historical_period']), 0, 120);
+        }
+        if (isset($options['strategy_scope']) && trim((string) $options['strategy_scope']) !== '') {
+            $args[] = '--strategy-scope';
+            $args[] = substr(trim((string) $options['strategy_scope']), 0, 120);
+        }
+        if (isset($options['allocated_budget_usd']) && is_numeric($options['allocated_budget_usd'])) {
+            $args[] = '--allocated-budget-usd';
+            $args[] = (string) ((float) $options['allocated_budget_usd']);
+        }
+        if (isset($options['risk_per_trade_pct']) && is_numeric($options['risk_per_trade_pct'])) {
+            $args[] = '--risk-per-trade-pct';
+            $args[] = (string) ((float) $options['risk_per_trade_pct']);
+        }
+        if (isset($options['reason']) && trim((string) $options['reason']) !== '') {
+            $args[] = '--reason';
+            $args[] = substr(trim((string) $options['reason']), 0, 160);
+        }
+
+        return $this->invokeCli($args, timeoutSeconds: 45, forwardNimEnv: false);
+    }
+
+    /**
      * Execute read-only diagnostics on the Python engine, E: drive, and MT5 terminal.
      *
      * @return array<string, mixed>
