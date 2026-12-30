@@ -34,8 +34,21 @@ from agents.budget_ledger import (
     EmergencyStopActiveError,
     SharedBudgetLedger,
 )
-from agents.providers.bounded_transport import (BoundedResponse, Incomplete, RequestProfile, MINIMAL, RESEARCH, CATALOG, ROLE_LIMITS, CAPABILITIES, estimate_input)
+from agents.providers.bounded_transport import (
+    APPROVED_CHAT_PROFILES,
+    BoundedResponse,
+    CAPABILITIES,
+    CATALOG,
+    Incomplete,
+    MINIMAL,
+    RESEARCH,
+    RESEARCH_V52,
+    ROLE_LIMITS,
+    RequestProfile,
+    estimate_input,
+)
 from agents.response_normalizer import normalize_json_response
+from agents.token_architecture import classify_finish_reason, estimate_input_for_model
 from agents.budget_planner import CycleTokenBudgetPlanner
 from agents.external_grants import (
     GRANT_SCHEMA_V2,
@@ -1049,7 +1062,14 @@ class NvidiaNimProvider:
             remaining = min(remaining, grant_remaining_tokens)
 
         scoped = self._grant_store is not None and grant_pre.grant_schema_version == GRANT_SCHEMA_V2
-        est_prompt = estimate_input(system_prompt, user_prompt) if scoped else estimate_prompt_tokens(system_prompt, user_prompt)
+        if scoped and agent_role is not None and self.config.request_profile != MINIMAL:
+            est_prompt = estimate_input_for_model(
+                system_prompt, user_prompt, model=target_model
+            ).input_reservation_upper_bound
+        elif scoped:
+            est_prompt = estimate_input(system_prompt, user_prompt)
+        else:
+            est_prompt = estimate_prompt_tokens(system_prompt, user_prompt)
         if scoped:
             requested_max_tokens = min(requested_max_tokens, self.config.request_profile.output)
             if agent_role is not None:
@@ -1234,7 +1254,7 @@ class NvidiaNimProvider:
                     profile = self.config.request_profile
                     if self.config.stream and (not self._mock_transport() or model != CAPABILITIES["model"]):
                         raise ExternalGrantError("Streaming capability unverified for live model")
-                    if profile not in (MINIMAL, RESEARCH):
+                    if profile not in APPROVED_CHAT_PROFILES:
                         raise ExternalGrantError("Unapproved transport profile")
                     if profile == MINIMAL and (active_grant.max_tokens>512 or active_grant.effective_max_inference_requests!=1 or active_grant.effective_max_total_http_requests>2 or
                             (datetime.fromisoformat(active_grant.expires_at_utc)-datetime.fromisoformat(active_grant.issued_at_utc)).total_seconds()>180):
@@ -1607,6 +1627,13 @@ class NvidiaNimProvider:
                         if usage and (any(type(usage.get(k)) is not int or usage[k]<0 for k in ("prompt_tokens","completion_tokens","total_tokens"))
                                       or usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]):
                             raise Incomplete("invalid_usage")
+                        bounded.trace["finish_reason"] = finish_reason
+                        bounded.trace["finish_classification"] = classify_finish_reason(finish_reason)
+                        c_details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+                        if isinstance(c_details, dict) and isinstance(c_details.get("reasoning_tokens"), int):
+                            bounded.trace["confirmed_reasoning_tokens"] = int(c_details["reasoning_tokens"])
+                        if finish_reason == "length" and "OUTPUT_TRUNCATED" not in bounded.trace["states"]:
+                            bounded.trace["states"].append("OUTPUT_TRUNCATED")
                         bounded.check()
                     p_tok = int(usage.get("prompt_tokens") or 0)
                     c_tok = int(usage.get("completion_tokens") or 0)

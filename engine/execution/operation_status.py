@@ -409,3 +409,160 @@ def operation_genesis_status(root: Path) -> dict:
             else {"status": "NOT_STARTED"}
         ),
     }
+
+
+def operation_genesis_ii_status(root: Path) -> dict:
+    """Read-only persisted telemetry projection for Operation Genesis II (`V2.0.0-rc5.2`, Section 19)."""
+    all_phases = [
+        "PHASE_0_BASELINE",
+        "PHASE_1_RC5_2_TOKEN_ARCHITECTURE",
+        "PHASE_2_OFFLINE_FIVE_AGENT_VERIFICATION",
+        "PHASE_3_OPERATION_07B_ATTEMPT2",
+        "PHASE_4_OPERATION_08_TARGETED_RESEARCH",
+        "PARALLEL_INDEPENDENT_DATA_PREPARATION",
+        "PARALLEL_WINDOWS_OS_ISOLATION_PREPARATION",
+        "PHASE_5_INDEPENDENT_CONFIRMATION_CONDITIONAL",
+        "PHASE_6_EXPERIMENT_3_READINESS",
+        "PHASE_7_FINAL_RECONCILIATION",
+    ]
+    archive = root / "archives"
+    runs = sorted(archive.glob("operation_genesis_ii_*")) if archive.is_dir() else []
+    if not runs:
+        return {
+            "present": False,
+            "overall_status": "NOT_STARTED",
+            "current_phase": None,
+            "completed_phases": [],
+            "blocked_phases": [],
+            "remaining_phases": all_phases,
+            "http_requests_used": 0,
+            "http_requests_ceiling": 12,
+            "inference_requests_used": 0,
+            "catalog_requests_used": 0,
+            "tokens_confirmed": 0,
+            "tokens_ceiling": 24000,
+            "agent_token_accounting": [],
+            "op07b_attempt2": {"status": "NOT_STARTED"},
+            "op08": {"status": "NOT_STARTED"},
+            "independent_confirmation": {"status": "NOT_STARTED"},
+            "windows_isolation": {"status": "NOT_STARTED"},
+            "experiment3_readiness": {"status": "NOT_STARTED", "execution_authority": "DENIED"},
+        }
+    run = runs[-1]
+    tlog = run / "00_baseline" / "genesis_ii_phase_transitions.jsonl"
+    transitions: list[dict] = []
+    if tlog.is_file() and not tlog.is_symlink() and tlog.stat().st_size <= 4_000_000:
+        for line in tlog.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    transitions.append(obj)
+            except Exception:
+                continue
+
+    completed = [t["phase_id"] for t in transitions if t.get("status") == "PASSED" and t.get("phase_id")]
+    blocked = [t["phase_id"] for t in transitions if t.get("status") in ("FAILED", "BLOCKED") and t.get("phase_id")]
+    remaining = [p for p in all_phases if p not in completed and p not in blocked]
+    last_t = transitions[-1] if transitions else {}
+
+    final_rep = _safe_json(run / "09_final_reconciliation" / "genesis_ii_final_report.json")
+    op7b_use = _safe_json(run / "03_operation07b_attempt2" / "op07b_attempt2_usage_reconciliation.json")
+    op7b_val = _safe_json(run / "03_operation07b_attempt2" / "op07b_attempt2_agent_validation.json")
+    op7b_fw = _safe_json(run / "03_operation07b_attempt2" / "op07b_attempt2_proposal_firewall.json")
+    op8_qual = _safe_json(run / "04_operation08" / "op08_statistical_qualification.json")
+    op8_acct = _safe_json(run / "04_operation08" / "op08_trial_accounting.json")
+    ind_aud = _safe_json(run / "05_independent_data" / "independent_data_eligibility_audit.json")
+    win_aud = _safe_json(run / "06_windows_isolation" / "windows_current_security_audit.json")
+    exp3_mat = _safe_json(run / "08_experiment3_readiness" / "experiment3_readiness_matrix.json")
+
+    cat_used = sum(int((t.get("budget_consumed") or {}).get("catalog_http", 0)) for t in transitions)
+    inf_used = sum(int((t.get("budget_consumed") or {}).get("inference_http", 0)) for t in transitions)
+    tok_used = sum(int((t.get("budget_consumed") or {}).get("tokens", 0)) for t in transitions)
+    elapsed_sec = (
+        float(final_rep.get("elapsed_wall_clock_seconds"))
+        if final_rep and final_rep.get("elapsed_wall_clock_seconds") is not None
+        else round(sum(float(t.get("elapsed_seconds") or 0.0) for t in transitions), 2)
+    )
+
+    # Per-agent token accounting rows (distinguishing estimated, reserved, and confirmed)
+    agent_rows: list[dict] = []
+    if op7b_val and isinstance(op7b_val.get("per_agent_token_accounting"), list):
+        agent_rows = list(op7b_val["per_agent_token_accounting"])[:5]
+
+    return {
+        "present": True,
+        "archive_id": run.name,
+        "overall_status": (
+            (final_rep.get("classifications") or {}).get("overall_genesis_ii")
+            if final_rep
+            else last_t.get("status", "RUNNING")
+        ),
+        "current_phase": last_t.get("phase_id"),
+        "last_checkpoint_utc": last_t.get("ended_at_utc") or last_t.get("started_at_utc"),
+        "completed_phases": completed,
+        "blocked_phases": blocked,
+        "remaining_phases": remaining,
+        "elapsed_seconds": elapsed_sec,
+        "remaining_budget_seconds": round(max(0.0, 7200.0 - elapsed_sec), 2),
+        "catalog_requests_used": cat_used,
+        "inference_requests_used": inf_used,
+        "http_requests_used": cat_used + inf_used,
+        "http_requests_ceiling": 12,
+        "tokens_confirmed": tok_used,
+        "tokens_ceiling": 24000,
+        "current_blocker": (final_rep.get("current_blocker") if final_rep else None),
+        "agent_token_accounting": agent_rows,
+        "op07b_attempt2": (
+            {
+                "status": op7b_use.get("workflow_classification"),
+                "agents_validated": (op7b_val or {}).get("agents_validated", 0),
+                "http_requests": op7b_use.get("total_http_requests"),
+                "confirmed_tokens": op7b_use.get("confirmed_total_tokens"),
+                "firewall_accepted": (op7b_fw or {}).get("accepted"),
+                "grant_status": op7b_use.get("grant_status"),
+            }
+            if op7b_use
+            else {"status": "NOT_STARTED"}
+        ),
+        "op08": (
+            {
+                "status": op8_qual.get("campaign_classification"),
+                "registered_hypotheses": (op8_acct or {}).get("hypotheses_registered", 0),
+                "registered_primary": (op8_acct or {}).get("primary_executed", 0),
+                "stress_executed": (op8_acct or {}).get("stress_executed", 0),
+                "qualified_candidates": len(op8_qual.get("validation_candidates") or []),
+                "rejected": (op8_qual.get("counts") or {}).get("REJECTED", 0),
+                "inconclusive": (op8_qual.get("counts") or {}).get("INCONCLUSIVE", 0),
+            }
+            if op8_qual
+            else {"status": "NOT_STARTED"}
+        ),
+        "independent_confirmation": (
+            {
+                "status": ind_aud.get("classification", "NOT_EXECUTED"),
+                "eligible_data_available": bool(ind_aud.get("eligible_data_available")),
+            }
+            if ind_aud
+            else {"status": "NOT_STARTED"}
+        ),
+        "windows_isolation": (
+            {
+                "status": win_aud.get("isolation_classification", "WINDOWS_OS_ISOLATION_PREPARED_NOT_APPLIED"),
+                "dedicated_account_applied": bool(win_aud.get("dedicated_non_admin_account_applied", False)),
+            }
+            if win_aud
+            else {"status": "NOT_STARTED"}
+        ),
+        "experiment3_readiness": (
+            {
+                "status": exp3_mat.get("readiness_classification", "EXPERIMENT3_NOT_READY"),
+                "blockers_count": len(exp3_mat.get("blockers") or []),
+                "execution_authority": "DENIED",
+            }
+            if exp3_mat
+            else {"status": "NOT_STARTED", "execution_authority": "DENIED"}
+        ),
+    }

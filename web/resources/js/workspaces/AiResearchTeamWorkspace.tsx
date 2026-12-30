@@ -379,6 +379,7 @@ function OperationEvidence({ data }: { data: NonNullable<V19StatusPayload['rc4_l
     const op = data.operation_07_status;
     const op7a = data.operation_07a_status;
     const gen = data.operation_genesis_status;
+    const gen2 = data.operation_genesis_ii_status;
     const daily = data.budget_ledger_v2;
     return (
         <div className="space-y-3 text-sm break-words">
@@ -419,6 +420,51 @@ function OperationEvidence({ data }: { data: NonNullable<V19StatusPayload['rc4_l
                     <div>
                         07A Follow-up: {String(gen.op07a_followup?.status ?? 'NOT_STARTED')} · 07B: {String(gen.op07b?.status ?? 'NOT_STARTED')} · Op 08: {String(gen.op08?.status ?? 'NOT_STARTED')} · Exp 3: {String(gen.experiment3_readiness?.status ?? 'NOT_STARTED')}
                     </div>
+                </div>
+            )}
+            {gen2?.present && (
+                <div className="cf-card-soft p-3 space-y-2 text-xs">
+                    <div className="font-bold">
+                        Operation Genesis II · {gen2.overall_status} (Phase: {gen2.current_phase ?? '—'})
+                    </div>
+                    <div>
+                        Completed: {gen2.completed_phases.length} · Blocked: {gen2.blocked_phases.length} · Remaining: {gen2.remaining_phases.length} · HTTP {gen2.http_requests_used}/{gen2.http_requests_ceiling} ({gen2.inference_requests_used} inf, {gen2.catalog_requests_used} cat) · Confirmed {gen2.tokens_confirmed}/{gen2.tokens_ceiling} tok
+                        {gen2.remaining_budget_seconds != null ? ` · Time left ${Math.round(gen2.remaining_budget_seconds / 60)}m` : ''}
+                    </div>
+                    <div>
+                        07B Attempt 2: {String(gen2.op07b_attempt2?.status ?? 'NOT_STARTED')} · Op 08: {String(gen2.op08?.status ?? 'NOT_STARTED')} · Confirmation: {String(gen2.independent_confirmation?.status ?? 'NOT_STARTED')} · OS Isolation: {String(gen2.windows_isolation?.status ?? 'NOT_STARTED')} · Exp 3: {String(gen2.experiment3_readiness?.status ?? 'NOT_STARTED')}
+                    </div>
+                    {gen2.current_blocker && <div style={{ color: 'var(--warning)' }}>Blocker: {gen2.current_blocker}</div>}
+                    {gen2.agent_token_accounting && gen2.agent_token_accounting.length > 0 && (
+                        <div className="overflow-x-auto pt-1">
+                            <table className="w-full text-left font-mono text-[11px]">
+                                <thead>
+                                    <tr style={{ color: 'var(--text-muted)' }}>
+                                        <th className="pr-2">Agent</th>
+                                        <th className="pr-2">Est/Res In</th>
+                                        <th className="pr-2">Min/Cap Out</th>
+                                        <th className="pr-2">Confirmed (In+Out=Tot)</th>
+                                        <th className="pr-2">Finish / State</th>
+                                        <th>Latency</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {gen2.agent_token_accounting.map((r) => (
+                                        <tr key={r.agent_role}>
+                                            <td className="pr-2 font-semibold">{r.agent_role}</td>
+                                            <td className="pr-2">{r.estimated_input_tokens}/{r.input_reservation_upper_bound}</td>
+                                            <td className="pr-2">{r.required_min_completion_headroom}/{r.effective_provider_output_cap}</td>
+                                            <td className="pr-2">
+                                                {r.confirmed_provider_input_tokens ?? '—'}+{r.confirmed_provider_output_tokens ?? '—'}={r.confirmed_aggregate_tokens ?? '—'}
+                                            </td>
+                                            <td className="pr-2">{r.finish_reason ?? '—'} / {r.validation_state ?? '—'}</td>
+                                            <td>{r.latency_ms != null ? `${(r.latency_ms / 1000).toFixed(1)}s` : '—'}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
                 </div>
             )}
             <p>UTC today · {daily.daily_http_limit - daily.available_daily_http_requests} of {daily.daily_http_limit} HTTP slots used or reserved

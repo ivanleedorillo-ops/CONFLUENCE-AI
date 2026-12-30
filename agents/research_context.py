@@ -4,6 +4,7 @@ import json
 from math import isfinite
 
 from agents.providers.bounded_transport import estimate_input, ROLE_LIMITS
+from agents.token_architecture import MIN_COMPLETION_HEADROOM, estimate_input_reservation
 
 CONSTRAINTS = "Research only. Training only. No holdout, code or orders. Mandatory stop, risk <=0.5%, drawdown halt 5%, one position. Preserve costs, financing uncertainty and falsification criteria."
 SCHEMAS = {
@@ -16,13 +17,26 @@ SCHEMAS = {
 
 
 def compact_prompt(
-    role, system, context, *, output, reviewed=(), scope=None, cutoff=None
+    role,
+    system,
+    context,
+    *,
+    output,
+    reviewed=(),
+    scope=None,
+    cutoff=None,
+    model=None,
+    enforce_min_headroom=False,
 ):
     """Omit an entire optional finding if its provenance or limitations cannot fit."""
     from agents.evidence_review_rc4 import CausalReviewedEvidenceRetriever
 
     if type(output) is not int or output <= 0:
         raise ValueError("Invalid output allowance")
+    if enforce_min_headroom and role in MIN_COMPLETION_HEADROOM and output < MIN_COMPLETION_HEADROOM[role]:
+        raise ValueError(
+            f"INSUFFICIENT_COMPLETION_HEADROOM: output={output} < minimum {MIN_COMPLETION_HEADROOM[role]} for {role}"
+        )
     package = dict(
         role=role,
         constraints=CONSTRAINTS,
@@ -40,7 +54,12 @@ def compact_prompt(
             separators=(",", ":"),
         )
 
-    if estimate_input(system, pack()) + output > ROLE_LIMITS[role]:
+    def _est(user_str):
+        if model is not None:
+            return estimate_input_reservation(system, user_str, model=model)
+        return estimate_input(system, user_str)
+
+    if _est(pack()) + output > ROLE_LIMITS[role]:
         raise ValueError("Required research context exceeds role budget")
     if reviewed:
         if (
@@ -87,7 +106,7 @@ def compact_prompt(
                 limitations=record["confidence_limitations"],
             )
             package["evidence"].append(item)
-            if estimate_input(system, pack()) + output > ROLE_LIMITS[role]:
+            if _est(pack()) + output > ROLE_LIMITS[role]:
                 package["evidence"].pop()
     raw = pack()
     if any(

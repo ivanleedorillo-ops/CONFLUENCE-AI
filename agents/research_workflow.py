@@ -943,12 +943,29 @@ def run_scoped_six_request_research_workflow(
     def send(role, system, context, target):
         nonlocal stage
         stage = role
-        prompt = compact_prompt(role, system, context, output=target)
+        prompt = compact_prompt(role, system, context, output=target, model=model)
         content, usage = provider._post_chat_completion(
             system_prompt=system, user_prompt=prompt, model=model, max_tokens=target,
             apply_reasoning_control=True, agent_role=role,
         )
+        if usage.finish_reason == "length":
+            if usage.transport:
+                ledger.mark_structured_validation(
+                    request_id=usage.request_id,
+                    valid=False,
+                    normalization_classification="OUTPUT_TRUNCATED",
+                    validation_state="OUTPUT_TRUNCATED",
+                )
+            raise ValueError("OUTPUT_TRUNCATED: provider returned finish_reason='length'")
         if usage.tokens_estimated or usage.budget_exceeded_reservation or usage.finish_reason != "stop":
+            if usage.transport:
+                v_state = "MISSING_USAGE" if usage.tokens_estimated else "INVALID_RESPONSE_SCHEMA"
+                ledger.mark_structured_validation(
+                    request_id=usage.request_id,
+                    valid=False,
+                    normalization_classification=v_state,
+                    validation_state=v_state,
+                )
             raise ValueError("Unverified or incomplete agent output")
         norm = normalize_json_response(content, max_bytes=65536, max_depth=32, allow_legacy_think_prefix=False)
         if not norm.ok or norm.parsed is None:

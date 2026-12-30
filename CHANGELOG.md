@@ -4,6 +4,14 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V2.0.0-rc5.2] — Token Architecture Refinement, Headroom Protection & Genesis II Telemetry (2026-12-30)
+
+- **Layered Token Estimation & Headroom Engine (`agents/token_architecture.py`):** Resolves the Operation Genesis Phase 3 truncation failure (`req-408c3f223b33`, where 1-byte/token pessimism estimated `393` input tokens as `1,162` and compressed Market Analyst `output_cap` to `480`). Introduces a model-specific layered interface (verified local tokenizer check -> character-class-aware conservative estimator for `qwen/qwen4-35b-a3b` -> `1 byte/token + 128` worst-case fallback), separates all 13 token accounting concepts, enforces role minimum completion headroom (`900/1200/900/1200/900`) and remaining-mandatory-agent capacity protection within the preserved `12,000`-token grant ceiling, and adds deterministic local evidence compaction.
+- **Truncation Lifecycle & Timeout Feasibility (`agents/providers/bounded_transport.py`, `agents/providers/nvidia_nim.py`, `agents/budget_ledger.py`, `agents/research_workflow.py`):** Adds `RESEARCH_V52` (`connect=10s`, `write=10s`, `pool=5s`, `read_idle=150s`, `absolute=165s`, fitting 5 sequential agents inside the `900s` grant TTL), classifies `finish_reason="length"` strictly as `OUTPUT_TRUNCATED` without repairing partial JSON, and upgrades `SharedBudgetLedger.mark_structured_validation()` so truncated/failed responses record terminal validation states cleanly without masking secondary exceptions.
+- **Operation Genesis II Telemetry (`engine/execution/operation_status.py`, `status_snapshot.py`, `AiResearchTeamWorkspace.tsx`):** Exposes persisted read-only `operation_genesis_ii_status` including per-agent estimated/reserved/confirmed token accounting, headroom, finish reasons, latency, research progress, and Experiment 3 readiness blockers without hardcoding success or leaking secrets.
+
+---
+
 ## [V2.0.0-rc5.1] — Deterministic Structured Response Compatibility & Genesis Projections (2026-12-30)
 
 - **Deterministic JSON Response Normalizer (`agents/response_normalizer.py`):** Accepts strictly one complete raw JSON object (`RAW_JSON_ACCEPTED`) or one complete Markdown JSON code fence encompassing the entire response (`SINGLE_JSON_FENCE_NORMALIZED`). Removes arbitrary-prose brace extraction (`find('{')`/`rfind('}')`) in `_extract_json_object()` and strictly rejects surrounding prose, nested/incomplete fences, duplicate keys, multiple objects, non-finite numeric constants (`NaN`/`Infinity`), top-level arrays, oversized responses, and excessive nesting.

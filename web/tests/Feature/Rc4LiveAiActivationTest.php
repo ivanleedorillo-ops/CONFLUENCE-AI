@@ -19,7 +19,7 @@ class Rc4LiveAiActivationTest extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '2.0.0-rc5.1')
+            ->assertJsonPath('version', '2.0.0-rc5.2')
             ->assertJsonPath('rc4_live_ai_activation.provider', 'nvidia_nim')
             ->assertJsonPath('rc4_live_ai_activation.configured_model', 'qwen/qwen4-35b-a3b')
             ->assertJsonPath('rc4_live_ai_activation.model_availability_status', 'NOT_CHECKED')

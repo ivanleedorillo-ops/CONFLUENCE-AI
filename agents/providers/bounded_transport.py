@@ -25,7 +25,8 @@ class RequestProfile:
 
     def __post_init__(self):
         phases = (self.connect, self.write, self.pool, self.read_idle)
-        if not all(math.isfinite(x) and 0 < x <= self.absolute <= 120 for x in phases):
+        max_abs = 210 if self.name in ("research_v52", "research_extended") else 120
+        if not all(math.isfinite(x) and 0 < x <= self.absolute <= max_abs for x in phases):
             raise ValueError("Invalid request deadlines")
         if (
             type(self.output) is not int
@@ -38,7 +39,9 @@ class RequestProfile:
 
 MINIMAL = RequestProfile("minimal", 10, 10, 5, 60, 90, 64, 8192)
 RESEARCH = RequestProfile("research", 10, 15, 5, 90, 120, 2048)
+RESEARCH_V52 = RequestProfile("research_v52", 10, 10, 5, 150, 165, 2048)
 CATALOG = RequestProfile("catalog", 10, 10, 5, 25, 30, 1, 262144)
+APPROVED_CHAT_PROFILES = (MINIMAL, RESEARCH, RESEARCH_V52)
 ROLE_LIMITS = {
     "market_analyst": 2000,
     "strategy_researcher": 3000,

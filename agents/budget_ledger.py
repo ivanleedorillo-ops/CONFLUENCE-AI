@@ -1290,20 +1290,40 @@ class SharedBudgetLedger:
         request_id: str,
         valid: bool,
         normalization_classification: str | None = None,
+        validation_state: str | None = None,
     ):
-        """Record a schema decision separately from transport success and usage."""
+        """Record a schema/validation decision separately from transport success and usage (V2.0.0-rc5.2)."""
+        allowed_states = {
+            "VALIDATED",
+            "REJECTED",
+            "OUTPUT_TRUNCATED",
+            "TRANSPORT_FAILURE",
+            "INVALID_RESPONSE_SCHEMA",
+            "MISSING_USAGE",
+            "UNKNOWN_POST_DISPATCH_OUTCOME",
+        }
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
             record = doc["reconciled_requests"][request_id]
-            if not record["succeeded"] or not record.get("transport"):
+            eff_state = validation_state or ("VALIDATED" if valid else "REJECTED")
+            if eff_state not in allowed_states:
+                raise ValueError(f"Unsupported validation_state [{eff_state}]")
+            if valid and (not record["succeeded"] or not record.get("transport")):
                 raise ValueError("Validation requires a completed response")
             if "structured_validation" in record:
                 raise ValueError("Validation already recorded")
-            record["structured_validation"] = "VALIDATED" if valid else "REJECTED"
+            record["structured_validation"] = eff_state
             if normalization_classification is not None:
                 record["normalization_classification"] = str(normalization_classification)
             record["validated_at_utc"] = datetime.now(timezone.utc).isoformat()
-            record["transport"]["states"].append("STRUCTURED_RESPONSE_VALIDATED" if valid else "INVALID_RESPONSE_SCHEMA")
+            if isinstance(record.get("transport"), dict) and isinstance(record["transport"].get("states"), list):
+                state_tag = (
+                    "STRUCTURED_RESPONSE_VALIDATED"
+                    if valid
+                    else (eff_state if eff_state != "REJECTED" else "INVALID_RESPONSE_SCHEMA")
+                )
+                if state_tag not in record["transport"]["states"]:
+                    record["transport"]["states"].append(state_tag)
             self._write_doc_unlocked(doc)
 
     def mark_request_unresolved(self, *, request_id: str, reason: str, transport: dict[str, Any] | None = None) -> dict[str, Any]:

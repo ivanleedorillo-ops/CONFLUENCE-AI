@@ -909,6 +909,44 @@ export interface V19StatusPayload {
             independent_confirmation?: Record<string, unknown>;
             experiment3_readiness?: Record<string, unknown>;
         };
+        operation_genesis_ii_status?: {
+            present: boolean;
+            archive_id?: string;
+            overall_status: string;
+            current_phase: string | null;
+            last_checkpoint_utc?: string | null;
+            completed_phases: string[];
+            blocked_phases: string[];
+            remaining_phases: string[];
+            elapsed_seconds?: number;
+            remaining_budget_seconds?: number;
+            catalog_requests_used: number;
+            inference_requests_used: number;
+            http_requests_used: number;
+            http_requests_ceiling: number;
+            tokens_confirmed: number;
+            tokens_ceiling: number;
+            current_blocker?: string | null;
+            agent_token_accounting?: Array<{
+                agent_role: string;
+                role_ceiling: number;
+                estimated_input_tokens: number;
+                input_reservation_upper_bound: number;
+                required_min_completion_headroom: number;
+                effective_provider_output_cap: number;
+                confirmed_provider_input_tokens: number | null;
+                confirmed_provider_output_tokens: number | null;
+                confirmed_aggregate_tokens: number | null;
+                finish_reason: string | null;
+                validation_state: string | null;
+                latency_ms?: number | null;
+            }>;
+            op07b_attempt2?: Record<string, unknown>;
+            op08?: Record<string, unknown>;
+            independent_confirmation?: Record<string, unknown>;
+            windows_isolation?: Record<string, unknown>;
+            experiment3_readiness?: Record<string, unknown>;
+        };
         signal_and_financing_enhancements: {
             signal_entry_modes: string[];
             default_signal_entry_mode: string;
