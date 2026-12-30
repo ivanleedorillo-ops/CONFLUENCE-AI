@@ -818,7 +818,11 @@ def build_v18_laboratory_snapshot(
     bl_acct = budget_ledger_snap.get("accounting") or {}
     bl_cat = bl_acct.get("category_accounting") or {}
 
-    from engine.execution.operation_status import operation_status
+    from engine.execution.operation_status import (
+    operation07a_status,
+    operation_genesis_status,
+    operation_status,
+)
     operation = operation_status(storage.root, rc4_nvidia_policy.configured_model)
     rc4_live_ai_activation = {
         "schema_version": "rc4-live-ai-activation-v1",
@@ -905,6 +909,8 @@ def build_v18_laboratory_snapshot(
             "reporting_reconciled_append_only": True,
         },
         "operation_07_status": operation,
+        "operation_07a_status": operation07a_status(storage.root),
+        "operation_genesis_status": operation_genesis_status(storage.root),
         "signal_and_financing_enhancements": {
             "signal_entry_modes": ["STATE_REENTRY", "EDGE_TRIGGERED_ENTRY", "CONFIRMED_REARM_ENTRY"],
             "default_signal_entry_mode": "STATE_REENTRY",
@@ -1034,9 +1040,9 @@ def build_v18_laboratory_snapshot(
             "evidence": "Original predeclared tasks preserved untouched; production NVIDIA NIM run awaits separate operator budget authorization.",
         },
         {
-            "capability": "V2.0.0-rc5 Bounded inference, research integrity and operation evidence",
+            "capability": "V2.0.0-rc5.1 Deterministic response normalization, bounded inference, research integrity and operation evidence",
             "status": "OFFLINE_VERIFIED",
-            "evidence": "SingleJobExternalGrant V2 (1 catalog + 5 inference = 6 HTTP, 12k tok, 0 retries), endpoint hardening, Op06 reconciliation & 14-proposal review verified offline; live NVIDIA entitlement remains NOT_CHECKED until authorized.",
+            "evidence": "SingleJobExternalGrant V2, deterministic two-format JSON normalizer (raw JSON or single complete JSON fence only), persisted Operation 07A/Genesis projections, and Op06/07 evidence audits verified offline.",
         },
         {
             "capability": "Profitable Autonomous Strategy Validation",
@@ -1046,7 +1052,7 @@ def build_v18_laboratory_snapshot(
     ]
 
     return {
-        "version": "2.0.0-rc5",
+        "version": "2.0.0-rc5.1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,

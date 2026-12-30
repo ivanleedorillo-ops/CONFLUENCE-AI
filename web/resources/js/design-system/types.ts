@@ -872,6 +872,43 @@ export interface V19StatusPayload {
             };
             protected_holdout_access: string;
         };
+        operation_07a_status?: {
+            present: boolean;
+            archive_id?: string;
+            status?: string;
+            live_inference?: string;
+            response_integrity?: string;
+            usage_status?: string;
+            authorization_status?: string;
+            failure_classification?: string | null;
+            http_requests?: number;
+            inference_requests?: number;
+            http_status?: number | null;
+            latency_ms?: number | null;
+            confirmed_tokens?: number | null;
+            grant_status?: string | null;
+            generated_at_utc?: string | null;
+        };
+        operation_genesis_status?: {
+            present: boolean;
+            archive_id?: string;
+            overall_status: string;
+            current_phase: string | null;
+            completed_phases: string[];
+            remaining_phases: string[];
+            elapsed_seconds?: number;
+            remaining_budget_seconds?: number;
+            http_requests_used: number;
+            http_requests_ceiling: number;
+            tokens_confirmed: number;
+            tokens_ceiling: number;
+            current_blocker?: string | null;
+            op07a_followup?: Record<string, unknown>;
+            op07b?: Record<string, unknown>;
+            op08?: Record<string, unknown>;
+            independent_confirmation?: Record<string, unknown>;
+            experiment3_readiness?: Record<string, unknown>;
+        };
         signal_and_financing_enhancements: {
             signal_entry_modes: string[];
             default_signal_entry_mode: string;

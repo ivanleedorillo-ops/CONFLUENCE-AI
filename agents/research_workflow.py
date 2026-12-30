@@ -41,6 +41,7 @@ from agents.external_grants import (
 )
 from agents.external_request_policy import ExternalRequestCategory, ModelAvailabilityStatus
 from agents.providers.nvidia_nim import NvidiaNimConfig, NvidiaNimProvider
+from agents.response_normalizer import normalize_json_response
 from backtesting.strategies.rc3_primitives import (
     ALL_APPROVED_RESEARCH_STRATEGIES,
     SUPPORTED_RC3_INSTRUMENTS,
@@ -949,9 +950,16 @@ def run_scoped_six_request_research_workflow(
         )
         if usage.tokens_estimated or usage.budget_exceeded_reservation or usage.finish_reason != "stop":
             raise ValueError("Unverified or incomplete agent output")
-        reply = json.loads(content)
-        if not isinstance(reply, dict):
-            raise ValueError("Invalid agent response")
+        norm = normalize_json_response(content, max_bytes=65536, max_depth=32, allow_legacy_think_prefix=False)
+        if not norm.ok or norm.parsed is None:
+            if usage.transport:
+                ledger.mark_structured_validation(
+                    request_id=usage.request_id, valid=False, normalization_classification=norm.classification
+                )
+            raise ValueError(f"{norm.classification}: {norm.error_detail}")
+        reply = norm.parsed
+        if usage.transport is not None:
+            usage.transport["normalization_classification"] = norm.classification
         if role != "strategy_researcher":
             keys={"findings","assumptions","uncertainties","referenced_evidence_ids","requested_action"}
             extras={"market_analyst":{"hypothesis_id"},"risk_analyst":{"risk_verdict"},
@@ -969,7 +977,11 @@ def run_scoped_six_request_research_workflow(
 
     def persist(message, usage):
         if usage.transport:
-            ledger.mark_structured_validation(request_id=usage.request_id,valid=True)
+            ledger.mark_structured_validation(
+                request_id=usage.request_id,
+                valid=True,
+                normalization_classification=usage.transport.get("normalization_classification"),
+            )
             usage.transport["states"].append("STRUCTURED_RESPONSE_VALIDATED")
         messages.append(message)
         sandbox_storage.atomic_write_json(Path(f"reports/{job_id}_validated_messages.json"),

@@ -1,16 +1,19 @@
-"""Fixed minimal request and offline verification. Grant issuance remains external."""
+"""Fixed minimal request and offline/live verification (`V2.0.0-rc5.1`). Grant issuance remains external."""
 
-import json
+from __future__ import annotations
+
+from typing import Any
 
 from agents.providers.bounded_transport import CAPABILITIES, MINIMAL, estimate_input
+from agents.response_normalizer import NormalizedJsonResult, normalize_json_response
 
 SYSTEM = (
-    "Return only valid JSON matching the requested schema. Do not include explanations."
+    "Return only raw JSON. Do not include Markdown code fences, explanations, or additional fields."
 )
-USER = "Return status READY and the integer 7."
+USER = "Return a JSON object with status READY and integer value 7."
 
 
-def minimal_body():
+def minimal_body() -> dict[str, Any]:
     return dict(
         model=CAPABILITIES["model"],
         temperature=0.1,
@@ -21,19 +24,60 @@ def minimal_body():
     )
 
 
-def validate_minimal(text: str):
-    def unique(pairs):
-        if len(dict(pairs)) != len(pairs):
-            raise ValueError("Duplicate response fields")
-        return dict(pairs)
+def validate_minimal_detailed(text: str) -> dict[str, Any]:
+    """Deterministically normalize and strictly validate the minimal probe response, preserving raw & normalized evidence."""
+    norm: NormalizedJsonResult = normalize_json_response(
+        text,
+        max_bytes=MINIMAL.response_bytes,
+        max_depth=8,
+        allow_legacy_think_prefix=False,
+    )
+    if not norm.ok or norm.parsed is None:
+        return {
+            "valid": False,
+            "classification": norm.classification,
+            "raw_sha256": norm.raw_sha256,
+            "normalized_text": norm.normalized_text,
+            "parsed": None,
+            "error": norm.error_detail or "Failed strict JSON normalization.",
+        }
 
-    obj = json.loads(text, object_pairs_hook=unique)
-    if obj != {"status": "READY", "value": 7} or type(obj["value"]) is not int:
-        raise ValueError("Unexpected minimal response")
-    return obj
+    obj = norm.parsed
+    if (
+        set(obj.keys()) != {"status", "value"}
+        or type(obj.get("status")) is not str
+        or obj.get("status") != "READY"
+        or type(obj.get("value")) is not int
+        or obj.get("value") != 7
+    ):
+        return {
+            "valid": False,
+            "classification": "INVALID_RESPONSE_SCHEMA",
+            "raw_sha256": norm.raw_sha256,
+            "normalized_text": norm.normalized_text,
+            "parsed": obj,
+            "error": "Unexpected minimal response schema or field values.",
+        }
+
+    return {
+        "valid": True,
+        "classification": norm.classification,
+        "raw_sha256": norm.raw_sha256,
+        "normalized_text": norm.normalized_text,
+        "parsed": obj,
+        "error": None,
+    }
 
 
-def verify_minimal(provider):
+def validate_minimal(text: str) -> dict[str, Any]:
+    """Validate minimal probe output (accepts raw JSON object or one single complete JSON fence; raises ValueError otherwise)."""
+    res = validate_minimal_detailed(text)
+    if not res["valid"]:
+        raise ValueError(f"{res['classification']}: {res['error']}")
+    return res["parsed"]
+
+
+def verify_minimal(provider: Any) -> dict[str, Any]:
     """Check a previously authorized, running job. Consume at most one inference."""
     if provider.config.request_profile != MINIMAL or provider.config.stream:
         raise ValueError("Minimal non-streaming profile required")
@@ -57,19 +101,28 @@ def verify_minimal(provider):
             or usage.finish_reason != "stop"
         ):
             raise ValueError("Minimal response could not be verified")
-        try:
-            response = validate_minimal(text)
-        except ValueError:
+        detailed = validate_minimal_detailed(text)
+        if not detailed["valid"]:
             provider._budget_ledger.mark_structured_validation(
-                request_id=usage.request_id, valid=False
+                request_id=usage.request_id,
+                valid=False,
+                normalization_classification=detailed["classification"],
             )
-            raise
+            raise ValueError(f"{detailed['classification']}: {detailed['error']}")
         provider._budget_ledger.mark_structured_validation(
-            request_id=usage.request_id, valid=True
+            request_id=usage.request_id,
+            valid=True,
+            normalization_classification=detailed["classification"],
         )
         ok = True
         return dict(
-            response=response, latency_ms=usage.latency_ms, tokens=usage.total_tokens
+            response=detailed["parsed"],
+            latency_ms=usage.latency_ms,
+            tokens=usage.total_tokens,
+            request_id=usage.request_id,
+            raw_sha256=detailed["raw_sha256"],
+            normalized_text=detailed["normalized_text"],
+            normalization_classification=detailed["classification"],
         )
     finally:
         provider._grant_store.revoke_grant(

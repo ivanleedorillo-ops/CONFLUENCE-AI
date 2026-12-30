@@ -223,3 +223,189 @@ def operation_status(root: Path, model: str):
         return _plan("Operation evidence incomplete or inconsistent", {}, {}) | {
             "status": "RECONCILIATION_REQUIRED"
         }
+
+
+def _safe_json(path: Path) -> dict | None:
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 4_000_000:
+        return None
+    try:
+        data = json.loads(path.read_bytes())
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def operation07a_status(root: Path) -> dict:
+    """Read-only projection of archived Operation 07A minimal live inference verification."""
+    archive = root / "archives"
+    runs = sorted(archive.glob("operation07a_minimal_nvidia_inference_*")) if archive.is_dir() else []
+    if not runs:
+        return {"present": False, "status": "NOT_STARTED"}
+    run = runs[-1]
+    rep = _safe_json(run / "operation07a_final_report.json")
+    if not rep:
+        return {"present": True, "archive_id": run.name, "status": "RECONCILIATION_REQUIRED"}
+    cls = rep.get("classifications") or {}
+    inf = rep.get("inference_evidence") or {}
+    use = rep.get("usage_accounting") or {}
+    gc = rep.get("grant_closure") or {}
+    hc = rep.get("http_counts") or {}
+    return {
+        "present": True,
+        "archive_id": run.name,
+        "generated_at_utc": rep.get("generated_at_utc"),
+        "model": rep.get("model"),
+        "live_inference": cls.get("live_inference"),
+        "response_integrity": cls.get("response_integrity"),
+        "usage_status": cls.get("usage"),
+        "authorization_status": cls.get("authorization"),
+        "failure_classification": rep.get("failure_classification"),
+        "http_requests": int(hc.get("total_http") or 0),
+        "inference_requests": int(hc.get("inference_post") or 0),
+        "http_status": inf.get("http_status"),
+        "latency_ms": inf.get("inference_wall_clock_ms"),
+        "confirmed_tokens": use.get("confirmed_total_tokens"),
+        "grant_status": gc.get("final_status"),
+    }
+
+
+def operation_genesis_status(root: Path) -> dict:
+    """Read-only persisted status projection for Operation Genesis and its sequential sub-operations."""
+    all_phases = [
+        "PHASE_0_BASELINE",
+        "PHASE_1_RC5_1_COMPATIBILITY",
+        "PHASE_2_OPERATION_07A_FOLLOWUP",
+        "PHASE_3_OPERATION_07B_FIVE_AGENT",
+        "PHASE_4_OPERATION_08_TARGETED_RESEARCH",
+        "PHASE_5_INDEPENDENT_CONFIRMATION",
+        "PHASE_6_EXPERIMENT_3_READINESS",
+        "PHASE_7_FINAL_RECONCILIATION",
+    ]
+    archive = root / "archives"
+    runs = sorted(archive.glob("operation_genesis_*")) if archive.is_dir() else []
+    if not runs:
+        return {
+            "present": False,
+            "overall_status": "NOT_STARTED",
+            "current_phase": None,
+            "completed_phases": [],
+            "remaining_phases": all_phases,
+            "http_requests_used": 0,
+            "http_requests_ceiling": 14,
+            "tokens_confirmed": 0,
+            "tokens_ceiling": 24512,
+            "op07a_followup": {"status": "NOT_STARTED"},
+            "op07b": {"status": "NOT_STARTED"},
+            "op08": {"status": "NOT_STARTED"},
+            "independent_confirmation": {"status": "NOT_STARTED"},
+            "experiment3_readiness": {"status": "NOT_STARTED"},
+        }
+    run = runs[-1]
+    tlog = run / "00_baseline" / "genesis_phase_transition_log.jsonl"
+    transitions: list[dict] = []
+    if tlog.is_file() and not tlog.is_symlink() and tlog.stat().st_size <= 4_000_000:
+        for line in tlog.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    transitions.append(obj)
+            except Exception:
+                continue
+
+    completed = [t["phase_id"] for t in transitions if t.get("status") == "PASSED" and t.get("phase_id")]
+    remaining = [p for p in all_phases if p not in completed]
+    last_t = transitions[-1] if transitions else {}
+    final_rep = _safe_json(run / "07_final_reconciliation" / "genesis_final_report.json")
+    op7af = _safe_json(run / "02_operation07a_followup" / "op07a_followup_inference_result.json")
+    op7af_val = _safe_json(run / "02_operation07a_followup" / "op07a_followup_response_validation.json")
+    op7af_use = _safe_json(run / "02_operation07a_followup" / "op07a_followup_usage_reconciliation.json")
+    op7b_use = _safe_json(run / "03_operation07b" / "op07b_usage_reconciliation.json")
+    op7b_fw = _safe_json(run / "03_operation07b" / "op07b_proposal_firewall.json")
+    op8_qual = _safe_json(run / "04_operation08" / "op08_statistical_qualification.json")
+    op8_acct = _safe_json(run / "04_operation08" / "op08_trial_accounting.json")
+    conf_aud = _safe_json(run / "05_independent_confirmation" / "confirmation_data_eligibility_audit.json")
+    exp3_mat = _safe_json(run / "06_experiment3_readiness" / "experiment3_readiness_matrix.json")
+
+    http_used = sum(
+        int((t.get("budget_consumed") or {}).get("catalog_http", 0))
+        + int((t.get("budget_consumed") or {}).get("inference_http", 0))
+        for t in transitions
+    )
+    tok_used = sum(int((t.get("budget_consumed") or {}).get("tokens", 0)) for t in transitions)
+    elapsed_sec = round(sum(float(t.get("elapsed_seconds") or 0.0) for t in transitions), 2)
+
+    return {
+        "present": True,
+        "archive_id": run.name,
+        "overall_status": (
+            (final_rep.get("classifications") or {}).get("overall_genesis")
+            if final_rep
+            else last_t.get("status", "RUNNING")
+        ),
+        "current_phase": last_t.get("phase_id"),
+        "completed_phases": completed,
+        "remaining_phases": remaining,
+        "elapsed_seconds": elapsed_sec,
+        "remaining_budget_seconds": round(max(0.0, 7200.0 - elapsed_sec), 2),
+        "http_requests_used": http_used,
+        "http_requests_ceiling": 14,
+        "tokens_confirmed": tok_used,
+        "tokens_ceiling": 24512,
+        "current_blocker": (final_rep.get("current_blocker") if final_rep else None),
+        "op07a_followup": (
+            {
+                "status": (op7af.get("classifications") or {}).get("live_inference"),
+                "response_integrity": (op7af_val or {}).get("response_integrity_classification"),
+                "normalization_classification": (op7af_val or {}).get("normalization_classification"),
+                "http_status": op7af.get("http_status"),
+                "latency_ms": op7af.get("latency_ms"),
+                "confirmed_tokens": (op7af_use or {}).get("confirmed_total_tokens"),
+                "grant_status": op7af.get("grant_status"),
+            }
+            if op7af
+            else {"status": "NOT_STARTED"}
+        ),
+        "op07b": (
+            {
+                "status": op7b_use.get("workflow_classification", "COMPLETED"),
+                "http_requests": op7b_use.get("total_http_requests"),
+                "confirmed_tokens": op7b_use.get("confirmed_total_tokens"),
+                "firewall_accepted": (op7b_fw or {}).get("accepted"),
+                "grant_status": op7b_use.get("grant_status"),
+            }
+            if op7b_use
+            else {"status": "NOT_STARTED"}
+        ),
+        "op08": (
+            {
+                "status": op8_qual.get("campaign_classification", "COMPLETED"),
+                "registered_primary": (op8_acct or {}).get("primary_executed", 0),
+                "stress_executed": (op8_acct or {}).get("stress_executed", 0),
+                "qualified_candidates": len(op8_qual.get("validation_candidates") or []),
+                "rejected": (op8_qual.get("counts") or {}).get("REJECTED", 0),
+                "inconclusive": (op8_qual.get("counts") or {}).get("INCONCLUSIVE", 0),
+            }
+            if op8_qual
+            else {"status": "NOT_STARTED"}
+        ),
+        "independent_confirmation": (
+            {
+                "status": conf_aud.get("classification", "NOT_EXECUTED"),
+                "eligible_data_available": bool(conf_aud.get("eligible_data_available")),
+            }
+            if conf_aud
+            else {"status": "NOT_STARTED"}
+        ),
+        "experiment3_readiness": (
+            {
+                "status": exp3_mat.get("readiness_classification", "EXPERIMENT3_NOT_READY"),
+                "blockers_count": len(exp3_mat.get("blockers") or []),
+                "execution_authority": "DENIED",
+            }
+            if exp3_mat
+            else {"status": "NOT_STARTED"}
+        ),
+    }

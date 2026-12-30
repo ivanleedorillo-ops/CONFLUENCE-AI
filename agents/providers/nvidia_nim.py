@@ -35,6 +35,7 @@ from agents.budget_ledger import (
     SharedBudgetLedger,
 )
 from agents.providers.bounded_transport import (BoundedResponse, Incomplete, RequestProfile, MINIMAL, RESEARCH, CATALOG, ROLE_LIMITS, CAPABILITIES, estimate_input)
+from agents.response_normalizer import normalize_json_response
 from agents.budget_planner import CycleTokenBudgetPlanner
 from agents.external_grants import (
     GRANT_SCHEMA_V2,
@@ -425,29 +426,17 @@ def redact_outbound_payload(data: Any) -> Any:
     return data
 
 
-def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Safely parse a JSON object from an LLM response (stripping optional <think> tags and ```json fences)."""
-    text = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end == -1 or end <= start:
-            raise
-        parsed = json.loads(text[start : end + 1])
-
-    if not isinstance(parsed, dict):
-        raise ValueError("Model response JSON must be an object.")
-    return parsed
+def _extract_json_object(raw_text: str, *, allow_legacy_think_prefix: bool = False) -> dict[str, Any]:
+    """Deterministically normalize and parse a JSON object (raw JSON or single complete JSON fence only; zero prose hunting)."""
+    res = normalize_json_response(
+        raw_text,
+        max_bytes=65536,
+        max_depth=32,
+        allow_legacy_think_prefix=allow_legacy_think_prefix,
+    )
+    if not res.ok or res.parsed is None:
+        raise ValueError(f"{res.classification}: {res.error_detail}")
+    return res.parsed
 
 
 def _compact_json_schema(schema_cls: type[BaseModel]) -> tuple[dict[str, Any], list[str]]:
@@ -2658,7 +2647,10 @@ class NvidiaNimProvider:
                     usage_accounting_basis=trunc_basis,
                 )
 
-            parsed = _extract_json_object(raw_content)
+            parsed = _extract_json_object(
+                raw_content,
+                allow_legacy_think_prefix=(self._grant_store is None and self._grant_id is None),
+            )
             # Strict validation â€” NEVER silently truncate fields or fabricate missing keys!
             validated = schema_cls(**parsed).model_dump()
             ok_basis = "authoritative_provider_usage" if not rec.tokens_estimated else "estimated_local_fallback"

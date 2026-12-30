@@ -377,6 +377,8 @@ export default function AiResearchTeamWorkspace({
 
 function OperationEvidence({ data }: { data: NonNullable<V19StatusPayload['rc4_live_ai_activation']> }) {
     const op = data.operation_07_status;
+    const op7a = data.operation_07a_status;
+    const gen = data.operation_genesis_status;
     const daily = data.budget_ledger_v2;
     return (
         <div className="space-y-3 text-sm break-words">
@@ -398,6 +400,26 @@ function OperationEvidence({ data }: { data: NonNullable<V19StatusPayload['rc4_l
                     <p>{op.transport} · {op.timeout_profile} · {op.unresolved_tokens} unresolved tokens in Operation 07
                         {op.original_stress_gap && ' · OP06-T23 stress gap unresolved'}</p>
                 </>
+            )}
+            {op7a?.present && (
+                <p>
+                    Original Op 07A · {op7a.live_inference ?? op7a.status} · {op7a.response_integrity ?? 'unvalidated'} · HTTP {op7a.http_status ?? '—'} ·{' '}
+                    {op7a.latency_ms != null ? `${(op7a.latency_ms / 1000).toFixed(2)} s` : '—'} · {op7a.confirmed_tokens ?? 0} tok · Grant {op7a.grant_status ?? '—'}
+                </p>
+            )}
+            {gen?.present && (
+                <div className="cf-card-soft p-3 space-y-1 text-xs">
+                    <div className="font-bold">
+                        Operation Genesis · {gen.overall_status} (Phase: {gen.current_phase ?? '—'})
+                    </div>
+                    <div>
+                        Phases passed: {gen.completed_phases.length}/{gen.completed_phases.length + gen.remaining_phases.length} · HTTP {gen.http_requests_used}/{gen.http_requests_ceiling} · Tokens {gen.tokens_confirmed}/{gen.tokens_ceiling}
+                        {gen.elapsed_seconds != null ? ` · Elapsed ${gen.elapsed_seconds.toFixed(1)} s` : ''}
+                    </div>
+                    <div>
+                        07A Follow-up: {String(gen.op07a_followup?.status ?? 'NOT_STARTED')} · 07B: {String(gen.op07b?.status ?? 'NOT_STARTED')} · Op 08: {String(gen.op08?.status ?? 'NOT_STARTED')} · Exp 3: {String(gen.experiment3_readiness?.status ?? 'NOT_STARTED')}
+                    </div>
+                </div>
             )}
             <p>UTC today · {daily.daily_http_limit - daily.available_daily_http_requests} of {daily.daily_http_limit} HTTP slots used or reserved
                 {' · '}{daily.confirmed_tokens} confirmed · {daily.reserved_tokens} reserved · {daily.unresolved_tokens} unresolved tokens</p>

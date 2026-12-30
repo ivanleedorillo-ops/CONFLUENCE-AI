@@ -1284,7 +1284,13 @@ class SharedBudgetLedger:
                 "succeeded": succeeded,
             }
 
-    def mark_structured_validation(self, *, request_id: str, valid: bool):
+    def mark_structured_validation(
+        self,
+        *,
+        request_id: str,
+        valid: bool,
+        normalization_classification: str | None = None,
+    ):
         """Record a schema decision separately from transport success and usage."""
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
@@ -1294,6 +1300,8 @@ class SharedBudgetLedger:
             if "structured_validation" in record:
                 raise ValueError("Validation already recorded")
             record["structured_validation"] = "VALIDATED" if valid else "REJECTED"
+            if normalization_classification is not None:
+                record["normalization_classification"] = str(normalization_classification)
             record["validated_at_utc"] = datetime.now(timezone.utc).isoformat()
             record["transport"]["states"].append("STRUCTURED_RESPONSE_VALIDATED" if valid else "INVALID_RESPONSE_SCHEMA")
             self._write_doc_unlocked(doc)

@@ -4,6 +4,14 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V2.0.0-rc5.1] — Deterministic Structured Response Compatibility & Genesis Projections (2026-12-30)
+
+- **Deterministic JSON Response Normalizer (`agents/response_normalizer.py`):** Accepts strictly one complete raw JSON object (`RAW_JSON_ACCEPTED`) or one complete Markdown JSON code fence encompassing the entire response (`SINGLE_JSON_FENCE_NORMALIZED`). Removes arbitrary-prose brace extraction (`find('{')`/`rfind('}')`) in `_extract_json_object()` and strictly rejects surrounding prose, nested/incomplete fences, duplicate keys, multiple objects, non-finite numeric constants (`NaN`/`Infinity`), top-level arrays, oversized responses, and excessive nesting.
+- **Minimal Probe & Agent Validation (`agents/minimal_inference.py`, `agents/research_workflow.py`, `agents/budget_ledger.py`):** Refined minimal system prompt to forbid Markdown fences explicitly while deterministically validating fenced or raw JSON without semantic repair, preserving raw response hashes and normalization classifications on `SharedBudgetLedger`. Offline replay of archived Operation 07A response (`req-5b7531f32508`) verified `SINGLE_JSON_FENCE_NORMALIZED` + `STRUCTURED_RESPONSE_VALIDATED` while leaving original Operation 07A historical classification (`LIVE_INFERENCE_RESPONSE_INVALID`) untouched.
+- **Persisted Dashboard Projections (`engine/execution/operation_status.py`, `status_snapshot.py`, `AiResearchTeamWorkspace.tsx`):** Added read-only `operation_07a_status` and `operation_genesis_status` projections surfacing persisted phase progression, HTTP/token consumption, validation outcomes, and blockers without hardcoding results or exposing secrets.
+
+---
+
 ## [V2.0.0-rc5] — Inference Reliability & Research Integrity (2026-12-31)
 
 - Added scoped request deadlines, conservative role budgets, structured response checks and bounded SSE parsing for offline verification. Live streaming requires capability evidence and explicit authorization.
