@@ -3,8 +3,12 @@ import type { AdaptiveResearchOverviewState } from '../Components/AdaptiveResear
 import type { LabAndWorkerState } from '../Components/ExperimentationLab';
 import type { MarketLibraryState } from '../Components/MarketLibraryPanel';
 
+export type V21PageKey = 'overview' | 'trading' | 'laboratory' | 'performance' | 'settings';
+
+export type UiComplexityMode = 'simple' | 'advanced';
+
 export type WorkspaceKey =
-    | 'overview'
+    | V21PageKey
     | 'terminal'
     | 'positions'
     | 'journal'
@@ -16,8 +20,48 @@ export type WorkspaceKey =
     | 'datasets'
     | 'risk'
     | 'health'
-    | 'audit'
-    | 'settings';
+    | 'audit';
+
+export interface ResolvedV21Route {
+    page: V21PageKey;
+    tab?: string;
+    openAdvanced?: boolean;
+}
+
+export const LEGACY_HASH_TO_V21: Record<string, ResolvedV21Route> = {
+    overview: { page: 'overview' },
+    trading: { page: 'trading' },
+    laboratory: { page: 'laboratory' },
+    performance: { page: 'performance' },
+    settings: { page: 'settings', tab: 'account' },
+    // Backward-compatible legacy 14-workspace deep links (V1.9 / V2.0)
+    terminal: { page: 'trading', tab: 'positions' },
+    positions: { page: 'trading', tab: 'positions' },
+    journal: { page: 'trading', tab: 'history' },
+    agents: { page: 'laboratory', tab: 'team' },
+    memory: { page: 'laboratory', tab: 'knowledge' },
+    lab: { page: 'laboratory', tab: 'research' },
+    backtests: { page: 'performance', tab: 'historical_simulation' },
+    strategies: { page: 'laboratory', tab: 'experiments' },
+    datasets: { page: 'laboratory', tab: 'data' },
+    risk: { page: 'settings', tab: 'risk' },
+    health: { page: 'settings', tab: 'health' },
+    audit: { page: 'settings', tab: 'diagnostics', openAdvanced: true },
+};
+
+export function resolveV21RouteFromHash(rawHash: string): ResolvedV21Route {
+    const cleaned = rawHash.replace(/^#/, '').trim();
+    if (!cleaned) return { page: 'overview' };
+    const [rawKey, query] = cleaned.split('?');
+    const key = rawKey.toLowerCase();
+    const mapped = LEGACY_HASH_TO_V21[key] ?? { page: 'overview' as V21PageKey };
+    if (query) {
+        const params = new URLSearchParams(query);
+        const tab = params.get('tab') || params.get('bucket') || undefined;
+        if (tab) return { ...mapped, tab };
+    }
+    return mapped;
+}
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -235,6 +279,231 @@ export interface V19Bar {
     spread?: number;
     tick_volume?: number;
     volume?: number;
+    forming?: boolean;
+}
+
+export interface V21PlainStatus {
+    internal_code: string;
+    known: boolean;
+    label: string;
+    tone: 'success' | 'warning' | 'error' | 'info' | 'neutral';
+    what_happened: string;
+    affected_functionality: string;
+    operator_action: string;
+    technical_detail: string;
+}
+
+export interface V21SmallBalanceFeasibility {
+    trade_available: boolean;
+    code: string;
+    user_title: string;
+    user_message: string;
+    effective_capital_usd: number;
+    planned_risk_cash: number;
+    min_lot_risk_cash: number | null;
+    computed_volume_lots: number;
+    volume_min?: number;
+    stop_distance_price?: number;
+    rounded_up_prohibited: boolean;
+}
+
+export interface V21TraderWorkspacePayload {
+    primary_instrument: string;
+    experiment_7_removed_from_active_roadmap: boolean;
+    historical_eurusd_archives_preserved: boolean;
+    plain_status: {
+        operating_mode: V21PlainStatus;
+        system_badge: V21PlainStatus;
+        strategy_eligibility: V21PlainStatus;
+        active_warnings: V21PlainStatus[];
+    };
+    controls: {
+        schema_version: string;
+        emergency_stop_active: boolean;
+        power_ai: {
+            powered_on: boolean;
+            state: string;
+            operating_mode: string;
+            started_at_utc: string | null;
+            stopped_at_utc: string | null;
+            engine_a_alive: boolean;
+            engine_b_alive: boolean;
+            open_positions_count: number;
+            persistent_dashboard_protected: boolean;
+            open_position_disclosure: string | null;
+            plain_status: V21PlainStatus;
+        };
+        data_gathering: {
+            state: 'OFF' | 'STARTING' | 'COLLECTING' | 'WAITING_FOR_MARKET' | 'PAUSED' | 'DATA_QUALITY_ISSUE' | 'DISCONNECTED';
+            instrument: string;
+            mode: string;
+            dataset_acquisition_authorized: boolean;
+            quarantined_observations_locked: number;
+            sealed_holdout_locked: boolean;
+            holdout_cutoff_utc: string;
+            started_at_utc: string | null;
+            paused_at_utc: string | null;
+            last_sync_utc: string | null;
+            reason: string | null;
+            plain_status: V21PlainStatus;
+        };
+        ai_research: {
+            state: string;
+            session_id: string | null;
+            objective: string | null;
+            preset: string;
+            target_duration_minutes: number;
+            target_duration_seconds: number;
+            elapsed_seconds: number;
+            remaining_seconds: number | null;
+            provider: string;
+            historical_period: string;
+            strategy_scope: string;
+            permitted_evidence: string;
+            started_at_utc: string | null;
+            paused_at_utc: string | null;
+            deadline_utc: string | null;
+            completed_evaluations: number;
+            planned_evaluations: number;
+            latest_discovery: string | null;
+            current_blocker: string | null;
+            scientific_thresholds_preserved: boolean;
+            presets: Record<string, number>;
+            history: Array<{
+                session_id: string | null;
+                objective: string | null;
+                preset: string;
+                target_duration_minutes: number;
+                provider: string;
+                status: string;
+                completed_evaluations: number;
+                ended_at_utc: string;
+            }>;
+            plain_status: V21PlainStatus;
+        };
+        auto_trading: {
+            available: boolean;
+            active: boolean;
+            status_label: string;
+            headline: string;
+            primary_reason: string;
+            qualified_strategy: string | null;
+            account_verified: boolean;
+            account_trade_mode: string;
+            allocated_capital_usd: number;
+            risk_limit_pct: number;
+            session_duration_max_seconds: number;
+            max_entries_default: number;
+            active_grants_count: number;
+            execution_permission_state: string;
+            pending_requirements: string[];
+            browser_toggle_bypass_impossible: boolean;
+            requires_explicit_session_review: boolean;
+        };
+    };
+    account_management: {
+        schema_version: string;
+        password_storage_prohibited: boolean;
+        real_account_execution_prohibited: boolean;
+        cent_account_execution_supported: boolean;
+        current_account_fingerprint_short: string | null;
+        verification_state: string;
+        allocated_strategy_budget_usd: number;
+        risk_per_trade_pct: number;
+        fresh_broker_verification_required: boolean;
+        fresh_clock_policy_verification_required: boolean;
+        fresh_risk_allocation_review_required: boolean;
+        fresh_authorization_required: boolean;
+        small_balance_feasibility: V21SmallBalanceFeasibility;
+        balance_tier_examples: Array<V21SmallBalanceFeasibility & { balance_usd: number }>;
+        previous_accounts: Array<{
+            account_fingerprint_short: string;
+            masked_login: string;
+            broker_server: string;
+            trade_mode: string;
+            currency: string;
+            last_balance: number | null;
+            allocated_strategy_budget_usd: number | null;
+            verification_state: string;
+            first_seen_utc: string | null;
+            last_seen_utc: string | null;
+            is_current: boolean;
+        }>;
+        recent_switches: Array<Record<string, unknown>>;
+        journal_separation: {
+            active_account_fingerprint_short: string | null;
+            active_account_count: number;
+            active_account_realized_pnl_usd: number;
+            other_accounts_count: number;
+            other_accounts_realized_pnl_usd: number;
+            unattributed_legacy_count: number;
+            unattributed_legacy_realized_pnl_usd: number;
+            unattributed_legacy_note: string;
+        };
+        data_separation_policy: {
+            global_research_knowledge: string[];
+            account_specific_evidence: string[];
+            account_specific_configuration: string[];
+        };
+        how_to_switch_accounts_steps: string[];
+    };
+    experiment_roadmap: Array<{
+        experiment: number;
+        name: string;
+        objective: string;
+        instrument: string;
+        status: 'COMPLETED' | 'NOT_READY' | 'PENDING' | 'IN_PROGRESS';
+        summary: string;
+    }>;
+    genesis_iii_reconciliation: {
+        non_destructive: boolean;
+        cumulative_trial_denominator_binding: number;
+        cumulative_trial_denominator_inclusive: number;
+        op08_t04_dual_finding: {
+            trial_id: string;
+            statistical_classification: string;
+            validation_trades: number;
+            required_validation_trades: number;
+            drawdown_halt_reached: boolean;
+            validation_max_drawdown_pct: number;
+            drawdown_halt_threshold_pct: number;
+            note: string;
+        };
+        op08_t01_stress_period_comparison: {
+            trial_id: string;
+            instrument: string;
+            timeframe: string;
+            common_window_bars: number;
+            common_window_end_utc: string;
+            rows: Array<{
+                multiplier: string;
+                full_policy_bars: number;
+                full_policy_net_usd: number;
+                common_window_net_usd: number;
+                full_policy_dd_pct: number;
+                common_window_dd_pct: number;
+            }>;
+        };
+        confirmation_duration_estimate_scope: {
+            estimated_days: number;
+            applies_strictly_to: string;
+            applies_to_xauusd: boolean;
+        };
+        soak_vs_clock_separation: {
+            soak_gate_id: string;
+            soak_status: string;
+            clock_gate_id: string;
+            clock_status: string;
+        };
+        ipc_verification_separation: {
+            archived_live_proof: string;
+            current_boot_id_handshake_verified: boolean;
+        };
+        historical_unresolved_nvidia_tokens_preserved: number;
+        live_five_agent_verification_complete: boolean;
+        offline_contract_tests_distinct_from_live_nvidia: boolean;
+        live_mt5_sampling_distinct_from_isolated_engine_a: boolean;
+    };
 }
 
 export interface V19Position {
@@ -1073,6 +1342,7 @@ export interface V19StatusPayload {
         live_demo_order_submitted: boolean;
         authorization_required: boolean;
     };
+    v21_trader_workspace?: V21TraderWorkspacePayload;
     db_sessions?: Array<Record<string, unknown>>;
 }
 
@@ -1120,7 +1390,7 @@ export function formatPercent(val: string | number | null | undefined, digits = 
  * - Reduces polling frequency when browser tab is hidden (4s active -> 20s hidden)
  *   without affecting headless Engine A or Engine B backend processes.
  */
-export function useV19LiveStatus(pollMs = 4500) {
+export function useV19LiveStatus(pollMs = 6000) {
     const [status, setStatus] = useState<V19StatusPayload | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
@@ -1129,23 +1399,28 @@ export function useV19LiveStatus(pollMs = 4500) {
     const inFlightRef = useRef(false);
     const abortRef = useRef<AbortController | null>(null);
 
-    const refresh = useCallback(async () => {
-        if (inFlightRef.current) return;
+    const refresh = useCallback(async (forceFresh = false) => {
+        if (inFlightRef.current && !forceFresh) return;
         inFlightRef.current = true;
         abortRef.current?.abort();
         const ctrl = new AbortController();
         abortRef.current = ctrl;
         const t0 = performance.now();
         try {
-            const res = await fetch('/api/v18/status', {
+            const url = forceFresh ? '/api/v18/status?fresh=1' : '/api/v18/status';
+            const res = await fetch(url, {
                 headers: { Accept: 'application/json' },
                 cache: 'no-store',
                 signal: ctrl.signal,
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const body = (await res.json()) as V19StatusPayload;
-            setStatus(body);
-            setError(null);
+            if (body && body.ok !== false && body.account && body.clock_integrity) {
+                setStatus(body);
+                setError(null);
+            } else {
+                setError(body?.error ?? 'Laboratory status snapshot temporarily unavailable.');
+            }
             setLastFetchedUtc(new Date().toISOString());
             setLatencyMs(Math.round(performance.now() - t0));
         } catch (err) {
@@ -1159,22 +1434,29 @@ export function useV19LiveStatus(pollMs = 4500) {
     }, []);
 
     useEffect(() => {
-        void refresh();
+        void refresh(false);
         let timerId: number | null = null;
 
         const schedule = () => {
             if (timerId !== null) window.clearTimeout(timerId);
-            const interval = document.hidden ? Math.max(pollMs * 4, 20000) : pollMs;
+            if (document.hidden) return; // Zero idle polling when browser tab is hidden
             timerId = window.setTimeout(async () => {
-                await refresh();
+                if (!document.hidden) {
+                    await refresh(false);
+                }
                 schedule();
-            }, interval);
+            }, pollMs);
         };
 
         schedule();
         const onVis = () => {
-            if (!document.hidden) void refresh();
-            schedule();
+            if (!document.hidden) {
+                void refresh(false);
+                schedule();
+            } else if (timerId !== null) {
+                window.clearTimeout(timerId);
+                timerId = null;
+            }
         };
         document.addEventListener('visibilitychange', onVis);
 

@@ -1,109 +1,65 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-    IconActivity,
     IconBell,
-    IconBook,
-    IconBrain,
     IconCandles,
-    IconChevronDown,
-    IconChevronRight,
-    IconCompass,
     IconDashboard,
-    IconDatabase,
-    IconFileText,
     IconFlask,
-    IconHelp,
-    IconLayers,
     IconLineChart,
     IconMenu,
     IconMoon,
     IconOctagonStop,
     IconPanelCollapse,
     IconPanelExpand,
-    IconSearch,
     IconSettings,
-    IconShield,
     IconSun,
-    IconUsers,
     IconX,
 } from './icons';
-import { ConfirmDialog, GlossaryDrawer, StatusBadge, badgeToneFromSystemStatus } from './primitives';
-import type { DashboardProps, ThemeMode, V19StatusPayload, WorkspaceKey } from './types';
+import { StatusBadge } from './primitives';
+import type {
+    DashboardProps,
+    ThemeMode,
+    UiComplexityMode,
+    V19StatusPayload,
+    V21PageKey,
+} from './types';
 
-export interface NavItemDef {
-    key: WorkspaceKey;
+export interface PrimaryNavItem {
+    key: V21PageKey;
     label: string;
-    shortLabel?: string;
-    group: 'WORKSPACE' | 'RESEARCH & INTELLIGENCE' | 'SYSTEM & GOVERNANCE';
-    icon: React.ReactNode;
-    keywords: string;
-}
-
-export const NAV_GROUPS: Array<{
-    id: 'WORKSPACE' | 'RESEARCH & INTELLIGENCE' | 'SYSTEM & GOVERNANCE';
-    label: string;
-    items: NavItemDef[];
-}> = [
-    {
-        id: 'WORKSPACE',
-        label: 'Workspace',
-        items: [
-            { key: 'overview', label: 'Overview', group: 'WORKSPACE', icon: <IconDashboard size={17} />, keywords: 'home command center summary status' },
-            { key: 'terminal', label: 'Trading Terminal', group: 'WORKSPACE', icon: <IconCandles size={17} />, keywords: 'mt5 chart xauusd quotes session shadow demo' },
-            { key: 'positions', label: 'Positions & Orders', group: 'WORKSPACE', icon: <IconLayers size={17} />, keywords: 'open trades pending deals manual takeover' },
-            { key: 'journal', label: 'Trade Journal', group: 'WORKSPACE', icon: <IconBook size={17} />, keywords: 'performance buckets review entries' },
-        ],
-    },
-    {
-        id: 'RESEARCH & INTELLIGENCE',
-        label: 'Research & Intelligence',
-        items: [
-            { key: 'agents', label: 'AI Research Team', group: 'RESEARCH & INTELLIGENCE', icon: <IconUsers size={17} />, keywords: 'five agents market analyst coordinator workflow' },
-            { key: 'memory', label: 'Research Memory', group: 'RESEARCH & INTELLIGENCE', icon: <IconBrain size={17} />, keywords: 'adaptive learning findings hypotheses mistakes' },
-            { key: 'lab', label: 'Experimentation Lab', group: 'RESEARCH & INTELLIGENCE', icon: <IconFlask size={17} />, keywords: 'wizard background worker queue nvidia budget' },
-            { key: 'backtests', label: 'Historical Backtesting', group: 'RESEARCH & INTELLIGENCE', icon: <IconLineChart size={17} />, keywords: 'equity curve drawdown compare runs' },
-            { key: 'strategies', label: 'Strategy Registry', group: 'RESEARCH & INTELLIGENCE', icon: <IconCompass size={17} />, keywords: 'templates versions lifecycle lineage' },
-            { key: 'datasets', label: 'Market Data Library', group: 'RESEARCH & INTELLIGENCE', icon: <IconDatabase size={17} />, keywords: 'parquet xauusd eurusd acquisition coverage' },
-        ],
-    },
-    {
-        id: 'SYSTEM & GOVERNANCE',
-        label: 'System & Governance',
-        items: [
-            { key: 'risk', label: 'Risk & Safety', group: 'SYSTEM & GOVERNANCE', icon: <IconShield size={17} />, keywords: 'clock gates limits sizing preview emergency' },
-            { key: 'health', label: 'System Health', group: 'SYSTEM & GOVERNANCE', icon: <IconActivity size={17} />, keywords: 'mariadb python mt5 bridge engine a b' },
-            { key: 'audit', label: 'Audit Logs', group: 'SYSTEM & GOVERNANCE', icon: <IconFileText size={17} />, keywords: 'events history security trail' },
-            { key: 'settings', label: 'Settings', group: 'SYSTEM & GOVERNANCE', icon: <IconSettings size={17} />, keywords: 'theme preferences governance storage about' },
-        ],
-    },
-];
-
-export const ALL_NAV_ITEMS: NavItemDef[] = NAV_GROUPS.flatMap((g) => g.items);
-
-interface SearchResultItem {
-    id: string;
-    category: 'Page' | 'Strategy' | 'Experiment' | 'Finding' | 'Trade' | 'Dataset' | 'Audit';
-    title: string;
     subtitle: string;
-    target: WorkspaceKey;
+    icon: React.ReactNode;
 }
+
+export const PRIMARY_NAV_ITEMS: PrimaryNavItem[] = [
+    { key: 'overview', label: 'Overview', subtitle: 'Daily operating dashboard', icon: <IconDashboard size={18} /> },
+    { key: 'trading', label: 'Trading', subtitle: 'Gold chart & positions', icon: <IconCandles size={18} /> },
+    { key: 'laboratory', label: 'AI Laboratory', subtitle: 'Research, data & learning', icon: <IconFlask size={18} /> },
+    { key: 'performance', label: 'Performance', subtitle: 'Results & statistics', icon: <IconLineChart size={18} /> },
+    { key: 'settings', label: 'Settings', subtitle: 'Account, risk & setup', icon: <IconSettings size={18} /> },
+];
 
 export function AppShell({
     activePage,
     onNavigate,
     theme,
     onToggleTheme,
+    uiMode,
+    onToggleUiMode,
     v19,
+    statusError,
     props,
     onEmergencyStop,
     emergencyBusy,
     children,
 }: {
-    activePage: WorkspaceKey;
-    onNavigate: (page: WorkspaceKey) => void;
+    activePage: V21PageKey;
+    onNavigate: (page: V21PageKey, tab?: string) => void;
     theme: ThemeMode;
     onToggleTheme: () => void;
+    uiMode: UiComplexityMode;
+    onToggleUiMode: () => void;
     v19: V19StatusPayload | null;
+    statusError: string | null;
     props: DashboardProps;
     onEmergencyStop: () => Promise<void>;
     emergencyBusy: boolean;
@@ -116,17 +72,10 @@ export function AppShell({
             return false;
         }
     });
-    const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
-        WORKSPACE: true,
-        'RESEARCH & INTELLIGENCE': true,
-        'SYSTEM & GOVERNANCE': true,
-    });
     const [mobileNavOpen, setMobileNavOpen] = useState(false);
-    const [searchOpen, setSearchOpen] = useState(false);
-    const [searchQuery, setSearchQuery] = useState('');
     const [notifOpen, setNotifOpen] = useState(false);
-    const [glossaryOpen, setGlossaryOpen] = useState(false);
     const [estopConfirmOpen, setEstopConfirmOpen] = useState(false);
+    const estopTriggerRef = useRef<HTMLButtonElement | null>(null);
 
     const toggleCollapse = () => {
         setCollapsed((prev) => {
@@ -142,170 +91,88 @@ export function AppShell({
 
     useEffect(() => {
         const onKeyDown = (e: KeyboardEvent) => {
-            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-                e.preventDefault();
-                setSearchOpen((prev) => !prev);
-            }
             if (e.key === 'Escape') {
-                setSearchOpen(false);
                 setNotifOpen(false);
                 setMobileNavOpen(false);
+                if (estopConfirmOpen) {
+                    setEstopConfirmOpen(false);
+                    estopTriggerRef.current?.focus();
+                }
             }
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
-    }, []);
+    }, [estopConfirmOpen]);
 
-    const activeMeta = ALL_NAV_ITEMS.find((n) => n.key === activePage) ?? ALL_NAV_ITEMS[0];
+    const v21 = v19?.v21_trader_workspace;
+    const acct = v19?.account;
+    const mt5Connected = Boolean(acct?.connected);
+    const tradeMode = acct?.trade_mode ?? 'DISCONNECTED';
+    const isReal = tradeMode === 'REAL';
+    const isDemo = tradeMode === 'DEMO';
+    const emergencyActive = Boolean(v21?.controls?.emergency_stop_active);
+    const openPositions = useMemo(
+        () => (v19?.positions ?? []).filter((p) => p.management_status !== 'CLOSED'),
+        [v19?.positions]
+    );
+    const pendingOrdersCount = v19?.mql5_bridge?.pending_orders_count ?? 0;
+    const activeGrantsCount = v19?.grants?.active_count ?? 0;
+    const unresolvedCount = v19?.mql5_bridge?.uncertain_quarantine_active ? 1 : 0;
 
-    // Global search across all 7 allowed categories (strictly excludes credentials & holdout internals!)
-    const searchResults = useMemo<SearchResultItem[]>(() => {
-        const q = searchQuery.trim().toLowerCase();
-        const out: SearchResultItem[] = [];
+    const plainState = emergencyActive
+        ? 'Emergency Stop active'
+        : v21?.plain_status?.operating_mode?.label
+        ?? (mt5Connected ? 'Observing market' : 'Research standby');
 
-        for (const nav of ALL_NAV_ITEMS) {
-            if (!q || nav.label.toLowerCase().includes(q) || nav.keywords.includes(q)) {
-                out.push({
-                    id: `page-${nav.key}`,
-                    category: 'Page',
-                    title: nav.label,
-                    subtitle: nav.group,
-                    target: nav.key,
-                });
-            }
-        }
-        if (q.length >= 2) {
-            for (const s of props.strategies) {
-                if (s.name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q)) {
-                    out.push({
-                        id: `strat-${s.uuid}`,
-                        category: 'Strategy',
-                        title: `${s.name} v${s.version}`,
-                        subtitle: s.lifecycle_label ?? 'Registered Research Template',
-                        target: 'strategies',
-                    });
-                }
-            }
-            for (const ex of props.experiments) {
-                if (ex.name.toLowerCase().includes(q) || (ex.dataset?.symbol || '').toLowerCase().includes(q)) {
-                    out.push({
-                        id: `exp-${ex.uuid}`,
-                        category: 'Experiment',
-                        title: ex.name,
-                        subtitle: `${ex.status} · ${ex.dataset?.symbol ?? ''} ${ex.dataset?.timeframe ?? ''}`,
-                        target: 'lab',
-                    });
-                }
-            }
-            for (const m of props.researchMemory) {
-                // Never surface holdout-derived private records in global search
-                if (m.is_holdout_result || m.derived_from_holdout) continue;
-                const summary = m.summary || '';
-                if (summary.toLowerCase().includes(q) || (m.agent || '').toLowerCase().includes(q)) {
-                    out.push({
-                        id: `mem-${m.entry_id || summary.slice(0, 12)}`,
-                        category: 'Finding',
-                        title: summary.slice(0, 78) + (summary.length > 78 ? '…' : ''),
-                        subtitle: `${m.agent || 'Agent'} · ${m.category || 'memory'}`,
-                        target: 'memory',
-                    });
-                }
-            }
-            for (const tr of v19?.trade_journal.entries ?? []) {
-                if (tr.symbol.toLowerCase().includes(q) || tr.journal_id.toLowerCase().includes(q)) {
-                    out.push({
-                        id: `tr-${tr.journal_id}`,
-                        category: 'Trade',
-                        title: `${tr.symbol} ${tr.before_entry.intended_direction} (${tr.journal_id})`,
-                        subtitle: `${tr.record_class} · ${tr.status}`,
-                        target: 'journal',
-                    });
-                }
-            }
-            for (const ds of props.datasets) {
-                if (ds.symbol.toLowerCase().includes(q) || ds.timeframe.toLowerCase().includes(q)) {
-                    out.push({
-                        id: `ds-${ds.uuid}`,
-                        category: 'Dataset',
-                        title: `${ds.symbol} ${ds.timeframe}`,
-                        subtitle: `${ds.bar_count.toLocaleString()} bars · ${ds.status}`,
-                        target: 'datasets',
-                    });
-                }
-            }
-            for (const ev of props.auditEvents.slice(0, 80)) {
-                if (ev.event_type.toLowerCase().includes(q)) {
-                    out.push({
-                        id: `aud-${ev.uuid}`,
-                        category: 'Audit',
-                        title: ev.event_type,
-                        subtitle: `${ev.severity} · ${ev.occurred_at?.slice(0, 19) ?? ''}`,
-                        target: 'audit',
-                    });
-                }
-            }
-        }
-        return out.slice(0, 24);
-    }, [searchQuery, props.strategies, props.experiments, props.researchMemory, props.datasets, props.auditEvents, v19]);
-
-    // Real backend-derived notifications (never fabricated!)
     const notifications = useMemo(() => {
-        const list: Array<{ id: string; tone: 'warning' | 'error' | 'info' | 'success'; title: string; body: string; target: WorkspaceKey }> = [];
-        if (v19 && !v19.clock_integrity.gate_passed) {
+        const list: Array<{
+            id: string;
+            tone: 'success' | 'warning' | 'error' | 'info' | 'neutral';
+            title: string;
+            what: string;
+            action: string;
+            targetPage: V21PageKey;
+            targetTab?: string;
+        }> = [];
+        for (const w of v21?.plain_status?.active_warnings ?? []) {
             list.push({
-                id: 'clock-quarantine',
+                id: w.internal_code,
+                tone: w.tone,
+                title: w.label,
+                what: w.what_happened,
+                action: w.operator_action,
+                targetPage: w.internal_code.includes('STRATEGY') ? 'laboratory' : 'settings',
+                targetTab: w.internal_code.includes('STRATEGY') ? 'experiments' : 'health',
+            });
+        }
+        if (statusError) {
+            list.unshift({
+                id: 'api-offline',
                 tone: 'warning',
-                title: 'Clock & Feed Quarantine Active',
-                body: `${v19.clock_integrity.blockers.length} open clock blocker(s). Native demo execution remains safely disabled.`,
-                target: 'risk',
+                title: 'Local status update delayed',
+                what: statusError,
+                action: 'Verify the local laboratory server is running on 127.0.0.1:8000.',
+                targetPage: 'settings',
+                targetTab: 'health',
             });
         }
-        if (v19?.mql5_bridge.heartbeat_present && v19.mql5_bridge.heartbeat_fresh) {
+        if (list.length === 0) {
             list.push({
-                id: 'ea-connected',
-                tone: 'success',
-                title: `MT5 EA Bridge Connected (${v19.account.trade_mode})`,
-                body: `${v19.account.broker_server ?? 'MT5'} · ${v19.account.masked_login ?? '****'} · Heartbeat #${v19.mql5_bridge.heartbeat_seq ?? 0}`,
-                target: 'terminal',
-            });
-        } else {
-            list.push({
-                id: 'ea-disconnected',
+                id: 'all-clear',
                 tone: 'info',
-                title: 'EA Bridge Heartbeat Waiting',
-                body: 'Attach ConfluenceAI_ExecutionBridge V1.8.2 inside MT5 with InpExecutionEnabled=false.',
-                target: 'terminal',
+                title: 'All safety guards active',
+                what: 'CONFLUENCE AI is operating safely in non-executing mode.',
+                action: 'No immediate operator action required.',
+                targetPage: 'overview',
             });
         }
-        for (const iv of (v19?.manual_interventions ?? []).slice(-3)) {
-            list.push({
-                id: iv.event_id,
-                tone: 'warning',
-                title: `Human Intervention: ${iv.intervention_type}`,
-                body: iv.operator_alert,
-                target: 'positions',
-            });
-        }
-        if ((props.labState.worker.budget?.unresolved_requests_count ?? 0) > 0) {
-            list.push({
-                id: 'unresolved-api',
-                tone: 'info',
-                title: 'Preserved Unresolved API Reservation',
-                body: `${props.labState.worker.budget?.unresolved_requests_count ?? 0} historical unresolved request(s) preserved in shared budget ledger.`,
-                target: 'lab',
-            });
-        }
-        return list;
-    }, [v19, props.labState.worker.budget?.unresolved_requests_count]);
+        return list.slice(0, 6);
+    }, [v21?.plain_status?.active_warnings, statusError]);
 
-    const mt5Connected = Boolean(v19?.account.connected);
-    const tradeMode = v19?.account.trade_mode ?? 'DISCONNECTED';
-    const operatingMode = v19?.operating_mode ?? 'HISTORICAL_RESEARCH';
-    const statusBadge = v19?.status_badge ?? 'DISCONNECTED';
+    const activeNav = PRIMARY_NAV_ITEMS.find((i) => i.key === activePage) ?? PRIMARY_NAV_ITEMS[0];
 
-    const renderNavContent = (isMobile = false) => (
+    const renderSidebarBody = (isMobile = false) => (
         <div className="flex h-full flex-col">
-            {/* Brand header following Dorillo Portfolio BRAND_GUIDELINES.md */}
             <div
                 className={`flex items-center border-b px-3.5 ${collapsed && !isMobile ? 'justify-center py-4' : 'justify-between py-4'}`}
                 style={{ borderColor: 'var(--border-subtle)' }}
@@ -317,7 +184,7 @@ export function AppShell({
                         setMobileNavOpen(false);
                     }}
                     className="flex items-center gap-2.5 text-left cursor-pointer"
-                    aria-label="CONFLUENCE AI — Overview"
+                    aria-label="CONFLUENCE AI Home"
                 >
                     <img src="/brand/brand-mark.svg" alt="" width={34} height={34} className="brand-mark-light shrink-0" />
                     <img src="/brand/brand-mark-dark.svg" alt="" width={34} height={34} className="brand-mark-dark shrink-0" />
@@ -336,7 +203,7 @@ export function AppShell({
                     <button
                         type="button"
                         onClick={() => setMobileNavOpen(false)}
-                        aria-label="Close navigation menu"
+                        aria-label="Close navigation drawer"
                         className="cf-btn cf-btn-ghost p-1.5 min-h-0"
                     >
                         <IconX size={18} />
@@ -344,78 +211,66 @@ export function AppShell({
                 )}
             </div>
 
-            {/* Grouped Navigation */}
-            <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-4" aria-label="Main workspace navigation">
-                {NAV_GROUPS.map((group) => {
-                    const isOpen = openGroups[group.id] !== false;
-                    return (
-                        <div key={group.id}>
-                            {(!collapsed || isMobile) ? (
+            <nav className="flex-1 overflow-y-auto px-2.5 py-4" aria-label="Primary navigation">
+                <ul className="space-y-1">
+                    {PRIMARY_NAV_ITEMS.map((item) => {
+                        const isActive = item.key === activePage;
+                        return (
+                            <li key={item.key}>
                                 <button
                                     type="button"
-                                    onClick={() => setOpenGroups((g) => ({ ...g, [group.id]: !isOpen }))}
-                                    className="mb-1.5 flex w-full items-center justify-between px-2 text-[11px] font-bold uppercase tracking-wider cursor-pointer"
-                                    style={{ color: 'var(--text-muted)' }}
-                                    aria-expanded={isOpen}
+                                    onClick={() => {
+                                        onNavigate(item.key);
+                                        setMobileNavOpen(false);
+                                    }}
+                                    title={collapsed && !isMobile ? `${item.label} — ${item.subtitle}` : undefined}
+                                    aria-current={isActive ? 'page' : undefined}
+                                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm transition cursor-pointer ${
+                                        collapsed && !isMobile ? 'justify-center px-2' : ''
+                                    }`}
+                                    style={{
+                                        backgroundColor: isActive ? 'var(--accent-soft)' : 'transparent',
+                                        color: isActive ? 'var(--accent)' : 'var(--text-secondary)',
+                                        fontWeight: isActive ? 700 : 500,
+                                    }}
                                 >
-                                    <span>{group.label}</span>
-                                    {isOpen ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+                                    <span style={{ color: isActive ? 'var(--accent)' : 'var(--text-muted)' }}>
+                                        {item.icon}
+                                    </span>
+                                    {(!collapsed || isMobile) && (
+                                        <span className="min-w-0 flex-1 text-left">
+                                            <span className="block truncate leading-tight">{item.label}</span>
+                                        </span>
+                                    )}
                                 </button>
-                            ) : (
-                                <div className="my-2 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
-                            )}
-
-                            {(isOpen || (collapsed && !isMobile)) && (
-                                <ul className="space-y-0.5">
-                                    {group.items.map((item) => {
-                                        const isActive = item.key === activePage;
-                                        return (
-                                            <li key={item.key}>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        onNavigate(item.key);
-                                                        setMobileNavOpen(false);
-                                                    }}
-                                                    title={collapsed && !isMobile ? `${item.label} (${group.label})` : undefined}
-                                                    aria-current={isActive ? 'page' : undefined}
-                                                    className={`group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition cursor-pointer ${
-                                                        collapsed && !isMobile ? 'justify-center px-2' : ''
-                                                    }`}
-                                                    style={{
-                                                        backgroundColor: isActive ? 'var(--accent-soft)' : 'transparent',
-                                                        color: isActive ? 'var(--accent)' : 'var(--text-secondary)',
-                                                        fontWeight: isActive ? 700 : 500,
-                                                    }}
-                                                >
-                                                    <span style={{ color: isActive ? 'var(--accent)' : 'var(--text-muted)' }}>
-                                                        {item.icon}
-                                                    </span>
-                                                    {(!collapsed || isMobile) && <span className="truncate">{item.label}</span>}
-                                                </button>
-                                            </li>
-                                        );
-                                    })}
-                                </ul>
-                            )}
-                        </div>
-                    );
-                })}
+                            </li>
+                        );
+                    })}
+                </ul>
             </nav>
 
-            {/* Sidebar Footer: Collapse toggle & safety banner */}
-            <div className="border-t p-3 space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="border-t p-3 space-y-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
                 {(!collapsed || isMobile) && (
                     <div
-                        className="rounded-lg border px-2.5 py-2 text-[11px] leading-snug"
+                        className="rounded-xl border px-3 py-2 text-[11px] leading-snug"
                         style={{
-                            background: 'var(--error-bg)',
-                            borderColor: 'var(--error-border)',
-                            color: 'var(--error)',
+                            background: 'var(--bg-surface-2)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
                         }}
                     >
-                        <div className="font-bold">Real Orders Permanently Prohibited</div>
-                        <div className="mt-0.5 opacity-90">Local-first research &amp; gated demo only.</div>
+                        <div className="flex items-center justify-between gap-2 font-bold" style={{ color: 'var(--text-primary)' }}>
+                            <span>Demo-Only Mode</span>
+                            <span
+                                className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                                style={{ background: 'color-mix(in srgb, var(--accent-gold) 25%, transparent)', color: 'var(--accent-gold-ink)' }}
+                            >
+                                XAUUSD
+                            </span>
+                        </div>
+                        <p className="mt-1 m-0" style={{ color: 'var(--text-muted)' }}>
+                            Real-money trading is permanently disabled. Local workstation only.
+                        </p>
                     </div>
                 )}
                 {!isMobile && (
@@ -427,7 +282,7 @@ export function AppShell({
                         title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
                     >
                         {collapsed ? <IconPanelExpand size={16} /> : <IconPanelCollapse size={16} />}
-                        {!collapsed && <span>Collapse sidebar</span>}
+                        {!collapsed && <span>Collapse</span>}
                     </button>
                 )}
             </div>
@@ -440,36 +295,36 @@ export function AppShell({
                 href="#workspace-main"
                 className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 cf-btn cf-btn-primary"
             >
-                Skip to main workspace
+                Skip to main content
             </a>
 
-            {/* Desktop Persistent Collapsible Sidebar */}
+            {/* Desktop Collapsible Sidebar (5 destinations) */}
             <aside
                 className={`hidden lg:flex lg:flex-col shrink-0 sticky top-0 h-screen border-r transition-[width] duration-200 ${
-                    collapsed ? 'w-[72px]' : 'w-[258px]'
+                    collapsed ? 'w-[72px]' : 'w-[228px]'
                 }`}
                 style={{
                     background: 'var(--bg-surface)',
                     borderColor: 'var(--border-subtle)',
                 }}
             >
-                {renderNavContent(false)}
+                {renderSidebarBody(false)}
             </aside>
 
-            {/* Mobile Slide-Over Navigation Drawer */}
+            {/* Mobile Drawer */}
             {mobileNavOpen && (
                 <div
                     className="fixed inset-0 z-50 flex lg:hidden"
                     style={{ background: 'rgba(14, 24, 19, 0.5)', backdropFilter: 'blur(2px)' }}
                     role="dialog"
                     aria-modal="true"
-                    aria-label="Mobile navigation drawer"
+                    aria-label="Mobile navigation"
                 >
                     <div
-                        className="h-full w-[280px] max-w-[85vw] border-r"
+                        className="h-full w-[264px] max-w-[85vw] border-r"
                         style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
                     >
-                        {renderNavContent(true)}
+                        {renderSidebarBody(true)}
                     </div>
                     <button
                         type="button"
@@ -480,17 +335,18 @@ export function AppShell({
                 </div>
             )}
 
-            {/* Main Right Column: Top Bar + Workspace Canvas */}
+            {/* Right Main Column */}
             <div className="flex min-w-0 flex-1 flex-col">
+                {/* Streamlined Global Header — Clean & Usable at 1366x768 */}
                 <header
                     className="sticky top-0 z-30 border-b backdrop-blur-sm"
                     style={{
-                        backgroundColor: 'color-mix(in srgb, var(--bg-app) 92%, transparent)',
+                        backgroundColor: 'color-mix(in srgb, var(--bg-app) 94%, transparent)',
                         borderColor: 'var(--border-subtle)',
                     }}
                 >
-                    <div className="flex items-center justify-between gap-2 px-3 py-2.5 sm:px-6">
-                        {/* Left: Mobile menu button + Breadcrumb */}
+                    <div className="flex items-center justify-between gap-2 px-3 py-2.5 sm:px-5">
+                        {/* Left: Mobile Menu + Page Identity + Gold Instrument + MT5 & Account */}
                         <div className="flex items-center gap-2 min-w-0">
                             <button
                                 type="button"
@@ -500,60 +356,94 @@ export function AppShell({
                             >
                                 <IconMenu size={18} />
                             </button>
-                            <div className="min-w-0">
-                                <div className="flex items-center gap-1.5 text-xs whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
-                                    <span className="hidden sm:inline">{activeMeta.group}</span>
-                                    <span className="hidden sm:inline">/</span>
-                                    <span className="font-bold truncate" style={{ color: 'var(--text-primary)' }}>
-                                        {activeMeta.label}
-                                    </span>
-                                </div>
-                            </div>
+
+                            <span className="font-bold text-sm truncate" style={{ color: 'var(--text-primary)' }}>
+                                {activeNav.label}
+                            </span>
+
+                            <span
+                                className="hidden sm:inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-extrabold tracking-wide shrink-0"
+                                style={{
+                                    borderColor: 'color-mix(in srgb, var(--accent-gold) 65%, var(--border-subtle))',
+                                    background: 'color-mix(in srgb, var(--accent-gold) 18%, transparent)',
+                                    color: 'var(--text-primary)',
+                                }}
+                            >
+                                XAUUSD
+                            </span>
+
+                            <span
+                                className="hidden md:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold shrink-0"
+                                style={{
+                                    borderColor: mt5Connected ? 'var(--success-border)' : 'var(--border-subtle)',
+                                    background: mt5Connected ? 'var(--success-bg)' : 'var(--bg-surface-2)',
+                                    color: mt5Connected ? 'var(--success)' : 'var(--text-muted)',
+                                }}
+                            >
+                                <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ background: mt5Connected ? 'var(--success)' : 'var(--disabled-text)' }}
+                                />
+                                {mt5Connected ? 'MT5 Connected' : 'MT5 Offline'}
+                            </span>
+
+                            {acct?.masked_login && (
+                                <span
+                                    className="hidden xl:inline-flex items-center font-mono text-xs tabular-nums shrink-0"
+                                    style={{ color: 'var(--text-muted)' }}
+                                >
+                                    {acct.masked_login}
+                                </span>
+                            )}
+
+                            <span
+                                className="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-extrabold tracking-wide shrink-0"
+                                style={{
+                                    background: isReal ? 'var(--error-bg)' : 'var(--accent-soft)',
+                                    borderColor: isReal ? 'var(--error-border)' : 'var(--success-border)',
+                                    color: isReal ? 'var(--error)' : 'var(--accent)',
+                                }}
+                            >
+                                {isReal ? 'REAL — BLOCKED' : isDemo ? 'DEMO' : 'DEMO LAB'}
+                            </span>
+
+                            <span
+                                className="hidden lg:inline-flex items-center text-xs font-medium truncate max-w-[180px]"
+                                style={{ color: emergencyActive ? 'var(--error)' : 'var(--text-secondary)' }}
+                                title={plainState}
+                            >
+                                · {plainState}
+                            </span>
                         </div>
 
-                        {/* Center/Right: Global Search + Live Status Badges + Utility Controls + Emergency Stop */}
-                        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                        {/* Right: Mode Toggle + Notifications + Theme + Visually Distinct Emergency Stop */}
+                        <div className="flex items-center gap-1.5 shrink-0">
                             <button
                                 type="button"
-                                onClick={() => setSearchOpen(true)}
-                                className="cf-btn cf-btn-outline px-2 sm:px-2.5 py-1.5 min-h-0 text-xs"
-                                aria-label="Open global search (Ctrl+K)"
+                                onClick={onToggleUiMode}
+                                className="cf-btn cf-btn-outline px-2.5 py-1.5 min-h-0 text-[11px] font-bold hidden sm:inline-flex"
+                                aria-pressed={uiMode === 'advanced'}
+                                title="Switch between Simple Mode (default) and Advanced Mode (technical details)"
                             >
-                                <IconSearch size={14} />
-                                <span className="hidden lg:inline" style={{ color: 'var(--text-muted)' }}>
-                                    Search…
-                                </span>
-                                <kbd
-                                    className="hidden lg:inline rounded border px-1 py-0.5 font-mono text-[10px]"
-                                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-                                >
-                                    Ctrl K
-                                </kbd>
+                                {uiMode === 'advanced' ? 'Advanced' : 'Simple'}
                             </button>
 
-                            <div className="hidden xl:flex items-center gap-1.5">
-                                <StatusBadge label={operatingMode.replace(/_/g, ' ')} tone="info" compact />
-                                <StatusBadge
-                                    label={mt5Connected ? `MT5 ${tradeMode}` : 'MT5 Disconnected'}
-                                    tone={mt5Connected ? (tradeMode === 'REAL' ? 'error' : 'success') : 'neutral'}
-                                    compact
-                                />
-                                <StatusBadge label={statusBadge} tone={badgeToneFromSystemStatus(statusBadge)} compact />
-                            </div>
-
-                            {/* Notifications popover */}
                             <div className="relative">
                                 <button
                                     type="button"
                                     onClick={() => setNotifOpen((o) => !o)}
                                     aria-label="Notifications"
+                                    aria-expanded={notifOpen}
                                     className="cf-btn cf-btn-outline p-2 min-h-0 relative"
                                 >
                                     <IconBell size={15} />
                                     {notifications.length > 0 && (
                                         <span
                                             className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold"
-                                            style={{ background: 'var(--accent)', color: 'var(--text-inverse)' }}
+                                            style={{
+                                                background: emergencyActive ? 'var(--error)' : 'var(--accent)',
+                                                color: 'var(--text-inverse)',
+                                            }}
                                         >
                                             {notifications.length}
                                         </span>
@@ -565,13 +455,13 @@ export function AppShell({
                                         style={{ boxShadow: 'var(--shadow-elevated)' }}
                                     >
                                         <div className="mb-2 flex items-center justify-between">
-                                            <span className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                                                Live Laboratory Alerts
+                                            <span className="text-xs font-bold" style={{ color: 'var(--text-primary)' }}>
+                                                Attention &amp; Alerts
                                             </span>
                                             <button
                                                 type="button"
                                                 onClick={() => setNotifOpen(false)}
-                                                className="text-xs cursor-pointer"
+                                                className="text-xs font-semibold cursor-pointer"
                                                 style={{ color: 'var(--accent)' }}
                                             >
                                                 Close
@@ -583,7 +473,7 @@ export function AppShell({
                                                     key={n.id}
                                                     type="button"
                                                     onClick={() => {
-                                                        onNavigate(n.target);
+                                                        onNavigate(n.targetPage, n.targetTab);
                                                         setNotifOpen(false);
                                                     }}
                                                     className="cf-card-soft w-full p-2.5 text-left transition hover:border-[var(--accent)] cursor-pointer"
@@ -594,8 +484,11 @@ export function AppShell({
                                                         </span>
                                                         <StatusBadge label={n.tone} tone={n.tone} compact />
                                                     </div>
-                                                    <p className="mt-1 text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                                                        {n.body}
+                                                    <p className="mt-1 text-[11px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                                                        {n.what}
+                                                    </p>
+                                                    <p className="mt-1 text-[11px] font-medium" style={{ color: 'var(--accent)' }}>
+                                                        Next: {n.action}
                                                     </p>
                                                 </button>
                                             ))}
@@ -604,151 +497,144 @@ export function AppShell({
                                 )}
                             </div>
 
-                            {/* Operator Glossary */}
-                            <button
-                                type="button"
-                                onClick={() => setGlossaryOpen(true)}
-                                aria-label="Open operator concept glossary"
-                                title="Operator glossary"
-                                className="cf-btn cf-btn-outline p-2 min-h-0"
-                            >
-                                <IconHelp size={15} />
-                            </button>
-
-                            {/* Theme switcher */}
                             <button
                                 type="button"
                                 onClick={onToggleTheme}
-                                aria-label={theme === 'light' ? 'Switch to dark pine theme' : 'Switch to light editorial theme'}
+                                aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
                                 title={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
                                 className="cf-btn cf-btn-outline p-2 min-h-0"
                             >
                                 {theme === 'light' ? <IconMoon size={15} /> : <IconSun size={15} />}
                             </button>
 
-                            {/* Settings shortcut */}
                             <button
-                                type="button"
-                                onClick={() => onNavigate('settings')}
-                                aria-label="Open settings"
-                                title="Settings"
-                                className="cf-btn cf-btn-outline p-2 min-h-0 hidden sm:inline-flex"
-                            >
-                                <IconSettings size={15} />
-                            </button>
-
-                            {/* Always-discoverable Emergency Stop */}
-                            <button
+                                ref={estopTriggerRef}
                                 type="button"
                                 onClick={() => setEstopConfirmOpen(true)}
                                 disabled={emergencyBusy}
-                                className="cf-btn cf-btn-danger px-2.5 sm:px-3 py-1.5 min-h-0 text-xs font-bold whitespace-nowrap"
+                                className="cf-btn cf-btn-danger px-2.5 sm:px-3 py-1.5 min-h-0 text-xs font-extrabold whitespace-nowrap"
                                 aria-label="Emergency Stop"
                             >
                                 <IconOctagonStop size={14} />
-                                <span className="hidden sm:inline">Emergency Stop</span>
-                                <span className="sm:hidden">Stop</span>
+                                <span className="hidden sm:inline">{emergencyActive ? 'Emergency Active' : 'Emergency Stop'}</span>
+                                <span className="sm:hidden">E-Stop</span>
                             </button>
                         </div>
                     </div>
                 </header>
 
-                {/* Main Page Workspace */}
-                <main id="workspace-main" className="flex-1 px-4 py-6 sm:px-6 lg:px-8 max-w-[1680px] w-full mx-auto">
+                {/* Real-Account / Emergency Stop Critical Banner (Visible in BOTH Simple & Advanced Modes!) */}
+                {(isReal || emergencyActive) && (
+                    <div
+                        className="border-b px-4 py-2.5 text-xs font-semibold flex flex-wrap items-center justify-between gap-2"
+                        style={{
+                            background: 'var(--error-bg)',
+                            borderColor: 'var(--error-border)',
+                            color: 'var(--error)',
+                        }}
+                        role="alert"
+                    >
+                        <span>
+                            {isReal
+                                ? 'Real-money MetaTrader 5 account detected — broker order execution is permanently blocked. Switch to a DEMO account inside MetaTrader 5.'
+                                : 'Emergency Stop is active — new automated entries are blocked and execution authority is revoked. Existing broker positions are NOT automatically closed.'}
+                        </span>
+                        <button
+                            type="button"
+                            onClick={() => onNavigate('settings', isReal ? 'account' : 'risk')}
+                            className="underline font-bold cursor-pointer"
+                        >
+                            {isReal ? 'Account Settings' : 'Review Safety Status'}
+                        </button>
+                    </div>
+                )}
+
+                <main id="workspace-main" className="flex-1 px-4 py-5 sm:px-6 max-w-[1600px] w-full mx-auto">
                     {children}
                 </main>
             </div>
 
-            {/* Global Search Modal (Ctrl+K) */}
-            {searchOpen && (
+            {/* Section 18 — Clear Non-Liquidating Emergency Stop Modal */}
+            {estopConfirmOpen && (
                 <div
-                    className="fixed inset-0 z-50 flex items-start justify-center pt-16 p-4"
-                    style={{ background: 'rgba(14, 24, 19, 0.5)', backdropFilter: 'blur(3px)' }}
+                    className="fixed inset-0 z-50 flex items-center justify-center p-4"
+                    style={{ background: 'rgba(14, 24, 19, 0.56)', backdropFilter: 'blur(3px)' }}
                     role="dialog"
                     aria-modal="true"
-                    aria-label="Global workspace search"
+                    aria-labelledby="estop-dialog-title"
                 >
-                    <div className="cf-card w-full max-w-2xl overflow-hidden" style={{ boxShadow: 'var(--shadow-elevated)' }}>
-                        <div className="flex items-center gap-2.5 border-b px-4 py-3" style={{ borderColor: 'var(--border-subtle)' }}>
-                            <IconSearch size={18} />
-                            <input
-                                autoFocus
-                                value={searchQuery}
-                                onChange={(e) => setSearchQuery(e.target.value)}
-                                placeholder="Search pages, strategies, experiments, verified findings, trades, datasets, or audit events…"
-                                className="flex-1 bg-transparent text-sm outline-none"
-                                style={{ color: 'var(--text-primary)' }}
-                            />
+                    <div className="cf-card w-full max-w-lg p-5 sm:p-6" style={{ boxShadow: 'var(--shadow-elevated)' }}>
+                        <div className="flex items-start justify-between gap-3">
+                            <div>
+                                <div className="text-xs font-extrabold uppercase tracking-wider" style={{ color: 'var(--error)' }}>
+                                    Safety Control
+                                </div>
+                                <h2 id="estop-dialog-title" className="font-editorial text-xl mt-0.5" style={{ color: 'var(--text-primary)' }}>
+                                    Activate Emergency Stop?
+                                </h2>
+                            </div>
                             <button
                                 type="button"
-                                onClick={() => setSearchOpen(false)}
+                                onClick={() => {
+                                    setEstopConfirmOpen(false);
+                                    estopTriggerRef.current?.focus();
+                                }}
+                                aria-label="Close Emergency Stop dialog"
                                 className="cf-btn cf-btn-ghost p-1 min-h-0"
-                                aria-label="Close search"
                             >
                                 <IconX size={16} />
                             </button>
                         </div>
-                        <div className="max-h-[60vh] overflow-y-auto p-2">
-                            {searchResults.length === 0 ? (
-                                <div className="p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                                    No matching items found. Protected holdout data and secrets are excluded from search.
+
+                        <p className="mt-3 text-sm leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                            Emergency Stop prevents new automated entries and revokes execution authority. Existing broker positions may remain open and require manual attention.
+                        </p>
+
+                        {/* 7 Separate Safety Status Rows (Section 18) */}
+                        <div className="mt-4 grid grid-cols-2 gap-2 text-xs">
+                            {[
+                                ['New entries', emergencyActive ? 'Blocked' : 'Will block immediately'],
+                                ['Execution grants', activeGrantsCount > 0 ? `${activeGrantsCount} will revoke` : '0 active'],
+                                ['Existing positions', `${openPositions.length} open (NOT auto-closed)`],
+                                ['Pending orders', `${pendingOrdersCount}`],
+                                ['Unresolved intents', `${unresolvedCount}`],
+                                ['Remaining exposure', openPositions.length > 0 ? 'Manage in MT5' : '$0.00'],
+                                ['Monitoring availability', 'Dashboard stays online'],
+                            ].map(([k, v]) => (
+                                <div key={k} className="cf-card-soft px-3 py-2">
+                                    <div style={{ color: 'var(--text-muted)' }}>{k}</div>
+                                    <div className="font-bold mt-0.5" style={{ color: 'var(--text-primary)' }}>{v}</div>
                                 </div>
-                            ) : (
-                                <ul className="space-y-1">
-                                    {searchResults.map((res) => (
-                                        <li key={res.id}>
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    onNavigate(res.target);
-                                                    setSearchOpen(false);
-                                                    setSearchQuery('');
-                                                }}
-                                                className="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition hover:bg-[var(--bg-surface-2)] cursor-pointer"
-                                            >
-                                                <div className="min-w-0">
-                                                    <div className="truncate text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                                        {res.title}
-                                                    </div>
-                                                    <div className="truncate text-xs" style={{ color: 'var(--text-muted)' }}>
-                                                        {res.subtitle}
-                                                    </div>
-                                                </div>
-                                                <StatusBadge label={res.category} tone="brand" compact />
-                                            </button>
-                                        </li>
-                                    ))}
-                                </ul>
-                            )}
+                            ))}
                         </div>
-                        <div
-                            className="flex items-center justify-between border-t px-4 py-2 text-[11px]"
-                            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-                        >
-                            <span>Protected holdout contents and credentials are strictly excluded.</span>
-                            <span>ESC to close</span>
+
+                        <div className="mt-5 flex justify-end gap-2">
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setEstopConfirmOpen(false);
+                                    estopTriggerRef.current?.focus();
+                                }}
+                                className="cf-btn cf-btn-outline text-xs"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                disabled={emergencyBusy}
+                                onClick={async () => {
+                                    await onEmergencyStop();
+                                    setEstopConfirmOpen(false);
+                                    estopTriggerRef.current?.focus();
+                                }}
+                                className="cf-btn cf-btn-danger text-xs font-extrabold"
+                            >
+                                {emergencyBusy ? 'Activating…' : 'Activate Emergency Stop'}
+                            </button>
                         </div>
                     </div>
                 </div>
             )}
-
-            {/* Operator Concept Glossary Drawer */}
-            <GlossaryDrawer open={glossaryOpen} onClose={() => setGlossaryOpen(false)} />
-
-            {/* Global Emergency Stop Confirmation Dialog */}
-            <ConfirmDialog
-                open={estopConfirmOpen}
-                title="Trigger Laboratory Emergency Stop?"
-                description="This immediately revokes all active demo session grants, halts new entries, pauses background research, and writes a durable fail-closed emergency-stop flag to the local MT5 EA bridge. Existing open broker positions are NOT automatically liquidated — you retain full control inside MetaTrader 5."
-                confirmLabel="Activate Emergency Stop"
-                tone="danger"
-                busy={emergencyBusy}
-                onClose={() => setEstopConfirmOpen(false)}
-                onConfirm={async () => {
-                    await onEmergencyStop();
-                    setEstopConfirmOpen(false);
-                }}
-            />
         </div>
     );
 }

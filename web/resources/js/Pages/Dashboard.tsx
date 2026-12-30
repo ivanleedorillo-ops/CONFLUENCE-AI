@@ -1,42 +1,23 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Head, usePage } from '@inertiajs/react';
-import { AppShell, ALL_NAV_ITEMS } from '../design-system/AppShell';
+import { AppShell, PRIMARY_NAV_ITEMS } from '../design-system/AppShell';
 import { SkeletonBlock } from '../design-system/primitives';
 import {
+    resolveV21RouteFromHash,
     useV19LiveStatus,
     type DashboardProps,
     type FlashMessage,
     type ThemeMode,
-    type WorkspaceKey,
+    type UiComplexityMode,
+    type V21PageKey,
 } from '../design-system/types';
-import OverviewWorkspace from '../workspaces/OverviewWorkspace';
+import OverviewPage, { type V21ControlActionFn } from '../workspaces/v21/OverviewPage';
 
-// Lazy-loaded workspaces keep initial bundle lean and responsive on 16 GB local PCs (Phase 18)
-const TradingTerminalWorkspace = lazy(() => import('../workspaces/TradingTerminalWorkspace'));
-const PositionsOrdersWorkspace = lazy(() => import('../workspaces/PositionsOrdersWorkspace'));
-const TradeJournalWorkspace = lazy(() => import('../workspaces/TradeJournalWorkspace'));
-const AiResearchTeamWorkspace = lazy(() => import('../workspaces/AiResearchTeamWorkspace'));
-const AdaptiveLearningWorkspace = lazy(() => import('../workspaces/AdaptiveLearningWorkspace'));
-const ExperimentationLabWorkspace = lazy(() => import('../workspaces/ExperimentationLabWorkspace'));
-const HistoricalBacktestingWorkspace = lazy(() => import('../workspaces/HistoricalBacktestingWorkspace'));
-const StrategyRegistryWorkspace = lazy(() => import('../workspaces/StrategyRegistryWorkspace'));
-const MarketDataLibraryWorkspace = lazy(() => import('../workspaces/MarketDataLibraryWorkspace'));
-const RiskSafetyWorkspace = lazy(() => import('../workspaces/RiskSafetyWorkspace'));
-const SystemHealthWorkspace = lazy(() => import('../workspaces/SystemHealthWorkspace'));
-const AuditLogsWorkspace = lazy(() => import('../workspaces/AuditLogsWorkspace'));
-const SettingsWorkspace = lazy(() => import('../workspaces/SettingsWorkspace'));
-
-const VALID_KEYS = new Set<WorkspaceKey>(ALL_NAV_ITEMS.map((i) => i.key));
-
-function readWorkspaceFromHash(): WorkspaceKey {
-    try {
-        const raw = window.location.hash.replace(/^#/, '').trim() as WorkspaceKey;
-        if (VALID_KEYS.has(raw)) return raw;
-    } catch {
-        // ignore SSR / restricted window
-    }
-    return 'overview';
-}
+// Lazy-loaded secondary trader-first workspaces keep initial JS payload minimal on 16 GB local workstations
+const TradingPage = lazy(() => import('../workspaces/v21/TradingPage'));
+const AiLaboratoryPage = lazy(() => import('../workspaces/v21/AiLaboratoryPage'));
+const PerformancePage = lazy(() => import('../workspaces/v21/PerformancePage'));
+const SettingsPage = lazy(() => import('../workspaces/v21/SettingsPage'));
 
 function getCsrfToken(): string {
     const cookie = document.cookie
@@ -49,7 +30,10 @@ export default function Dashboard(props: DashboardProps) {
     const page = usePage<{ flash?: FlashMessage | null }>();
     const flash = page.props.flash ?? null;
 
-    const [activePage, setActivePage] = useState<WorkspaceKey>(() => readWorkspaceFromHash());
+    const initialRoute = resolveV21RouteFromHash(typeof window !== 'undefined' ? window.location.hash : '');
+    const [activePage, setActivePage] = useState<V21PageKey>(initialRoute.page);
+    const [activeTab, setActiveTab] = useState<string | undefined>(initialRoute.tab);
+
     const [theme, setThemeState] = useState<ThemeMode>(() => {
         try {
             const saved = localStorage.getItem('confluence_theme');
@@ -58,10 +42,21 @@ export default function Dashboard(props: DashboardProps) {
             return 'light';
         }
     });
+
+    const [uiMode, setUiModeState] = useState<UiComplexityMode>(() => {
+        try {
+            const saved = localStorage.getItem('confluence_ui_mode');
+            if (saved === 'advanced' || saved === 'simple') return saved;
+        } catch {
+            // ignore
+        }
+        return initialRoute.openAdvanced ? 'advanced' : 'simple';
+    });
+
     const [controlBusy, setControlBusy] = useState(false);
     const [controlNotice, setControlNotice] = useState<{ tone: 'success' | 'warning' | 'error'; message: string } | null>(null);
 
-    const { status: v19, refresh: refreshV19, lastFetchedUtc, latencyMs } = useV19LiveStatus(4500);
+    const { status: v19, error: statusError, refresh: refreshV19 } = useV19LiveStatus(6000);
 
     const applyTheme = useCallback((next: ThemeMode) => {
         setThemeState(next);
@@ -75,17 +70,33 @@ export default function Dashboard(props: DashboardProps) {
         }
     }, []);
 
-    useEffect(() => {
-        const onHash = () => setActivePage(readWorkspaceFromHash());
-        window.addEventListener('hashchange', onHash);
-        return () => window.removeEventListener('hashchange', onHash);
+    const applyUiMode = useCallback((next: UiComplexityMode) => {
+        setUiModeState(next);
+        try {
+            localStorage.setItem('confluence_ui_mode', next);
+        } catch {
+            // ignore
+        }
     }, []);
 
-    const navigateTo = useCallback((next: WorkspaceKey) => {
-        setActivePage(next);
+    useEffect(() => {
+        const onHash = () => {
+            const resolved = resolveV21RouteFromHash(window.location.hash);
+            setActivePage(resolved.page);
+            setActiveTab(resolved.tab);
+            if (resolved.openAdvanced) applyUiMode('advanced');
+        };
+        window.addEventListener('hashchange', onHash);
+        return () => window.removeEventListener('hashchange', onHash);
+    }, [applyUiMode]);
+
+    const navigateTo = useCallback((nextPage: V21PageKey, nextTab?: string) => {
+        setActivePage(nextPage);
+        setActiveTab(nextTab);
         try {
-            if (window.location.hash !== `#${next}`) {
-                window.history.replaceState(null, '', `#${next}`);
+            const targetHash = nextTab ? `#${nextPage}?tab=${encodeURIComponent(nextTab)}` : `#${nextPage}`;
+            if (window.location.hash !== targetHash) {
+                window.history.replaceState(null, '', targetHash);
             }
             window.scrollTo({ top: 0, behavior: 'auto' });
         } catch {
@@ -93,37 +104,37 @@ export default function Dashboard(props: DashboardProps) {
         }
     }, []);
 
-    const handleSessionControl = useCallback(
-        async (action: string, extra: Record<string, unknown> = {}) => {
+    const handleControl: V21ControlActionFn = useCallback(
+        async (control, action, extra = {}) => {
             setControlBusy(true);
             setControlNotice(null);
             try {
-                const res = await fetch('/research/v18/session/control', {
+                const res = await fetch('/research/v21/control', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
                         Accept: 'application/json',
                         'X-XSRF-TOKEN': getCsrfToken(),
                     },
-                    body: JSON.stringify({ action, ...extra }),
+                    body: JSON.stringify({ control, action, ...extra }),
                 });
-                const body = (await res.json()) as { ok?: boolean; message?: string; operating_mode?: string };
+                const body = (await res.json()) as { ok?: boolean; message?: string };
                 if (!res.ok || body.ok === false) {
                     setControlNotice({
                         tone: res.status === 403 ? 'error' : 'warning',
-                        message: body.message ?? `Action [${action}] blocked (HTTP ${res.status}).`,
+                        message: body.message ?? `Unable to apply ${control} (${action}).`,
                     });
                 } else {
                     setControlNotice({
                         tone: 'success',
-                        message: body.message ?? `Session action [${action}] applied (${body.operating_mode ?? 'non-executing'}).`,
+                        message: body.message ?? 'Laboratory state updated.',
                     });
                 }
-                await refreshV19();
+                await refreshV19(true);
             } catch (err) {
                 setControlNotice({
                     tone: 'error',
-                    message: err instanceof Error ? err.message : 'Unable to reach session control API.',
+                    message: err instanceof Error ? err.message : 'Unable to reach localhost laboratory control service.',
                 });
             } finally {
                 setControlBusy(false);
@@ -133,27 +144,30 @@ export default function Dashboard(props: DashboardProps) {
     );
 
     const handleEmergencyStop = useCallback(async () => {
-        await handleSessionControl('emergency_stop', { reason: 'operator_v19_emergency_stop' });
-    }, [handleSessionControl]);
+        await handleControl('emergency_stop', 'stop', { reason: 'operator_v21_emergency_stop' });
+    }, [handleControl]);
 
-    const activeLabel = ALL_NAV_ITEMS.find((i) => i.key === activePage)?.label ?? 'Overview';
+    const activeLabel = PRIMARY_NAV_ITEMS.find((i) => i.key === activePage)?.label ?? 'Overview';
 
     return (
         <>
-            <Head title={`${activeLabel} — Unified Intelligence Workspace`} />
+            <Head title={`${activeLabel} — CONFLUENCE AI`} />
             <AppShell
                 activePage={activePage}
                 onNavigate={navigateTo}
                 theme={theme}
                 onToggleTheme={() => applyTheme(theme === 'light' ? 'dark' : 'light')}
+                uiMode={uiMode}
+                onToggleUiMode={() => applyUiMode(uiMode === 'simple' ? 'advanced' : 'simple')}
                 v19={v19}
+                statusError={statusError}
                 props={props}
                 onEmergencyStop={handleEmergencyStop}
                 emergencyBusy={controlBusy}
             >
                 {flash && (
                     <div
-                        className="mb-5 rounded-xl border px-4 py-3 text-xs font-semibold"
+                        className="mb-4 rounded-xl border px-4 py-2.5 text-xs font-semibold"
                         style={{
                             background:
                                 flash.type === 'success'
@@ -180,68 +194,51 @@ export default function Dashboard(props: DashboardProps) {
                     </div>
                 )}
 
-                <Suspense fallback={<SkeletonBlock rows={6} />}>
+                <Suspense fallback={<SkeletonBlock rows={5} />}>
                     {activePage === 'overview' && (
-                        <OverviewWorkspace
+                        <OverviewPage
                             props={props}
                             v19={v19}
-                            onNavigate={navigateTo}
-                            lastFetchedUtc={lastFetchedUtc}
-                        />
-                    )}
-                    {activePage === 'terminal' && (
-                        <TradingTerminalWorkspace
-                            v19={v19}
-                            labState={props.labState}
-                            adaptiveOverview={props.adaptiveOverview}
-                            onRefresh={() => void refreshV19()}
-                            onNavigate={navigateTo}
-                            onSessionControl={handleSessionControl}
+                            uiMode={uiMode}
                             controlBusy={controlBusy}
                             controlNotice={controlNotice}
-                            onTriggerEmergencyStop={handleEmergencyStop}
-                        />
-                    )}
-                    {activePage === 'positions' && <PositionsOrdersWorkspace v19={v19} />}
-                    {activePage === 'journal' && (
-                        <TradeJournalWorkspace
-                            v19={v19}
-                            completedBacktestsCount={props.overview.backtests_completed}
+                            onControl={handleControl}
                             onNavigate={navigateTo}
                         />
                     )}
-                    {activePage === 'agents' && (
-                        <AiResearchTeamWorkspace props={props} v19={v19} onNavigate={navigateTo} />
-                    )}
-                    {activePage === 'memory' && <AdaptiveLearningWorkspace props={props} v19={v19} />}
-                    {activePage === 'lab' && (
-                        <ExperimentationLabWorkspace
-                            props={props}
+                    {activePage === 'trading' && (
+                        <TradingPage
                             v19={v19}
-                            onNavigate={(p) => navigateTo(p)}
+                            uiMode={uiMode}
+                            initialTab={activeTab}
+                            onRefresh={() => void refreshV19(true)}
                         />
                     )}
-                    {activePage === 'backtests' && <HistoricalBacktestingWorkspace props={props} />}
-                    {activePage === 'strategies' && <StrategyRegistryWorkspace props={props} v19={v19} />}
-                    {activePage === 'datasets' && <MarketDataLibraryWorkspace props={props} />}
-                    {activePage === 'risk' && (
-                        <RiskSafetyWorkspace v19={v19} onTriggerEmergencyStop={handleEmergencyStop} />
-                    )}
-                    {activePage === 'health' && (
-                        <SystemHealthWorkspace
+                    {activePage === 'laboratory' && (
+                        <AiLaboratoryPage
                             props={props}
                             v19={v19}
-                            onRefresh={() => void refreshV19()}
-                            latencyMs={latencyMs}
+                            uiMode={uiMode}
+                            initialTab={activeTab}
+                            controlBusy={controlBusy}
+                            onControl={handleControl}
                         />
                     )}
-                    {activePage === 'audit' && <AuditLogsWorkspace props={props} />}
+                    {activePage === 'performance' && (
+                        <PerformancePage props={props} v19={v19} initialBucket={activeTab} />
+                    )}
                     {activePage === 'settings' && (
-                        <SettingsWorkspace
+                        <SettingsPage
+                            props={props}
+                            v19={v19}
                             theme={theme}
                             onSetTheme={applyTheme}
-                            props={props}
-                            v19={v19}
+                            uiMode={uiMode}
+                            onSetUiMode={applyUiMode}
+                            initialTab={activeTab}
+                            controlBusy={controlBusy}
+                            onControl={handleControl}
+                            onRefresh={() => void refreshV19(true)}
                         />
                     )}
                 </Suspense>
