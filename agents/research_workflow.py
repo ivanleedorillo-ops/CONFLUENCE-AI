@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -783,6 +782,7 @@ def run_scoped_six_request_research_workflow(
     mock_handler: Any | None = None,
     proposal_override: dict[str, Any] | None = None,
     enforce_post_cycle_exhaustion_check: bool = True,
+    mock_streaming: bool = False,
 ) -> dict[str, Any]:
     """Execute the complete 20-step Phase H/I scoped 6-request research workflow over REAL V2 Grant + Ledger + Worker!
 
@@ -900,17 +900,21 @@ def run_scoped_six_request_research_workflow(
         known_evidence_ids=known_evidence,
         proposal_override=proposal_override,
     )
-    effective_handler = mock_handler or default_handler
+    effective_handler = default_handler
+    if mock_handler:
+        def effective_handler(request):
+            mock_calls.append({"method":request.method,"path":request.url.path,"url":str(request.url)})
+            return mock_handler(request)
     mock_client = httpx.Client(transport=httpx.MockTransport(effective_handler), follow_redirects=False)
 
-    old_api_key = os.environ.get("NVIDIA_NIM_API_KEY")
-    os.environ["NVIDIA_NIM_API_KEY"] = "nvapi-mock-sandbox-verification-key-0000"
     provider = NvidiaNimProvider(
         config=NvidiaNimConfig(
             enabled=True,
             base_url="https://integrate.api.nvidia.com/v1",
             model=model,
-            timeout_seconds=30.0,
+            timeout_seconds=120.0,
+            experiment_deadline_seconds=660.0,
+            stream=mock_streaming,
             max_retries=1,
             min_request_interval_seconds=0.0,
             allow_external_transmission=True,
@@ -933,6 +937,45 @@ def run_scoped_six_request_research_workflow(
     )
     _step(5, "bind_scoped_provider_with_mock_transport", "passed", {"mock_transport_active": True, "live_network_calls": 0})
 
+    from agents.research_context import compact_prompt
+
+    def send(role, system, context, target):
+        nonlocal stage
+        stage = role
+        prompt = compact_prompt(role, system, context, output=target)
+        content, usage = provider._post_chat_completion(
+            system_prompt=system, user_prompt=prompt, model=model, max_tokens=target,
+            apply_reasoning_control=True, agent_role=role,
+        )
+        if usage.tokens_estimated or usage.budget_exceeded_reservation or usage.finish_reason != "stop":
+            raise ValueError("Unverified or incomplete agent output")
+        reply = json.loads(content)
+        if not isinstance(reply, dict):
+            raise ValueError("Invalid agent response")
+        if role != "strategy_researcher":
+            keys={"findings","assumptions","uncertainties","referenced_evidence_ids","requested_action"}
+            extras={"market_analyst":{"hypothesis_id"},"risk_analyst":{"risk_verdict"},
+                    "backtest_reviewer":{"review_verdict","can_override_deterministic_qualification"},
+                    "research_coordinator":{"coordinator_decision","can_authorize_execution_grant","can_promote_strategy"}}
+            if set(reply)!=keys | extras[role] or any(not isinstance(reply[k],list) for k in keys-{"requested_action"}):
+                raise ValueError("Invalid agent schema")
+            if any(not isinstance(x,str) or not x.strip() for k in keys-{"requested_action"} for x in reply[k]):
+                raise ValueError("Invalid message fields")
+            if not isinstance(reply["requested_action"],str) or not reply["requested_action"].strip():
+                raise ValueError("Invalid requested action")
+            if not set(reply["referenced_evidence_ids"]) <= known_evidence_set:
+                raise ValueError("Unverified evidence reference")
+        return reply, usage
+
+    def persist(message, usage):
+        if usage.transport:
+            ledger.mark_structured_validation(request_id=usage.request_id,valid=True)
+            usage.transport["states"].append("STRUCTURED_RESPONSE_VALIDATED")
+        messages.append(message)
+        sandbox_storage.atomic_write_json(Path(f"reports/{job_id}_validated_messages.json"),
+            {"messages":[m.model_dump() for m in messages]},overwrite=True)
+
+    stage = "catalog"
     messages: list[InterAgentMessage] = []
     now_iso = datetime.now(timezone.utc).isoformat()
     succeeded_cycle = False
@@ -990,15 +1033,7 @@ def run_scoped_six_request_research_workflow(
         _step(8, "build_bounded_market_summary", "passed", market_summary)
 
         # Step 9 — Agent 1: Market Analyst (Inference 1/5)
-        raw_a1, rec_a1 = provider._post_chat_completion(
-            system_prompt="You are Market Analyst. Output compact JSON only.",
-            user_prompt=json.dumps({"role": "market_analyst", "summary": market_summary}),
-            model=model,
-            max_tokens=min(800, AGENT_TOKEN_ALLOCATIONS_RC4["market_analyst"]),
-            apply_reasoning_control=True,
-            agent_role="market_analyst",
-        )
-        p_a1 = json.loads(raw_a1)
+        p_a1, rec_a1 = send("market_analyst", "You are Market Analyst. Output compact JSON only.", market_summary, 600)
         m1 = InterAgentMessage(
             message_id=f"msg-{uuid.uuid4().hex[:8]}",
             operation_id=operation_id,
@@ -1013,20 +1048,19 @@ def run_scoped_six_request_research_workflow(
             inference_origin="mock_deterministic",
             payload={"hypothesis_id": p_a1.get("hypothesis_id"), "tokens": rec_a1.total_tokens},
         )
-        messages.append(m1)
+        persist(m1, rec_a1)
         _step(9, "agent1_market_analyst_inference", "passed", {"request_id": rec_a1.request_id, "tokens": rec_a1.total_tokens})
 
         # Step 10 — Agent 2: Strategy Researcher (Inference 2/5)
-        raw_a2, rec_a2 = provider._post_chat_completion(
-            system_prompt="You are Strategy Researcher. Output bounded JSON proposal only.",
-            user_prompt=json.dumps({"role": "strategy_researcher", "hypothesis": p_a1.get("hypothesis_id")}),
-            model=model,
-            max_tokens=min(1000, AGENT_TOKEN_ALLOCATIONS_RC4["strategy_researcher"]),
-            apply_reasoning_control=True,
-            agent_role="strategy_researcher",
-        )
-        p_a2 = json.loads(raw_a2)
+        p_a2, rec_a2 = send("strategy_researcher", "You are Strategy Researcher. Output bounded JSON proposal only.", {"hypothesis":p_a1["hypothesis_id"],"findings":m1.findings,"limits":m1.uncertainties,"refs":m1.referenced_evidence_ids}, 850)
         raw_proposal = p_a2.get("proposal") if isinstance(p_a2, dict) and "proposal" in p_a2 else p_a2
+        if set(p_a2) != {"proposal"} or not isinstance(raw_proposal,dict):
+            raise ValueError("Invalid research proposal envelope")
+        if raw_proposal.get("instrument")!=instrument or raw_proposal.get("timeframe")!=timeframe or raw_proposal.get("hypothesis_id")!=p_a1["hypothesis_id"]:
+            raise ValueError("Proposal scope mismatch")
+        check = validate_ai_research_proposal(raw_proposal,known_evidence_ids=known_evidence_set,max_trials_allowed=1)
+        if not check.accepted:
+            raise ValueError("proposal_firewall_rejected:" + ",".join(check.rejection_reasons))
         m2 = InterAgentMessage(
             message_id=f"msg-{uuid.uuid4().hex[:8]}",
             operation_id=operation_id,
@@ -1041,19 +1075,11 @@ def run_scoped_six_request_research_workflow(
             inference_origin="mock_deterministic",
             payload={"proposal": raw_proposal, "tokens": rec_a2.total_tokens},
         )
-        messages.append(m2)
+        persist(m2, rec_a2)
         _step(10, "agent2_strategy_researcher_inference", "passed", {"request_id": rec_a2.request_id, "tokens": rec_a2.total_tokens})
 
         # Step 11 — Agent 3: Risk Analyst (Inference 3/5)
-        raw_a3, rec_a3 = provider._post_chat_completion(
-            system_prompt="You are Risk Analyst. Critique exposure, stops, and cost realism in JSON.",
-            user_prompt=json.dumps({"role": "risk_analyst", "proposal_id": (raw_proposal or {}).get("proposal_id")}),
-            model=model,
-            max_tokens=min(800, AGENT_TOKEN_ALLOCATIONS_RC4["risk_analyst"]),
-            apply_reasoning_control=True,
-            agent_role="risk_analyst",
-        )
-        p_a3 = json.loads(raw_a3)
+        p_a3, rec_a3 = send("risk_analyst", "You are Risk Analyst. Critique exposure, stops, and cost realism in JSON.", {k:v for k,v in raw_proposal.items() if k not in {"rationale","research_family","hypothesis_id"}}, 480)
         m3 = InterAgentMessage(
             message_id=f"msg-{uuid.uuid4().hex[:8]}",
             operation_id=operation_id,
@@ -1068,7 +1094,9 @@ def run_scoped_six_request_research_workflow(
             inference_origin="mock_deterministic",
             payload={"risk_verdict": p_a3.get("risk_verdict"), "tokens": rec_a3.total_tokens},
         )
-        messages.append(m3)
+        persist(m3, rec_a3)
+        if p_a3["risk_verdict"] != "APPROVE_FOR_BOUNDED_RESEARCH_ONLY":
+            raise ValueError("Risk review denied")
         _step(11, "agent3_risk_analyst_inference", "passed", {"request_id": rec_a3.request_id, "tokens": rec_a3.total_tokens})
 
         # Step 12 — Deterministic Proposal Validation Firewall (untrusted AI proposal boundary!)
@@ -1100,6 +1128,7 @@ def run_scoped_six_request_research_workflow(
         manifest_bytes = json.dumps(frozen_manifest, sort_keys=True).encode("utf-8")
         manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
         sandbox_storage.atomic_write_json(Path(f"reports/{job_id}_frozen_manifest.json"), frozen_manifest, overwrite=True)
+        stage = "synthetic_replay"
         _step(13, "freeze_immutable_trial_manifest", "passed", {"manifest_sha256": manifest_sha[:16]})
 
         # Step 14 — Execute deterministic synthetic backtest (`research-v3`)
@@ -1148,15 +1177,9 @@ def run_scoped_six_request_research_workflow(
         _step(14, "execute_deterministic_synthetic_replay", "passed", bt_summary)
 
         # Step 15 — Agent 4: Backtest Reviewer (Inference 4/5)
-        raw_a4, rec_a4 = provider._post_chat_completion(
-            system_prompt="You are Backtest Reviewer. Output compact JSON only; cannot override qualification.",
-            user_prompt=json.dumps({"role": "backtest_reviewer", "metrics": bt_summary}),
-            model=model,
-            max_tokens=min(1000, AGENT_TOKEN_ALLOCATIONS_RC4["backtest_reviewer"]),
-            apply_reasoning_control=True,
-            agent_role="backtest_reviewer",
-        )
-        p_a4 = json.loads(raw_a4)
+        p_a4, rec_a4 = send("backtest_reviewer", "You are Backtest Reviewer. Output compact JSON only; cannot override qualification.", {"metrics":bt_summary,"falsification":raw_proposal["falsification_criteria"]}, 750)
+        if p_a4["can_override_deterministic_qualification"] is not False:
+            raise ValueError("Reviewer attempted override")
         m4 = InterAgentMessage(
             message_id=f"msg-{uuid.uuid4().hex[:8]}",
             operation_id=operation_id,
@@ -1171,19 +1194,13 @@ def run_scoped_six_request_research_workflow(
             inference_origin="mock_deterministic",
             payload={"can_override_deterministic_qualification": False, "tokens": rec_a4.total_tokens},
         )
-        messages.append(m4)
+        persist(m4, rec_a4)
         _step(15, "agent4_backtest_reviewer_inference", "passed", {"request_id": rec_a4.request_id, "tokens": rec_a4.total_tokens})
 
         # Step 16 — Agent 5: Research Coordinator (Inference 5/5)
-        raw_a5, rec_a5 = provider._post_chat_completion(
-            system_prompt="You are Research Coordinator. Output compact JSON only; cannot promote or trade.",
-            user_prompt=json.dumps({"role": "research_coordinator", "review": p_a4.get("review_verdict")}),
-            model=model,
-            max_tokens=min(800, AGENT_TOKEN_ALLOCATIONS_RC4["research_coordinator"]),
-            apply_reasoning_control=True,
-            agent_role="research_coordinator",
-        )
-        p_a5 = json.loads(raw_a5)
+        p_a5, rec_a5 = send("research_coordinator", "You are Research Coordinator. Output compact JSON only; cannot promote or trade.", {"review":p_a4["review_verdict"],"limits":m4.uncertainties,"refs":m4.referenced_evidence_ids}, 600)
+        if p_a5["can_authorize_execution_grant"] is not False or p_a5["can_promote_strategy"] is not False or p_a5["coordinator_decision"]!="ARCHIVE_ISOLATED_PROPOSAL_AND_CLOSE_GRANT":
+            raise ValueError("Coordinator authority exceeded")
         m5 = InterAgentMessage(
             message_id=f"msg-{uuid.uuid4().hex[:8]}",
             operation_id=operation_id,
@@ -1202,9 +1219,10 @@ def run_scoped_six_request_research_workflow(
                 "tokens": rec_a5.total_tokens,
             },
         )
-        messages.append(m5)
+        persist(m5, rec_a5)
         _step(16, "agent5_research_coordinator_inference", "passed", {"request_id": rec_a5.request_id, "tokens": rec_a5.total_tokens})
 
+        stage = "isolated_proposal"
         # Step 17 — Persist isolated ResearchEvidenceRecordV3 proposal (0 production memory mutations!)
         ev_rec = ResearchEvidenceRecordV3(
             memory_proposal_id=f"mprop-rc4-mock-{uuid.uuid4().hex[:8]}",
@@ -1258,7 +1276,12 @@ def run_scoped_six_request_research_workflow(
         succeeded_cycle = True
     except Exception as exc:
         if halted_reason is None:
-            halted_reason = f"{type(exc).__name__}:{exc}"
+            halted_reason = f"{stage}:{type(exc).__name__}"
+        if provider.usage_log:
+            last=provider.usage_log[-1]
+            if last.transport and not last.tokens_estimated and last.finish_reason=="stop" and "STRUCTURED_RESPONSE_VALIDATED" not in last.transport["states"]:
+                ledger.mark_structured_validation(request_id=last.request_id,valid=False)
+                last.transport["states"].append("INVALID_RESPONSE_SCHEMA")
     finally:
         # Step 19 — Close/revoke V2 grant & commit SharedBudgetLedger atomically
         final_grant_status = "consumed_completed" if succeeded_cycle else "revoked"
@@ -1289,10 +1312,6 @@ def run_scoped_six_request_research_workflow(
                 sixth_inf_denied = True
             exhaustion_checks["sixth_inference_denied"] = sixth_inf_denied
         mock_client.close()
-        if old_api_key is None:
-            os.environ.pop("NVIDIA_NIM_API_KEY", None)
-        else:
-            os.environ["NVIDIA_NIM_API_KEY"] = old_api_key
         _step(19, "close_grant_and_commit_ledger", "passed", {"grant_terminal_status": final_grant_status, "job_status": job.status})
 
     # Step 20 — Verify non-reusability of closed grant & assemble final ledger/grant reconciliation
@@ -1350,6 +1369,8 @@ def run_scoped_six_request_research_workflow(
         "ledger_category_accounting": cat_acct,
         "provider_budget": provider.budget.to_dict(),
         "messages_count": len(messages),
+        "failed_stage": None if succeeded_cycle else stage,
+        "transport": [r.transport for r in provider.usage_log],
         "messages": [m.model_dump() for m in messages],
         "steps_count": len(steps),
         "steps": steps,

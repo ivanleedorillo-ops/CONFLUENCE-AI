@@ -34,6 +34,7 @@ from agents.budget_ledger import (
     EmergencyStopActiveError,
     SharedBudgetLedger,
 )
+from agents.providers.bounded_transport import (BoundedResponse, Incomplete, RequestProfile, MINIMAL, RESEARCH, CATALOG, ROLE_LIMITS, CAPABILITIES, estimate_input)
 from agents.budget_planner import CycleTokenBudgetPlanner
 from agents.external_grants import (
     GRANT_SCHEMA_V2,
@@ -490,6 +491,7 @@ class NimUsageRecord:
     reserved_tokens: int = 0
     effective_max_tokens: int = 0
     budget_exceeded_reservation: bool = False
+    transport: dict[str, Any] | None = None
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
@@ -549,6 +551,10 @@ class NvidiaNimConfig:
     base_url: str = "https://integrate.api.nvidia.com/v1"
     model: str = DEFAULT_NVIDIA_MODEL
     timeout_seconds: float = 30.0
+    request_profile: RequestProfile = RESEARCH
+    campaign_deadline_monotonic: float | None = None
+    cancel_event: Any = None
+    stream: bool = False
     experiment_deadline_seconds: float | None = None
     max_retries: int = 3
     backoff_base_seconds: float = 0.5
@@ -702,6 +708,8 @@ class NvidiaNimProvider:
         return max(0.0, self._cycle_deadline_monotonic - time.monotonic())
 
     def _api_key(self) -> str | None:
+        if self._grant_store is not None and self._mock_transport():
+            return "offline-fixture-only"
         key = os.environ.get("NVIDIA_NIM_API_KEY", "").strip()
         return key or None
 
@@ -871,6 +879,14 @@ class NvidiaNimProvider:
             or self.config.token_budget_per_cycle > job.token_budget
         ):
             raise ExternalGrantError("Running job differs from the scoped grant")
+        if grant.grant_schema_version == GRANT_SCHEMA_V2:
+            if self.config.request_profile.absolute > job.timeout_seconds:
+                raise ExternalGrantError("Request deadline exceeds job allowance")
+            if job.started_at_utc:
+                started = datetime.fromisoformat(job.started_at_utc)
+                job_end = time.monotonic() + job.deadline_seconds - (datetime.now(timezone.utc)-started).total_seconds()
+                if self._cycle_deadline_monotonic is None or self._cycle_deadline_monotonic>job_end:
+                    self._cycle_deadline_monotonic=job_end
         return grant
 
     def is_available(self) -> bool:
@@ -1043,7 +1059,14 @@ class NvidiaNimProvider:
             grant_remaining_tokens = max(0, grant_pre.max_tokens - grant_pre.consumed_tokens)
             remaining = min(remaining, grant_remaining_tokens)
 
-        est_prompt = estimate_prompt_tokens(system_prompt, user_prompt)
+        scoped = self._grant_store is not None and grant_pre.grant_schema_version == GRANT_SCHEMA_V2
+        est_prompt = estimate_input(system_prompt, user_prompt) if scoped else estimate_prompt_tokens(system_prompt, user_prompt)
+        if scoped:
+            requested_max_tokens = min(requested_max_tokens, self.config.request_profile.output)
+            if agent_role is not None:
+                if agent_role not in ROLE_LIMITS:
+                    raise ProviderBudgetExhaustedError("Unknown research role")
+                remaining = min(remaining, ROLE_LIMITS[agent_role])
         min_comp = min(
             requested_max_tokens,
             min_completion_tokens if min_completion_tokens is not None else self.config.min_completion_tokens,
@@ -1067,7 +1090,7 @@ class NvidiaNimProvider:
                     decision.reason
                     or f"Cycle budget planner rejected [{agent_role}] to protect remaining cycle/Coordinator capacity."
                 )
-            est_prompt = decision.estimated_input_tokens
+            est_prompt = max(est_prompt, decision.estimated_input_tokens)
             effective_max_tokens = min(int(requested_max_tokens), int(decision.completion_allowance))
             reserved_total = est_input_res = est_prompt + effective_max_tokens
             _ = est_input_res
@@ -1095,6 +1118,8 @@ class NvidiaNimProvider:
                 require_remaining_tokens=reserved_total,
             )
 
+        if reserved_total > remaining or effective_max_tokens < min_comp:
+            raise ProviderBudgetExhaustedError("Insufficient scoped input and output allowance")
         self.budget.reserved_tokens_last_call = reserved_total
         self.budget.effective_max_tokens_last_call = effective_max_tokens
         return est_prompt, effective_max_tokens, reserved_total
@@ -1215,6 +1240,32 @@ class NvidiaNimProvider:
                     model, reserved_total, request_category=ExternalRequestCategory.CHAT_COMPLETION_INFERENCE
                 )
                 is_v2_grant = bool(active_grant is not None and active_grant.grant_schema_version == GRANT_SCHEMA_V2)
+                bounded = None
+                if is_v2_grant:
+                    profile = self.config.request_profile
+                    if self.config.stream and (not self._mock_transport() or model != CAPABILITIES["model"]):
+                        raise ExternalGrantError("Streaming capability unverified for live model")
+                    if profile not in (MINIMAL, RESEARCH):
+                        raise ExternalGrantError("Unapproved transport profile")
+                    if profile == MINIMAL and (active_grant.max_tokens>512 or active_grant.effective_max_inference_requests!=1 or active_grant.effective_max_total_http_requests>2 or
+                            (datetime.fromisoformat(active_grant.expires_at_utc)-datetime.fromisoformat(active_grant.issued_at_utc)).total_seconds()>180):
+                        raise ExternalGrantError("Minimal profile requires a single-request grant")
+                    if model == CAPABILITIES["model"]:
+                        if self.config.reasoning_mode not in {"auto","disabled","off"}:
+                            raise ExternalGrantError("Unapproved reasoning mode")
+                        payload.update(CAPABILITIES["reasoning"])
+                    if self.config.stream:
+                        payload.update(stream=True,stream_options={"include_usage":True})
+                    bounded = BoundedResponse(profile, active_grant.expires_at_utc, self._cycle_deadline_monotonic,
+                                              self.config.campaign_deadline_monotonic, self.config.cancel_event,
+                                              self.config.stream, effective_max_tokens)
+                    try:
+                        bounded.check()
+                    except Incomplete as exc:
+                        self._grant_store.revoke_grant(self._grant_id, reason=exc.reason)
+                        raise
+                elif self.config.stream:
+                    raise ExternalGrantError("Streaming requires a scoped V2 grant")
                 ledger_request_open = False
                 if self._budget_ledger is not None:
                     self._budget_ledger.begin_external_request(
@@ -1228,12 +1279,25 @@ class NvidiaNimProvider:
                         http_method="POST",
                         endpoint_path=validated_ep.path,
                         enforce_v2_caps=is_v2_grant,
+                        agent_role=agent_role if is_v2_grant else None,
                         max_catalog_requests_for_job=(int(active_grant.max_catalog_requests) if is_v2_grant else None),
                         max_inference_requests_for_job=(active_grant.effective_max_inference_requests if is_v2_grant else None),
                         max_total_http_requests_for_job=(active_grant.effective_max_total_http_requests if is_v2_grant else None),
                     )
-                    self._budget_ledger.mark_request_dispatched(request_id=request_id)
+                    if bounded:
+                        try:
+                            bounded.check()
+                        except Incomplete as exc:
+                            self._budget_ledger.mark_request_failed_before_dispatch(request_id=request_id, reason=exc.reason)
+                            self._grant_store.revoke_grant(self._grant_id, reason=exc.reason)
+                            raise
+                    if not self._budget_ledger.mark_request_dispatched(request_id=request_id)["updated"]:
+                        raise ExternalGrantError("Dispatch reservation no longer active")
                     ledger_request_open = True
+                    if bounded:
+                        bounded.trace["states"].extend(["RESERVED","DISPATCH_STARTED"])
+                        bounded.trace.update(input_estimate=reserved_total-effective_max_tokens,
+                                             output_cap=effective_max_tokens,role=agent_role)
 
                 def _reconcile_dispatched(
                     confirmed_tokens: int | None,
@@ -1246,8 +1310,15 @@ class NvidiaNimProvider:
                     grant_tokens_delta: int | None = None,
                 ) -> None:
                     nonlocal ledger_request_open
+                    if bounded:
+                        bounded.trace["states"].append("USAGE_UNRESOLVED" if confirmed_tokens in (0,None) else "USAGE_CONFIRMED")
+                    if bounded and confirmed_tokens == 0:
+                        _mark_dispatched_unresolved("http_error_without_authoritative_usage")
+                        self.budget.requests_unresolved += 1
+                        return
                     if ledger_request_open and self._budget_ledger is not None:
                         self._budget_ledger.reconcile_external_request(
+                            transport=bounded.audit() if bounded else None,
                             request_id=request_id,
                             confirmed_tokens=confirmed_tokens,
                             succeeded=succeeded,
@@ -1274,10 +1345,15 @@ class NvidiaNimProvider:
 
                 def _mark_dispatched_unresolved(reason: str) -> None:
                     nonlocal ledger_request_open
+                    if bounded:
+                        if "USAGE_UNRESOLVED" not in bounded.trace["states"]:
+                            bounded.trace["states"].append("USAGE_UNRESOLVED")
+                        bounded.trace["states"].append("FAILED_AFTER_DISPATCH")
                     if ledger_request_open and self._budget_ledger is not None:
                         self._budget_ledger.mark_request_unresolved(
                             request_id=request_id,
                             reason=reason,
+                            transport=bounded.audit() if bounded else None,
                         )
                         ledger_request_open = False
                     if self._grant_store is not None and self._grant_id is not None:
@@ -1292,33 +1368,40 @@ class NvidiaNimProvider:
                     self._last_request_monotonic = t0
                     self.budget.requests_used += 1
                     self.budget.requests_dispatched += 1
-                    raw_body_chunks: list[bytes] = []
-                    with client.stream(
-                        "POST", url, headers=headers, json=payload, timeout=effective_timeout, follow_redirects=False
-                    ) as resp:
-                        status_code = resp.status_code
-                        resp_headers = resp.headers
+                    if bounded:
+                        resp, raw_body_bytes = bounded.receive(self._client, url, headers, payload)
+                        status_code, resp_headers = resp.status_code, resp.headers
                         if 300 <= status_code < 400:
-                            _reconcile_dispatched(0, succeeded=False, http_status=status_code)
-                            raise EndpointSecurityError(
-                                f"Cross-origin or HTTP redirect (HTTP {status_code}) blocked on NVIDIA inference endpoint."
-                            )
-                        mid_stream = True
-                        for chunk in resp.iter_bytes():
-                            if (
-                                self._cycle_deadline_monotonic is not None
-                                and time.monotonic() >= self._cycle_deadline_monotonic
-                            ):
-                                self.budget.requests_unresolved += 1
-                                _mark_dispatched_unresolved("deadline_exceeded_mid_stream:interrupted_response_streaming")
-                                dl_err = ExperimentDeadlineExceededError(
-                                    "Overall wall-clock research deadline exceeded while receiving NVIDIA NIM response chunks."
+                            _mark_dispatched_unresolved("redirect_blocked")
+                            raise EndpointSecurityError("HTTP redirect blocked on NVIDIA inference endpoint")
+                    else:
+                        raw_body_chunks: list[bytes] = []
+                        with client.stream(
+                            "POST", url, headers=headers, json=payload, timeout=effective_timeout, follow_redirects=False
+                        ) as resp:
+                            status_code = resp.status_code
+                            resp_headers = resp.headers
+                            if 300 <= status_code < 400:
+                                _reconcile_dispatched(0, succeeded=False, http_status=status_code)
+                                raise EndpointSecurityError(
+                                    f"Cross-origin or HTTP redirect (HTTP {status_code}) blocked on NVIDIA inference endpoint."
                                 )
-                                setattr(dl_err, "request_id", request_id)
-                                setattr(dl_err, "transport_failure_type", "interrupted_response_streaming")
-                                raise dl_err
-                            raw_body_chunks.append(chunk)
-                    raw_body_bytes = b"".join(raw_body_chunks)
+                            mid_stream = True
+                            for chunk in resp.iter_bytes():
+                                if (
+                                    self._cycle_deadline_monotonic is not None
+                                    and time.monotonic() >= self._cycle_deadline_monotonic
+                                ):
+                                    self.budget.requests_unresolved += 1
+                                    _mark_dispatched_unresolved("deadline_exceeded_mid_stream:interrupted_response_streaming")
+                                    dl_err = ExperimentDeadlineExceededError(
+                                        "Overall wall-clock research deadline exceeded while receiving NVIDIA NIM response chunks."
+                                    )
+                                    setattr(dl_err, "request_id", request_id)
+                                    setattr(dl_err, "transport_failure_type", "interrupted_response_streaming")
+                                    raise dl_err
+                                raw_body_chunks.append(chunk)
+                        raw_body_bytes = b"".join(raw_body_chunks)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
                     last_http_status = status_code
                     last_latency_ms = latency_ms
@@ -1359,7 +1442,7 @@ class NvidiaNimProvider:
                             request_id=request_id,
                         )
 
-                    # Permanent HTTP 4xx errors — NEVER retry!
+                    # Permanent HTTP 4xx errors â€” NEVER retry!
                     if status_code in (401, 403):
                         provider_err = extract_safe_provider_error(resp, raw_bytes=raw_body_bytes)
                         self.budget.provider_errors += 1
@@ -1525,6 +1608,17 @@ class NvidiaNimProvider:
 
                     actual_model = str(body.get("model") or model)
                     usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+                    if bounded:
+                        if actual_model != model or len(choices)!=1 or message_obj.get("tool_calls") or message_obj.get("function_call") or message_obj.get("reasoning_content"):
+                            raise Incomplete("model_or_output_mismatch")
+                        if len(content.encode())>effective_max_tokens*4:
+                            raise Incomplete("output_limit")
+                        if content and bounded.trace["first_content_ms"] is None:
+                            bounded.trace["first_content_ms"] = round((time.monotonic()-bounded.start)*1000,2)
+                        if usage and (any(type(usage.get(k)) is not int or usage[k]<0 for k in ("prompt_tokens","completion_tokens","total_tokens"))
+                                      or usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]):
+                            raise Incomplete("invalid_usage")
+                        bounded.check()
                     p_tok = int(usage.get("prompt_tokens") or 0)
                     c_tok = int(usage.get("completion_tokens") or 0)
                     t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
@@ -1565,7 +1659,10 @@ class NvidiaNimProvider:
                             output_tokens=c_tok,
                         )
 
-                    exceeded_res = (t_tok > reserved_total) or (self.budget.tokens_used > self.budget.token_budget_per_cycle)
+                    if bounded and estimated:
+                        self._grant_store.revoke_grant(self._grant_id, reason="unresolved_usage")
+                        self.budget.requests_unresolved += 1
+                    exceeded_res = (bounded is not None and c_tok > effective_max_tokens) or (t_tok > reserved_total) or (self.budget.tokens_used > self.budget.token_budget_per_cycle)
                     if exceeded_res:
                         self.budget.budget_violation_detected = True
                         self.budget.budget_violations.append(
@@ -1606,10 +1703,15 @@ class NvidiaNimProvider:
                         reserved_tokens=reserved_total,
                         effective_max_tokens=effective_max_tokens,
                         budget_exceeded_reservation=exceeded_res,
+                        transport=bounded.audit() if bounded else None,
                     )
                     self.usage_log.append(rec)
+                    if bounded and (estimated or exceeded_res):
+                        return "",rec
 
                     # Inspect finish_reason BEFORE attempting to validate or parse assistant content!
+                    if bounded and (finish_reason!="stop" or not content.strip()):
+                        self._grant_store.revoke_grant(self._grant_id, reason="incomplete_response")
                     if finish_reason == "length":
                         return "", rec
 
@@ -1628,13 +1730,28 @@ class NvidiaNimProvider:
 
                     return content, rec
 
-                except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+                except Incomplete as exc:
+                    if exc.reason=="cancelled":
+                        bounded.trace["states"].append("CANCELLED")
+                    self.budget.requests_unresolved += 1
+                    _mark_dispatched_unresolved(exc.reason)
+                    raise NimRequestDiagnosticsError(
+                        "Incomplete inference: " + exc.reason, hostname=parsed.hostname,
+                        request_stage="response_stream" if bounded.trace["bytes"] else "http_request",
+                        error_category="timeout" if "deadline" in exc.reason or "timeout" in exc.reason else "incomplete_response",
+                        transport_failure_type=exc.reason, latency_ms=bounded.audit()["total_ms"],
+                        request_id=request_id, reserved_tokens=reserved_total,
+                    ) from exc
+                except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
                     last_latency_ms = latency_ms
                     self.budget.provider_errors += 1
                     self.budget.requests_unresolved += 1
                     last_stage, last_category = _classify_transport_error(exc)
                     transport_type = classify_transport_failure_type(exc, mid_stream=mid_stream)
+                    if bounded:
+                        transport_type = {httpx.PoolTimeout:"pool_timeout", httpx.ReadTimeout:"read_idle_timeout",
+                                          httpx.WriteTimeout:"write_timeout",httpx.ConnectTimeout:"connection_timeout"}.get(type(exc),transport_type)
                     if last_category == "timeout":
                         self.budget.timeout_count += 1
                     # Ambiguous remote outcome after dispatch -> NEVER assume 0 tokens; move to unresolved spend!
@@ -1672,6 +1789,16 @@ class NvidiaNimProvider:
                         latency_ms=latency_ms,
                         request_id=request_id,
                         reserved_tokens=reserved_total,
+                    ) from exc
+                except (ValueError,TypeError,AttributeError) as exc:
+                    if not bounded:
+                        raise
+                    if ledger_request_open:
+                        self.budget.requests_unresolved += 1
+                        _mark_dispatched_unresolved("invalid_response_schema")
+                    raise NimRequestDiagnosticsError(
+                        "Invalid response schema",hostname=parsed.hostname,request_stage="response_parsing",
+                        error_category="malformed_response",request_id=request_id,latency_ms=bounded.audit()["total_ms"]
                     ) from exc
                 except BaseException as exc:
                     if ledger_request_open:
@@ -1784,7 +1911,10 @@ class NvidiaNimProvider:
         headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
         request_id = f"cat-{uuid.uuid4().hex[:12]}"
         ledger_open = False
-
+        bounds = None
+        if active_grant is not None:
+            bounds = BoundedResponse(CATALOG,active_grant.expires_at_utc,self._cycle_deadline_monotonic,
+                                     self.config.campaign_deadline_monotonic,self.config.cancel_event,False,1)
         if self._budget_ledger is not None:
             try:
                 is_v2_grant = bool(active_grant is not None and active_grant.grant_schema_version == GRANT_SCHEMA_V2)
@@ -1803,7 +1933,15 @@ class NvidiaNimProvider:
                     max_inference_requests_for_job=(active_grant.effective_max_inference_requests if is_v2_grant else 5),
                     max_total_http_requests_for_job=(active_grant.effective_max_total_http_requests if is_v2_grant else 6),
                 )
-                self._budget_ledger.mark_request_dispatched(request_id=request_id)
+                if bounds:
+                    try:
+                        bounds.check()
+                    except Incomplete as exc:
+                        self._budget_ledger.mark_request_failed_before_dispatch(request_id=request_id,reason=exc.reason)
+                        self._grant_store.revoke_grant(self._grant_id,reason=exc.reason)
+                        raise ExternalGrantError(exc.reason) from exc
+                if not self._budget_ledger.mark_request_dispatched(request_id=request_id)["updated"]:
+                    raise ExternalGrantError("Catalog reservation closed")
                 ledger_open = True
             except Exception as exc:  # noqa: BLE001
                 return {
@@ -1860,7 +1998,11 @@ class NvidiaNimProvider:
         client = self._client or httpx.Client(timeout=bounded_timeout, verify=True, follow_redirects=False)
         t0 = time.monotonic()
         try:
-            resp = client.get(url, headers=headers, follow_redirects=False)
+            if bounds:
+                resp, raw_catalog = bounds.receive(self._client,url,headers,None,method="GET")
+                resp = httpx.Response(resp.status_code,content=raw_catalog,headers=resp.headers)
+            else:
+                resp = client.get(url, headers=headers, follow_redirects=False)
             latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
             if 300 <= resp.status_code < 400:
@@ -2012,6 +2154,8 @@ class NvidiaNimProvider:
             latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
             stage, cat = _classify_transport_error(exc)
             _mark_catalog_unknown(f"{cat}:{stage}")
+            if bounds:
+                self._grant_store.revoke_grant(self._grant_id,reason="catalog_outcome_unknown")
             self._record_daily_telemetry(
                 requests_delta=1,
                 tokens_delta=0,
@@ -2049,7 +2193,7 @@ class NvidiaNimProvider:
         allow_external_transmission: bool = False,
         allow_retries: bool = False,
     ) -> dict[str, Any]:
-        """Dedicated minimal harmless connection check — single attempt by default (no automatic retries)."""
+        """Dedicated minimal harmless connection check â€” single attempt by default (no automatic retries)."""
         target_model = (model or self.config.model).strip()
         cfg_check = self.validate_local_config(target_model)
 
@@ -2515,7 +2659,7 @@ class NvidiaNimProvider:
                 )
 
             parsed = _extract_json_object(raw_content)
-            # Strict validation — NEVER silently truncate fields or fabricate missing keys!
+            # Strict validation â€” NEVER silently truncate fields or fabricate missing keys!
             validated = schema_cls(**parsed).model_dump()
             ok_basis = "authoritative_provider_usage" if not rec.tokens_estimated else "estimated_local_fallback"
             if self._cycle_budget_planner is not None and agent_role is not None:
@@ -2748,7 +2892,7 @@ class NvidiaNimProvider:
                     usage_accounting_basis=usage_basis,
                 )
             # V1.4.3C Phase A: When an authorized single-job grant was revoked after post-dispatch failure,
-            # terminate the research cycle IMMEDIATELY — NEVER proceed to fallback research or backtesting!
+            # terminate the research cycle IMMEDIATELY â€” NEVER proceed to fallback research or backtesting!
             if self._grant_store is not None and self._grant_id is not None:
                 active_g = self._grant_store.get_grant(self._grant_id)
                 if active_g is None or active_g.status != "active":

@@ -304,7 +304,7 @@ class SharedBudgetLedger:
         return bucket
 
     # ------------------------------------------------------------------
-    # Historical Telemetry Reconciliation (Idempotent — Zero Double-Count)
+    # Historical Telemetry Reconciliation (Idempotent â€” Zero Double-Count)
     # ------------------------------------------------------------------
 
     def _reconcile_historical_telemetry_unlocked(self, doc: dict[str, Any]) -> bool:
@@ -498,9 +498,9 @@ class SharedBudgetLedger:
         )
         unresolved_inf = unresolved_reqs - unresolved_cat
 
-        rc4_daily_http_limit = min(req_limit, int(pol.get("daily_total_http_request_limit", 25)))
-        rc4_daily_inf_limit = min(req_limit, int(pol.get("daily_inference_request_limit", 25)))
-        rc4_daily_tok_limit = min(tok_limit, int(pol.get("daily_inference_token_limit", 50000)))
+        rc4_daily_http_limit = min(25, req_limit, int(pol.get("daily_total_http_request_limit", 25)))
+        rc4_daily_inf_limit = min(25, req_limit, int(pol.get("daily_inference_request_limit", 25)))
+        rc4_daily_tok_limit = min(50000, tok_limit, int(pol.get("daily_inference_token_limit", 50000)))
         rc4_avail_http = max(0, rc4_daily_http_limit - confirmed_reqs - reserved_reqs - unresolved_reqs)
         rc4_avail_inf = max(0, rc4_daily_inf_limit - inf_confirmed - inf_reserved - unresolved_inf)
         rc4_avail_toks = max(0, rc4_daily_tok_limit - confirmed_toks - reserved_toks - unresolved_toks)
@@ -798,6 +798,7 @@ class SharedBudgetLedger:
         http_method: str | None = None,
         endpoint_path: str | None = None,
         enforce_v2_caps: bool = False,
+        agent_role: str | None = None,
         max_catalog_requests_for_job: int | None = None,
         max_inference_requests_for_job: int | None = None,
         max_total_http_requests_for_job: int | None = None,
@@ -839,11 +840,19 @@ class SharedBudgetLedger:
             parent_res = active_res_by_job.get(str(job_id))
 
             # Concurrency protection for V2 category requests (max_concurrency == 1)
-            if enforce_v2_caps and any(str(r.get("job_id")) == str(job_id) for r in doc["in_flight_requests"]):
+            if enforce_v2_caps and doc["in_flight_requests"]:
                 raise ConcurrencyLimitExceededError(
                     f"Concurrent external request denied for job [{job_id}]: max_concurrency=1."
                 )
 
+            if enforce_v2_caps and grant_id is not None and (
+                parent_res is None or parent_res["day_utc"] != today
+                or int(parent_res.get("requests_reserved",0)) < 1
+                or int(parent_res.get("tokens_reserved",0)) < res_tok
+                or (cat is ExternalRequestCategory.CHAT_COMPLETION_INFERENCE and not parent_res.get("inference_requests_reserved"))
+                or (cat is ExternalRequestCategory.CATALOG_DISCOVERY and not parent_res.get("catalog_requests_reserved"))
+            ):
+                raise BudgetLimitExceededError("Missing or insufficient current-day job reservation")
             # Enforce per-job category and aggregate HTTP caps atomically under the ledger lock!
             if (
                 enforce_v2_caps
@@ -922,7 +931,16 @@ class SharedBudgetLedger:
                     )
 
             now_iso = datetime.now(timezone.utc).isoformat()
+            if agent_role is not None:
+                from agents.providers.bounded_transport import ROLE_LIMITS
+                prior = [*doc["in_flight_requests"], *doc["unresolved_requests"], *doc["reconciled_requests"].values()]
+                spent = sum(max(int(r.get("confirmed_tokens",0)),int(r.get("reserved_tokens",0)))
+                            for r in prior if r.get("job_id")==job_id and r.get("agent_role")==agent_role)
+                if spent + res_tok > ROLE_LIMITS.get(agent_role,0):
+                    raise BudgetLimitExceededError("Role allocation exhausted")
             entry = {
+                "agent_role": agent_role,
+                "scoped_usage": enforce_v2_caps,
                 "request_id": req_id_s,
                 "job_id": str(job_id),
                 "grant_id": grant_id,
@@ -934,7 +952,7 @@ class SharedBudgetLedger:
                 "day_utc": today,
                 "reserved_tokens": res_tok,
                 "reserved_at_utc": now_iso,
-                "dispatched_at_utc": now_iso,
+                "dispatched_at_utc": None,
                 "status": "in_flight",
                 "lifecycle_state": RequestLifecycleState.RESERVED.value,
             }
@@ -950,6 +968,10 @@ class SharedBudgetLedger:
             if rec is None:
                 return {"updated": False, "reason": "request_not_in_flight"}
             now_iso = datetime.now(timezone.utc).isoformat()
+            if rec.get("lifecycle_state") != RequestLifecycleState.RESERVED.value:
+                raise BudgetLimitExceededError("Duplicate dispatch")
+            if doc.get("emergency_stop") or rec["day_utc"] != self._today_utc():
+                raise BudgetLimitExceededError("Dispatch blocked by stop or UTC rollover")
             rec["lifecycle_state"] = RequestLifecycleState.DISPATCHED.value
             rec["dispatched_at_utc"] = now_iso
             day = self._day_bucket(doc, str(rec.get("day_utc") or self._today_utc()))
@@ -988,6 +1010,7 @@ class SharedBudgetLedger:
         *,
         request_id: str,
         confirmed_tokens: int | None,
+        transport: dict[str, Any] | None = None,
         succeeded: bool = True,
         http_status: int | None = None,
         job_id: str | None = None,
@@ -1096,7 +1119,14 @@ class SharedBudgetLedger:
                 self._write_doc_unlocked(doc)
                 return {"reconciled": False, "reason": "grant_id_mismatch"}
 
-            # 4. Validate authoritative provider usage — NEVER assume missing/invalid usage equals zero!
+            if source_bucket == "unresolved" and record.get("reserved_tokens",0) and (
+                confirmed_tokens == 0 or (record.get("scoped_usage") and confirmed_tokens is not None and (
+                    http_status != 200 or input_tokens < 0 or output_tokens < 0
+                    or input_tokens + output_tokens != confirmed_tokens
+                ))
+            ):
+                authoritative_usage_available = False
+            # 4. Validate authoritative provider usage â€” NEVER assume missing/invalid usage equals zero!
             if (not authoritative_usage_available) or confirmed_tokens is None or int(confirmed_tokens) < 0:
                 if source_bucket == "in_flight":
                     doc["in_flight_requests"] = [
@@ -1108,6 +1138,7 @@ class SharedBudgetLedger:
                             "status": "unresolved",
                             "unresolved_at_utc": now_iso,
                             "unresolved_reason": "missing_or_invalid_authoritative_usage",
+                            "transport": transport,
                         }
                     )
                     parent_job = str(record.get("job_id"))
@@ -1203,6 +1234,10 @@ class SharedBudgetLedger:
                 "endpoint_path": record.get("endpoint_path"),
                 "model": record.get("model"),
                 "day_utc": day_key,
+                "agent_role": record.get("agent_role"),
+                "transport": transport or record.get("transport"),
+                "usage_evidence": "authoritative_provider_response",
+                "remaining_uncertainty": "none_for_reported_usage",
                 "reconciled_from": source_bucket,
                 "lifecycle_state": final_lc,
                 "reserved_tokens": reserved,
@@ -1217,7 +1252,7 @@ class SharedBudgetLedger:
             }
             doc["reconciled_requests"][request_id] = audit_rec
             if source_bucket == "unresolved":
-                doc["late_reconciliations"].append(audit_rec)
+                doc["late_reconciliations"].append({**audit_rec, "original_unresolved_record": record})
 
             # Decrement parent job reservation ONLY when transitioning from in_flight
             if source_bucket == "in_flight":
@@ -1249,7 +1284,21 @@ class SharedBudgetLedger:
                 "succeeded": succeeded,
             }
 
-    def mark_request_unresolved(self, *, request_id: str, reason: str) -> dict[str, Any]:
+    def mark_structured_validation(self, *, request_id: str, valid: bool):
+        """Record a schema decision separately from transport success and usage."""
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            record = doc["reconciled_requests"][request_id]
+            if not record["succeeded"] or not record.get("transport"):
+                raise ValueError("Validation requires a completed response")
+            if "structured_validation" in record:
+                raise ValueError("Validation already recorded")
+            record["structured_validation"] = "VALIDATED" if valid else "REJECTED"
+            record["validated_at_utc"] = datetime.now(timezone.utc).isoformat()
+            record["transport"]["states"].append("STRUCTURED_RESPONSE_VALIDATED" if valid else "INVALID_RESPONSE_SCHEMA")
+            self._write_doc_unlocked(doc)
+
+    def mark_request_unresolved(self, *, request_id: str, reason: str, transport: dict[str, Any] | None = None) -> dict[str, Any]:
         """Move an interrupted/timed-out request into unresolved potential spend (NEVER assumed 0 tokens!)."""
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
@@ -1270,6 +1319,8 @@ class SharedBudgetLedger:
                 "unresolved_at_utc": datetime.now(timezone.utc).isoformat(),
                 "unresolved_reason": str(reason)[:240],
             }
+            if transport:
+                unresolved_item["transport"] = transport
             doc["unresolved_requests"].append(unresolved_item)
 
             # Decrement parent job reservation so it isn't double-counted alongside unresolved_requests
@@ -1378,6 +1429,7 @@ class SharedBudgetLedger:
                 "day_utc": orig_day,
                 "reserved_tokens_written_off": reserved_tokens,
                 "original_unresolved_reason": target.get("unresolved_reason"),
+                "original_unresolved_record": target,
                 "resolution_reason": reason_clean[:300],
                 "supporting_evidence": evidence_clean[:500],
                 "operator_authorization": op_auth[:120],
@@ -1488,6 +1540,8 @@ class SharedBudgetLedger:
             },
             "active_reservations_count": len(doc["active_reservations"]),
             "in_flight_requests_count": len(doc["in_flight_requests"]),
+            "current_agent": next((r.get("agent_role") for r in doc["in_flight_requests"] if r.get("agent_role")),None),
+            "historical_unresolved_tokens": sum(int(x.get("reserved_tokens",0)) for x in doc["unresolved_requests"]),
             "unresolved_requests_count": len(doc["unresolved_requests"]),
             "unresolved_requests": doc["unresolved_requests"][-10:],
             "reconciled_requests_count": len(doc["reconciled_requests"]),
