@@ -20,7 +20,8 @@ import numpy as np
 import pandas as pd
 
 from backtesting.strategies.base import StrategyBase
-from engine.features.technical import atr as compute_atr
+from engine.features.technical import atr as compute_atr, sma as compute_sma
+from engine.research.financing import FinancingScenarioPolicy
 from engine.research.lifecycle import (
     ResearchLifecycleManager,
     ResearchLifecyclePolicy,
@@ -63,6 +64,11 @@ class ReplayV3Config:
     overnight_policy: OvernightPositionPolicy = OvernightPositionPolicy.HOLD_ACROSS_SCHEDULED_CLOSURES
     preserve_indicators_on_scheduled: bool = True
     reversal_exit: bool = True
+    # V2.0.0-rc4 opt-in versioned signal entry semantics (default preserves rc3/Op06 STATE_REENTRY parity!)
+    entry_mode: Literal["STATE_REENTRY", "EDGE_TRIGGERED_ENTRY", "CONFIRMED_REARM_ENTRY"] = "STATE_REENTRY"
+    rearm_pullback_sma_window: int = 20
+    # V2.0.0-rc4 opt-in financing sensitivity policy (default None/unknown_disclosed preserves Op06 exact parity!)
+    financing_policy: FinancingScenarioPolicy | None = None
 
 
 def _series_to_epoch_ms(series: pd.Series) -> np.ndarray:
@@ -105,6 +111,12 @@ def run_research_v3_replay(
 
     signals = strategy.generate_signals(work).to_numpy(dtype=np.int8)
     atr_arr = compute_atr(work, config.atr_period).to_numpy(dtype=np.float64)
+    rearm_sma_arr = (
+        compute_sma(work["close"], config.rearm_pullback_sma_window).to_numpy(dtype=np.float64)
+        if config.entry_mode == "CONFIRMED_REARM_ENTRY"
+        else None
+    )
+    eff_financing = config.financing_policy or FinancingScenarioPolicy(mode="unknown_disclosed")
 
     eff_schedule = schedule or default_schedule_for_instrument(config.symbol, config.timeframe_seconds)
     lifecycle = ResearchLifecycleManager(
@@ -121,6 +133,10 @@ def run_research_v3_replay(
     open_entry_bar: int = -1
     open_exit_due: str | None = None
     open_entry_ms: int = 0
+    open_accrued_financing_usd: float = 0.0
+    total_financing_usd: float = 0.0
+    prev_bar_sig: int = int(signals[warmup_len - 1]) if warmup_len > 0 else 0
+    rearm_required_for_dir: int = 0  # Non-zero when CONFIRMED_REARM_ENTRY awaits pullback/reset after exit
 
     pending_signal: int | None = None
     pending_atr: float = np.nan
@@ -144,15 +160,16 @@ def run_research_v3_replay(
         rejection_counts[code] = rejection_counts.get(code, 0) + 1
 
     def _close_open(bar_idx: int, raw_exec_price: float, spread_price: float, reason: str) -> None:
-        nonlocal balance, open_pos, open_target, open_exit_due, trade_seq
+        nonlocal balance, open_pos, open_target, open_exit_due, trade_seq, open_accrued_financing_usd, rearm_required_for_dir
         if open_pos is None:
             return
         side = open_pos.side
         lots = open_pos.remaining_lots
         exit_fill = raw_exec_price - side * slip
-        net_pnl = lots * ((exit_fill - open_pos.entry_price) * side * cash) - comm_other * lots
+        fin_usd = round(open_accrued_financing_usd, 6)
+        net_pnl = lots * ((exit_fill - open_pos.entry_price) * side * cash) - comm_other * lots + fin_usd
         tot_costs = lots * ((open_pos.entry_spread_price + 2.0 * slip) * cash + comm_other)
-        gross_pnl = net_pnl + tot_costs
+        gross_pnl = net_pnl + tot_costs - fin_usd
         balance += net_pnl
         trade_seq += 1
         trades.append(
@@ -170,14 +187,18 @@ def run_research_v3_replay(
                 "net_pnl": round(net_pnl, 4),
                 "gross_pnl": round(gross_pnl, 4),
                 "costs": round(tot_costs, 4),
+                "financing_usd": round(fin_usd, 4),
                 "realized_r": round(net_pnl / open_pos.initial_planned_risk_usd, 4) if open_pos.initial_planned_risk_usd > 0 else None,
                 "bars_held": max(0, bar_idx - open_entry_bar),
                 "exit_reason": reason,
             }
         )
+        if config.entry_mode == "CONFIRMED_REARM_ENTRY":
+            rearm_required_for_dir = side
         open_pos = None
         open_target = None
         open_exit_due = None
+        open_accrued_financing_usd = 0.0
         lifecycle.record_trade_outcome(event_ms=int(ts_ms[bar_idx]), net_pnl_usd=net_pnl, equity=balance)
 
     prev_bar_ms: int | None = int(ts_ms[warmup_len - 1]) if warmup_len > 0 else None
@@ -211,6 +232,16 @@ def run_research_v3_replay(
                 if pending_signal is not None:
                     _record_rejection(f"NO_TRADE_{gap_info.classification.value}")
                     pending_signal = None
+            if open_pos is not None and eff_financing.mode == "conservative_sensitivity_scenario":
+                fin_delta = eff_financing.compute_rollover_financing_usd(
+                    prev_ms=prev_bar_ms,
+                    curr_ms=cur_ms,
+                    side=open_pos.side,
+                    lots=open_pos.remaining_lots,
+                )
+                if fin_delta != 0.0:
+                    open_accrued_financing_usd += fin_delta
+                    total_financing_usd += fin_delta
         prev_bar_ms = cur_ms
 
         # 2. Evaluate lifecycle & handle permanent halts
@@ -377,12 +408,35 @@ def run_research_v3_replay(
             if open_exit_due is None and config.reversal_exit and bar_sig == -side:
                 open_exit_due = "reversal_exit"
         elif bar_sig != 0 and i < len(work) - 1:
-            # Schedule next-bar-open entry strictly from bar i completed signal!
-            if (config.allowed_direction == "bidirectional") or (
-                config.allowed_direction == "long_only" and bar_sig == 1
-            ) or (config.allowed_direction == "short_only" and bar_sig == -1):
+            # Schedule next-bar-open entry strictly from bar i completed signal under explicit entry_mode!
+            entry_eligible = True
+            if config.entry_mode == "EDGE_TRIGGERED_ENTRY":
+                entry_eligible = bar_sig != prev_bar_sig
+            elif config.entry_mode == "CONFIRMED_REARM_ENTRY":
+                if rearm_required_for_dir == bar_sig:
+                    # Causal rearm requires pullback touch to fast SMA before re-entering same direction
+                    rearm_touch = (
+                        rearm_sma_arr is not None
+                        and np.isfinite(rearm_sma_arr[i])
+                        and ((bar_sig == 1 and lows[i] <= rearm_sma_arr[i]) or (bar_sig == -1 and highs[i] >= rearm_sma_arr[i]))
+                    )
+                    if rearm_touch:
+                        rearm_required_for_dir = 0
+                    else:
+                        entry_eligible = False
+                elif rearm_required_for_dir == -bar_sig:
+                    rearm_required_for_dir = 0
+
+            if entry_eligible and (
+                (config.allowed_direction == "bidirectional")
+                or (config.allowed_direction == "long_only" and bar_sig == 1)
+                or (config.allowed_direction == "short_only" and bar_sig == -1)
+            ):
                 pending_signal = bar_sig
                 pending_atr = float(atr_arr[i])
+        elif bar_sig == 0 and config.entry_mode == "CONFIRMED_REARM_ENTRY":
+            rearm_required_for_dir = 0
+        prev_bar_sig = bar_sig
 
     lifecycle.mark_completed(event_ms=int(ts_ms[-1]), reason="end_of_sample")
 
@@ -397,6 +451,9 @@ def run_research_v3_replay(
     return {
         "policy_version": risk_policy.policy_version,
         "lifecycle_policy_version": lifecycle_policy.policy_version,
+        "entry_mode": config.entry_mode,
+        "financing_mode": eff_financing.mode,
+        "total_financing_usd": round(total_financing_usd, 4),
         "symbol": config.symbol,
         "timeframe": config.timeframe,
         "bars_scored": bars_scored,
