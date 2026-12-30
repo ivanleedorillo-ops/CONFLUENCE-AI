@@ -84,3 +84,15 @@
 - **Strict Isolation:** `MT5ReadOnlyAdapter` remains read-only (`READ_ONLY_ONLY = True`). `DemoExecutionGateway` (`engine/execution/gateway.py`) is the sole demo-order authority, never exposed to LLMs, and permanently rejects real-money accounts (`REAL_ACCOUNT_READ_ONLY`).
 - **Frozen Strategy Immutability:** Engine B (`agents/worker.py`) can propose future candidates through `StrategyLifecycleRegistry` (`agents/strategy_lifecycle.py`), but raises `FrozenStrategyAssignmentError` if any research agent attempts to mutate Engine A's active frozen strategy.
 - **Complete References:** See [MT5_INTEGRATION.md](MT5_INTEGRATION.md), [RISK_MANAGEMENT.md](RISK_MANAGEMENT.md), [MANUAL_INTERVENTION.md](MANUAL_INTERVENTION.md), [DEMO_EXECUTION_RUNBOOK.md](DEMO_EXECUTION_RUNBOOK.md), and [LOCAL_OPERATION_GUIDE.md](LOCAL_OPERATION_GUIDE.md).
+
+---
+
+## V2.0.0-rc3 Versioned Research Engine & Controlled AI Orchestration
+
+- **Isolated Versioned Research Engine (`engine/research/`):** Introduces `risk_accounting.py` (`research-risk-v3`), `lifecycle.py` (`research-lifecycle-v3`), `market_sessions.py`, `feasibility.py`, `parity.py` (shared deterministic decision core verified against shadow inputs), `replay_v3.py`, and `cost_stress.py`, preserving legacy `engine/paper/protected.py` untouched.
+- **Engine B Research Telemetry & Pause Provenance (`engine/execution/engine_b_runtime.py`, `runtime_workers.py`):** Distinguishes `session_cap_pause`, `operator_pause`, `resource_pause`, and `emergency_stop_pause` alongside 12-stage `ResearchOrchestrationPhase` and 10 `ResearchJobCategory` labels, preventing session-capped jobs from reporting `BACKTESTING`.
+- **Structured Five-Agent Workflow & Proposal Firewall (`agents/research_workflow.py`):** Enforces 11-field `InterAgentMessage` envelopes and deterministic rejection of executable code, unauthorized holdout requests, broker order commands, and risk overrides before any synthetic or historical simulation runs.
+- **Capability Maturity Distinction:**
+  - *Live-Demo Verified:* V1.9.2b native MT5 demo fill, manual SL override detection, halt-first cleanup, and V2.0.0-rc2 120-minute non-executing dual-engine soak + V2.0.0-rc3 10-minute non-executing smoke test.
+  - *Offline Verified:* `engine/research/*` (`R1–R10`), 6 diversified primitives, 5-agent mock workflow (`0` external calls), `8/8` restricted subprocess isolation probes, and `348` Python + `49` Laravel tests.
+  - *Pending Separate Authorization:* Operation 06 deterministic research campaign, Stage 3 single-job NVIDIA pilot (`5 req / 12k tok`), final holdout evaluation, Windows admin OS-user ACL setup, and Experiment 3 autonomous demo execution.

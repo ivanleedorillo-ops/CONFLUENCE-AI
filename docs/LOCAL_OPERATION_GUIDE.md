@@ -52,3 +52,4 @@ When the local Windows PC shuts down or restarts:
 - **Port 8000 already bound:** Run `.\scripts\lab-status.ps1` or `.\scripts\stop-lab.ps1` before starting again.
 - **Apache (`httpd`) running:** Stop Apache in XAMPP Control Panel so the workspace is never exposed on `0.0.0.0:80` / `:443`.
 - **NVIDIA NIM unavailable:** Research cycles degrade honestly with zero fabricated conclusions; deterministic local backtesting and monitoring continue normally.
+- **Engine B displays `PAUSED (session_cap_pause)`:** Expected under `V2.0.0-rc3` once `5/5` session experiments complete while additional jobs remain queued; review results before starting a new bounded session. Operation 06 and Experiment 3 remain strictly gated behind explicit operator authorization.

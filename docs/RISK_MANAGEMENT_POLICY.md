@@ -30,3 +30,15 @@ Use the actual fill-to-stop distance times cash per price unit plus the friction
 A legacy fixed-lot trade has no percentage-risk classification. Volatility sizing without a stop uses ATR to scale a position and cannot bound the loss. Only percentage sizing with an actual stop is classified as planned stop-based percentage risk. The fixed protected control retains fixed volume with a risk ceiling. The conservative budget is an estimate. Gaps, slippage and execution uncertainty can produce larger losses.
 
 The protected replay measures remaining risk from the liquidation mark to the active stop. All positions carry mark-to-market costs. A risk halt is terminal and persists with the loss streak, equity anchors and peak. The UTC day and ISO week reset only for verified replay. A new session needs a new freeze. Unverified observations never trigger calendar resets. The dashboard illustration uses a fresh synthetic account and cannot submit an order.
+
+## V2.0.0-rc3 Versioned Research Risk Policy (`research-risk-v3` & `research-lifecycle-v3`)
+
+Preserving legacy `ma20-60-protected-v2` untouched for Operation 05 archive parity, `engine/research/risk_accounting.py` introduces `research-risk-v3` with five distinct, auditable measurements:
+
+1. **Initial Planned Risk (`initial_planned_risk_usd`):** Immutable entry-time expected loss to initial stop plus conservative modeled execution costs.
+2. **Remaining Entry-Relative Capital Risk (`remaining_entry_relative_risk_usd`):** Remaining capital at risk relative to entry price on remaining volume (drops to `$0.00` once stop moves to break-even or into profit; increases if stop widens). Governs aggregate entry admission alongside pending and uncertain reservations so favorable price moves never trigger false aggregate entry-risk halts.
+3. **Current Mark-to-Stop Exposure (`current_mark_to_stop_exposure_usd`):** Current marked equity at risk to the protective stop (observed transparently; optional explicit profit-protection cap supported).
+4. **Unrealized Profit Giveback (`unrealized_profit_giveback_usd`):** Portion of positive unrealized gains surrendered before hitting stop.
+5. **Mandatory Safety Violations:** Stop-loss removal (`CRITICAL_STOP_LOSS_REMOVED`), stop widening exceeding aggregate cap (`UNAUTHORIZED_STOP_WIDENING_EXCEEDS_AGGREGATE_RISK`), invalid contracts, and drawdown breaches remain fail-closed.
+
+Under `research-lifecycle-v3` (`engine/research/lifecycle.py`), 3 consecutive losses trigger a temporary 30-minute simulated-time `COOLDOWN` (`NO_TRADE_COOLDOWN_ACTIVE`, never wall-clock time), while `DRAWDOWN_HALTED`, `EMERGENCY_HALTED`, and `DATA_QUARANTINED` remain permanent halts across restarts. Live demo execution risk ceilings in `engine/execution/risk_gate.py` remain unchanged and independent.
