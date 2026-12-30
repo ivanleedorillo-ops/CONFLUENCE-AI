@@ -86,7 +86,8 @@ def _parse_utc(raw: str | None) -> datetime | None:
     if not raw:
         return None
     try:
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+        stamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
     except Exception:
         return None
 
@@ -453,6 +454,7 @@ class CausalReviewedEvidenceRetriever:
         include_scope_restricted: bool = False,
         forbid_holdout_derived: bool = True,
         limit: int = 10,
+        category_filter: str | None = None,
     ) -> dict[str, Any]:
         cutoff_dt = _parse_utc(decision_timestamp_utc)
         allowed_disps = set(ELIGIBLE_RETRIEVAL_DISPOSITIONS)
@@ -462,53 +464,61 @@ class CausalReviewedEvidenceRetriever:
         matched: list[dict[str, Any]] = []
         excluded_reasons: dict[str, int] = {}
 
-        def _excl(reason: str) -> None:
-            excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
-
+        diagnostics=[]
+        if limit < 0 or (decision_timestamp_utc and not cutoff_dt):
+            raise ValueError("Invalid retrieval bounds")
         for rec in self._records:
-            if rec.get("quarantined") or rec.get("category") == "INVALIDATED_FINDING" or rec.get("invalidated"):
-                _excl("quarantined_or_invalidated")
-                continue
-            disp = str(rec.get("review_disposition") or "")
-            if disp not in allowed_disps:
-                _excl(f"disposition_excluded:{disp or 'missing'}")
-                continue
-            if forbid_holdout_derived and rec.get("dataset_provenance", {}).get("holdout_accessed"):
-                _excl("holdout_derived_prohibited")
-                continue
-
-            # Anti-future temporal leakage check
-            if cutoff_dt is not None:
-                ev_utc = (
-                    (rec.get("permitted_temporal_scope") or {}).get("evidence_available_utc")
-                    or (rec.get("permitted_temporal_scope") or {}).get("exclusive_cutoff_utc")
-                    or rec.get("created_at_utc")
-                )
-                ev_dt = _parse_utc(ev_utc)
-                if ev_dt is None or ev_dt > cutoff_dt:
-                    _excl("temporal_leakage_denied")
-                    continue
-
-            conds = [str(c).upper() for c in (rec.get("applicable_market_conditions") or [])]
-            sid_up = str(rec.get("strategy_id") or "").upper()
-            if instrument:
-                iu = instrument.upper()
-                if iu not in sid_up and not any(iu in c for c in conds) and "ALL_LIVE_NVIDIA_PILOTS" not in conds:
-                    _excl("instrument_mismatch")
-                    continue
-            if timeframe:
-                tu = timeframe.upper()
-                if f"_{tu}" not in sid_up and not any(tu in c for c in conds) and "ALL_LIVE_NVIDIA_PILOTS" not in conds:
-                    _excl("timeframe_mismatch")
-                    continue
-            if strategy_family:
-                fu = strategy_family.upper()
-                if fu not in sid_up and not any(fu in c for c in conds):
-                    _excl("strategy_family_mismatch")
-                    continue
-
-            matched.append(rec)
-
+            disp=str(rec.get("review_disposition") or "")
+            prov=rec.get("dataset_provenance") or {}
+            temporal=rec.get("permitted_temporal_scope") or {}
+            available=_parse_utc(temporal.get("evidence_available_utc") or rec.get("created_at_utc"))
+            if rec.get("reviewed_at_utc") and cutoff_dt:
+                review_time=_parse_utc(rec["reviewed_at_utc"])
+                if not review_time or review_time>cutoff_dt:
+                    available=None
+            created=_parse_utc(rec.get("created_at_utc"))
+            temporal_ok=bool(available and (not cutoff_dt or (available<=cutoff_dt and (not created or created<=cutoff_dt))))
+            sid=str(rec.get("strategy_id") or "").upper()
+            family,_,pair=sid.partition(":")
+            tags={str(x).upper() for x in rec.get("applicable_market_conditions",[])}
+            pair=pair if "_" in pair else next((c for c in sorted(tags) if c.endswith(("_H1","_H4","_M15","_M30","_D1"))),"")
+            symbol,_,period=pair.partition("_")
+            im=not instrument or instrument.upper()==str(prov.get("instrument") or symbol).upper()
+            tf=not timeframe or timeframe.upper()==str(prov.get("timeframe") or period).upper()
+            fam=not strategy_family or strategy_family.upper()==family or strategy_family.upper() in tags
+            category=rec.get("category") or rec.get("original_category")
+            operational=category=="OPERATIONAL_LESSON" or rec.get("source_type")=="operational_audit"
+            scope=im and tf and fam and not (operational and (instrument or timeframe or strategy_family))
+            group = "operational" if operational else {
+                "REJECTED_HYPOTHESIS":"rejected_hypotheses","INCONCLUSIVE_FINDING":"unresolved_questions",
+                "RISK_POLICY_FINDING":"risk_policy","DATA_QUALITY_FINDING":"data_quality"
+            }.get(category,"strategy")
+            restricted=disp=="REVIEWED_SCOPE_RESTRICTED"
+            reason="included"
+            if rec.get("quarantined") or category=="INVALIDATED_FINDING" or rec.get("invalidated"):
+                reason="quarantined_or_invalidated"
+            elif prov.get("holdout_accessed") is not False or prov.get("holdout_derived") or rec.get("holdout_derived") or "holdout" in str(temporal.get("partition","")).lower() or "holdout" in str(prov.get("partition","")).lower():
+                reason="holdout_derived_prohibited"
+            elif disp not in allowed_disps:
+                reason=f"disposition_excluded:{disp or 'missing'}"
+            elif category_filter and category_filter!=group:
+                reason="category_mismatch"
+            elif not temporal_ok:
+                reason="temporal_leakage_denied"
+            elif restricted and not (instrument and timeframe and strategy_family and cutoff_dt):
+                reason="exact_scope_required"
+            elif not scope:
+                reason="instrument_mismatch" if not im else "timeframe_mismatch" if not tf else "strategy_family_mismatch" if not fam else "operational_only"
+            elif len(matched)>=limit:
+                reason="result_limit"
+            if reason=="included":
+                matched.append(rec)
+            else:
+                excluded_reasons[reason]=excluded_reasons.get(reason,0)+1
+            diagnostics.append(dict(id=rec.get("memory_proposal_id") or rec.get("original_proposal_id"),
+                priority=len(diagnostics)+1,review_status=disp,temporal_eligible=temporal_ok,scope_eligible=scope,
+                instrument_match=im,timeframe_match=tf,strategy_family_match=fam,
+                exposure=prov.get("exposure_status","unknown"),category=category,group=group,reason=reason))
         # Detect conflicts on same (strategy_id or hypothesis_id) with opposing categories — preserve BOTH!
         conflicts: list[dict[str, Any]] = []
         by_key: dict[str, list[dict[str, Any]]] = {}
@@ -537,9 +547,11 @@ class CausalReviewedEvidenceRetriever:
                 "strategy_family": strategy_family,
                 "decision_timestamp_utc": decision_timestamp_utc,
                 "include_scope_restricted": include_scope_restricted,
+                "category_filter":category_filter,
             },
             "matched_count": len(matched[:limit]),
             "records": matched[:limit],
             "conflicts_preserved": conflicts,
             "excluded_counts": excluded_reasons,
+            "candidates":diagnostics,
         }

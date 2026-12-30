@@ -12,7 +12,10 @@ Explicitly separates two fundamentally different stress methodologies:
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, Callable
+from dataclasses import replace
+from math import isfinite
+from engine.research.lineage import COST_FIELDS, differences, fingerprint
 
 import pandas as pd
 
@@ -89,6 +92,10 @@ def run_execution_aware_cost_stress(
     multipliers: tuple[float, ...] = DEFAULT_COST_MULTIPLIERS,
     schedule: InstrumentSessionSchedule | None = None,
     warmup_len: int = 0,
+    partition_id: str | None = None,
+    random_seed: int | None = None,
+    benchmark: str | None = None,
+    audit_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute full deterministic reruns at each cost multiplier, recording behavioral divergence."""
     if not base_spec.costs_known:
@@ -102,47 +109,83 @@ def run_execution_aware_cost_stress(
     base_avg_lots: float | None = None
     behavioral_divergence_detected = False
 
+    def configuration(frame, spec, config):
+        data = frame.drop(columns=["spread"], errors="ignore")
+        data_hash = fingerprint(
+            [list(data.columns), pd.util.hash_pandas_object(data, index=True).tolist()]
+        )
+        spread_hash = (
+            fingerprint(
+                pd.util.hash_pandas_object(frame["spread"], index=True).tolist()
+            )
+            if "spread" in frame
+            else None
+        )
+        return dict(
+            family=strategy.name,
+            version=strategy.version,
+            params=dict(strategy.params),
+            instrument=config.symbol,
+            timeframe=config.timeframe,
+            partition=partition_id or data_hash,
+            data_sha256=data_hash,
+            spread_sha256=spread_hash,
+            warmup=warmup_len,
+            config=config,
+            spec=spec,
+            risk=risk_policy,
+            lifecycle=lifecycle_policy,
+            schedule=schedule,
+            seed=random_seed,
+            benchmark=benchmark,
+        )
+
+    parent = configuration(df, base_spec, base_config)
+    parent_hash = fingerprint(parent)
+    if not multipliers or any(not isfinite(m) or m < 1 for m in multipliers):
+        raise ValueError("Invalid stress multiplier")
     for mult in multipliers:
         scaled_spec = base_spec.model_copy(
             update={
-                "commission_per_lot_round_turn": round(base_spec.commission_per_lot_round_turn * mult, 6),
-                "slippage_price_each_way": round(base_spec.slippage_price_each_way * mult, 6),
-                "other_cost_per_lot": round(base_spec.other_cost_per_lot * mult, 6),
+                name: getattr(base_spec, name) * mult
+                for name in (
+                    "commission_per_lot_round_turn",
+                    "slippage_price_each_way",
+                    "other_cost_per_lot",
+                )
             }
         )
-        # Scale bar spread column faithfully in a copy (never mutates caller df!)
         scaled_df = df.copy()
-        if "spread" in scaled_df.columns:
+        if mult != 1 and "spread" in scaled_df.columns:
             scaled_df["spread"] = scaled_df["spread"].astype(float) * mult
-        scaled_cfg = ReplayV3Config(
-            symbol=base_config.symbol,
-            timeframe=base_config.timeframe,
-            timeframe_seconds=base_config.timeframe_seconds,
-            initial_equity_usd=base_config.initial_equity_usd,
-            fixed_lots=base_config.fixed_lots,
-            stop_atr_mult=base_config.stop_atr_mult,
-            target_rr=base_config.target_rr,
-            trail_atr_mult=base_config.trail_atr_mult,
-            timeout_bars=base_config.timeout_bars,
-            structure_exit_bars=base_config.structure_exit_bars,
-            atr_period=base_config.atr_period,
+        scaled_cfg = replace(
+            base_config,
             fallback_spread_points=base_config.fallback_spread_points * mult,
-            point_size=base_config.point_size,
-            allowed_direction=base_config.allowed_direction,
-            overnight_policy=base_config.overnight_policy,
-            preserve_indicators_on_scheduled=base_config.preserve_indicators_on_scheduled,
-            reversal_exit=base_config.reversal_exit,
         )
-        # Allow wider spread threshold solely in cost-stress multiplier scaling so spread stress tests
-        # sizing/feasibility impact rather than silently dropping every bar unless spread truly breaches cap.
-        scaled_policy = risk_policy.model_copy(
-            update={"max_spread_price": max(risk_policy.max_spread_price, risk_policy.max_spread_price * mult)}
+        child = configuration(scaled_df, scaled_spec, scaled_cfg)
+        changed = differences(parent, child)
+        valid = (
+            fingerprint(parent) == parent_hash
+            and set(changed) <= COST_FIELDS
+            and (mult != 1 or not changed)
         )
+        audit = dict(
+            parent_sha256=parent_hash,
+            stressed_sha256=fingerprint(child),
+            allowed_changed_fields=sorted(COST_FIELDS),
+            actual_changed_fields=changed,
+            multiplier=mult,
+            validation="PASSED" if valid else "COST_STRESS_CONFIGURATION_MISMATCH",
+        )
+        if audit_sink:
+            audit_sink(audit.copy())
+        if not valid:
+            raise ValueError("COST_STRESS_CONFIGURATION_MISMATCH")
         res = run_research_v3_replay(
             df=scaled_df,
             strategy=strategy,
             spec=scaled_spec,
-            risk_policy=scaled_policy,
+            risk_policy=risk_policy,
             lifecycle_policy=lifecycle_policy,
             config=scaled_cfg,
             schedule=schedule,
@@ -157,14 +200,19 @@ def run_execution_aware_cost_stress(
             base_trades_n = res["total_trades"]
             base_avg_lots = avg_lots
         else:
-            if res["total_trades"] != base_trades_n or (base_avg_lots is not None and abs(avg_lots - base_avg_lots) > 1e-6):
+            if res["total_trades"] != base_trades_n or (
+                base_avg_lots is not None and abs(avg_lots - base_avg_lots) > 1e-6
+            ):
                 behavioral_divergence_detected = True
 
         scenarios.append(
             {
                 "stress_mode": "EXECUTION_AWARE_COST_STRESS",
                 "cost_multiplier": mult,
+                "configuration_audit": audit,
+                "coverage": res["coverage"],
                 "trade_count": res["total_trades"],
+                "expectancy_usd": res["expectancy_usd"],
                 "avg_lots": avg_lots,
                 "total_modeled_costs_usd": res["total_modeled_costs_usd"],
                 "net_profit_usd": res["net_profit_usd"],

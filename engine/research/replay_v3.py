@@ -175,6 +175,7 @@ def run_research_v3_replay(
         trades.append(
             {
                 "trade_id": trade_seq,
+                "trend_episode": entry_episode,
                 "entry_ms": int(open_entry_ms),
                 "exit_ms": int(ts_ms[bar_idx]),
                 "side": "long" if side == 1 else "short",
@@ -203,6 +204,7 @@ def run_research_v3_replay(
 
     prev_bar_ms: int | None = int(ts_ms[warmup_len - 1]) if warmup_len > 0 else None
 
+    episode = entry_episode = 0
     for i in range(warmup_len, len(work)):
         cur_ms = int(ts_ms[i])
         sp_pts = float(spreads_pts[i]) if (np.isfinite(spreads_pts[i]) and spreads_pts[i] > 0) else config.fallback_spread_points
@@ -335,6 +337,7 @@ def run_research_v3_replay(
                     )
                     open_target = prop.take_profit
                     open_entry_bar = i
+                    entry_episode = episode
                     open_entry_ms = cur_ms
                     open_exit_due = None
                 else:
@@ -391,6 +394,8 @@ def run_research_v3_replay(
 
         # Trailing / structure / timeout / reversal exits evaluated strictly at bar close -> execute next bar open
         bar_sig = int(signals[i])
+        if bar_sig != prev_bar_sig:
+            episode += 1
         if open_pos is not None:
             side = open_pos.side
             if config.trail_atr_mult is not None and np.isfinite(atr_arr[i]) and atr_arr[i] > 0:
@@ -438,7 +443,7 @@ def run_research_v3_replay(
             rearm_required_for_dir = 0
         prev_bar_sig = bar_sig
 
-    lifecycle.mark_completed(event_ms=int(ts_ms[-1]), reason="end_of_sample")
+    lifecycle.mark_completed(event_ms=int(ts_ms[i]), reason="end_of_sample")
 
     pnls = [t["net_pnl"] for t in trades]
     net_profit = round(balance - config.initial_equity_usd, 4)
@@ -448,7 +453,25 @@ def run_research_v3_replay(
     pf = round(sum(wins) / sum(losses), 4) if (losses and sum(losses) > 0) else None
     bars_scored = len(work) - warmup_len
 
+    processed = i - warmup_len + 1
+    termination = {"DRAWDOWN_HALTED":"RISK_POLICY_TERMINATION",
+                   "EMERGENCY_HALTED":"RISK_POLICY_TERMINATION",
+                   "DATA_QUARANTINED":"DATA_RELATED_TERMINATION"}.get(lifecycle.state.value,"FULL_PERIOD_COMPLETION")
+    actual_end = pd.Timestamp(int(ts_ms[i]),unit="ms",tz="UTC").isoformat()
+    intended_start = pd.Timestamp(int(ts_ms[warmup_len]),unit="ms",tz="UTC").isoformat()
+    coverage = dict(intended_start_utc=intended_start,actual_start_utc=intended_start,
+                    intended_end_utc=pd.Timestamp(int(ts_ms[-1]),unit="ms",tz="UTC").isoformat(),
+                    actual_end_utc=actual_end,available_bars=bars_scored,processed_bars=processed,
+                    coverage_pct=round(100*processed/bars_scored,6),termination=termination,
+                    termination_reason=lifecycle.halt_reason or "end_of_sample",
+                    drawdown_halt_utc=actual_end if lifecycle.state.value=="DRAWDOWN_HALTED" or "DRAWDOWN_LIMIT_BREACHED" in (lifecycle.halt_reason or "") else None,
+                    closed_trades=len(trades),rejected_trades=sum(rejection_counts.values()),
+                    exposure_bars=exposure_bars,observed_exposure_pct=round(100*exposure_bars/processed,4),
+                    evidence="INSUFFICIENT_EVIDENCE" if len(trades)<30 else "MINIMUM_TRADE_COUNT_MET")
+    from engine.research.qualification import dependence
     return {
+        "dependence": dependence(trades, termination=termination),
+        "coverage": coverage,
         "policy_version": risk_policy.policy_version,
         "lifecycle_policy_version": lifecycle_policy.policy_version,
         "entry_mode": config.entry_mode,
@@ -457,7 +480,7 @@ def run_research_v3_replay(
         "symbol": config.symbol,
         "timeframe": config.timeframe,
         "bars_scored": bars_scored,
-        "bars_processed": len(equity_curve),
+        "bars_processed": processed,
         "starting_equity_usd": config.initial_equity_usd,
         "ending_equity_usd": round(balance, 4),
         "net_profit_usd": net_profit,
