@@ -7,60 +7,107 @@ export function assetUrl(path: string): string {
   return `${base}${path.replace(/^\//, '')}`;
 }
 
-export interface CapabilityItem {
+export interface ProductPillar {
   title: string;
   tag: string;
   description: string;
 }
 
-export const CAPABILITIES: CapabilityItem[] = [
+export const PRODUCT_PILLARS: ProductPillar[] = [
   {
-    title: 'Historical Market Analysis',
-    tag: 'Read-Only Data',
+    title: 'Market Observation',
+    tag: 'XAUUSD Focus',
     description:
-      'Checksummed Parquet OHLCV archives with spread quality grading, maintenance/weekend gap classification, and cross-dataset overlap auditing.',
+      'Watch live gold prices, spreads, and multi-timeframe completed candlesticks from MetaTrader 5 locally without exposing execution authority.',
+  },
+  {
+    title: 'Evidence-Based Research',
+    tag: 'Five AI Roles',
+    description:
+      'Run timed local deterministic research sessions (5m to 60m) or separately authorized NVIDIA NIM sessions governed by strict evidence rules.',
   },
   {
     title: 'Deterministic Backtesting',
     tag: 'Reproducible Python',
     description:
-      'Next-bar-open execution engine with explicit bid/ask spread, slippage, round-turn commission, conservative intrabar SL/TP resolution, and cost sensitivity.',
+      'Every numerical metric is calculated in Python with next-bar-open fills, explicit spreads, slippage, commissions, and 1x–3x cost stress.',
   },
   {
-    title: 'Five-Agent Collaboration',
-    tag: 'Bounded Schemas',
-    description:
-      'Five specialized roles (Market, Strategy, Risk, Reviewer, Coordinator) backed by strict Pydantic schemas and a Deterministic Evidence Guard.',
-  },
-  {
-    title: 'Adaptive Research Memory',
-    tag: 'Append-Only JSONL',
-    description:
-      'Structured local memory with epistemic labels, holdout-leakage blocking, non-destructive correction overlays, and 2-axis failure classification.',
-  },
-  {
-    title: 'Scientific Experiment Tracking',
-    tag: '60/20/20 Protocol',
-    description:
-      'Chronological training/validation splits, sealed protected holdouts, passive benchmark comparisons, trial accounting, and honest negative-result retention.',
-  },
-  {
-    title: 'Guarded MT5 Demo Integration',
-    tag: 'Zero-DLL Bridge',
-    description:
-      'Isolated local file IPC with 21-field HMAC-SHA256 verification, single-instance EA lock, official ACCOUNT_TRADE_MODE_DEMO checks, and 5 distinct broker IDs.',
-  },
-  {
-    title: 'Dual-Engine Local Operation',
-    tag: 'Engine A + Engine B',
-    description:
-      'Engine A observes live MT5 markets and risk state while Engine B runs offline research, backtesting, and post-trade review without mutating frozen strategies.',
-  },
-  {
-    title: 'Deterministic Risk Governance',
+    title: 'Risk Management',
     tag: 'Fail-Closed Gate',
     description:
-      'Independent allocated strategy capital cap, strict 0.01-lot volume flooring, mandatory protective stop-loss, human override precedence, and non-liquidating emergency stop.',
+      'Caps strategy capital separately from demo balances, enforces strict 0.01-lot flooring without rounding upward, and requires protective stop-losses.',
+  },
+  {
+    title: 'Controlled Demo Execution',
+    tag: 'Demo-Only Bridge',
+    description:
+      'Native zero-DLL MQL5 bridge with HMAC-SHA256 verification, account-switch revocation, human override precedence, and permanent real-account blocking.',
+  },
+  {
+    title: 'Research Memory',
+    tag: 'Append-Only Ledger',
+    description:
+      'Preserves verified patterns, mistakes, rejected strategies, and correction overlays locally while keeping sealed holdouts strictly locked.',
+  },
+];
+
+export interface WorkflowStep {
+  step: number;
+  title: string;
+  summary: string;
+  detail: string;
+  safeguard: string;
+}
+
+export const HOW_IT_WORKS_STEPS: WorkflowStep[] = [
+  {
+    step: 1,
+    title: 'Observe',
+    summary: 'Connect MetaTrader 5 locally in read-only mode.',
+    detail:
+      'Engine A reads XAUUSD quotes, spreads, account verification, and completed candle bars through the local zero-DLL bridge while keeping broker orders disabled.',
+    safeguard: 'Real-money accounts are permanently blocked to read-only observation.',
+  },
+  {
+    step: 2,
+    title: 'Research',
+    summary: 'Generate falsifiable gold strategy hypotheses.',
+    detail:
+      'Five specialized research roles study gold regimes, select approved deterministic strategy templates, and critique exposure using training-scope memory only.',
+    safeguard: 'AI agents never write arbitrary executable code or access sealed holdouts.',
+  },
+  {
+    step: 3,
+    title: 'Test',
+    summary: 'Simulate deterministically with realistic execution costs.',
+    detail:
+      'Python evaluates every candidate across chronological training and validation windows under explicit spread, slippage, commission, and 1.5x–3.0x cost stress.',
+    safeguard: 'All numerical calculations come from deterministic Python, never LLM guesses.',
+  },
+  {
+    step: 4,
+    title: 'Validate',
+    summary: 'Apply strict statistical and drawdown gates.',
+    detail:
+      'Candidates must pass minimum sample size (>=30 train and >=30 validation trades), Holm-adjusted significance, Deflated Sharpe Ratio, and the 5% drawdown cap.',
+    safeguard: 'Shorter research runs never weaken qualification thresholds.',
+  },
+  {
+    step: 5,
+    title: 'Execute when authorized',
+    summary: 'Operate strictly on a verified MT5 demo account.',
+    detail:
+      'Only after a strategy earns independent validation and the operator explicitly reviews and signs a time-limited demo grant can bounded execution run.',
+    safeguard: 'Auto Trading stays Unavailable whenever any safety or strategy gate is unmet.',
+  },
+  {
+    step: 6,
+    title: 'Review',
+    summary: 'Audit outcomes and update structured memory.',
+    detail:
+      'Every trade records before-entry rationale, during-position events, manual overrides, and actual costs, keeping infrastructure tests separate from autonomous results.',
+    safeguard: 'Negative findings and rejected ideas are preserved honestly as scientific evidence.',
   },
 ];
 
@@ -76,67 +123,170 @@ export interface ScreenshotItem {
 export const SCREENSHOTS: ScreenshotItem[] = [
   {
     id: 'overview-light',
-    title: 'Unified Intelligence Overview',
-    category: 'Workspace',
+    title: 'Overview',
+    category: 'Daily Workspace',
     src: 'screenshots/overview-light.png',
-    alt: 'CONFLUENCE AI Unified Intelligence Overview workspace in Light Editorial theme showing synthetic demo sandbox telemetry and operator readiness sequence.',
-    caption: 'Command center showing live non-executing status, 10-step operator onboarding, and separated broker vs. allocated capital (Synthetic Demo Sandbox).',
+    alt: 'CONFLUENCE AI V2.1 Overview workspace in Light Editorial theme showing four primary controls, XAUUSD chart, and plain-English AI activity (Synthetic Sandbox).',
+    caption: 'Daily trader-first command screen with Power AI, Data Gathering, AI Research, Auto Trading status, XAUUSD chart, and live plain-English activity (Synthetic Sandbox).',
   },
   {
-    id: 'terminal-light',
-    title: 'MT5 Trading Terminal',
-    category: 'Workspace',
-    src: 'screenshots/terminal-light.png',
-    alt: 'CONFLUENCE AI Trading Terminal workspace showing interactive XAUUSD candlestick chart, quarantined feed warning, and guarded session controls.',
-    caption: 'Interactive candlestick chart with quarantine provenance banner and fail-closed session controls (Synthetic Demo Sandbox).',
+    id: 'trading-light',
+    title: 'Trading',
+    category: 'Gold Terminal',
+    src: 'screenshots/trading-light.png',
+    alt: 'CONFLUENCE AI V2.1 Trading workspace showing interactive XAUUSD candlestick chart with overlays and contextual Positions/History tabs (Synthetic Sandbox).',
+    caption: 'Chart-first XAUUSD terminal with M1–D1 selector, SMA/EMA overlays, bid/ask/spread display, and click-to-open Trade Explanation Drawer (Synthetic Sandbox).',
+  },
+  {
+    id: 'laboratory-research-light',
+    title: 'Research',
+    category: 'AI Laboratory',
+    src: 'screenshots/laboratory-research-light.png',
+    alt: 'CONFLUENCE AI V2.1 AI Laboratory Research tab with duration presets, progress tracking, and preserved scientific guardrails (Synthetic Sandbox).',
+    caption: 'Timed research control (Quick 5m, Standard 15m, Deep 30m, Extended 60m, Custom) defaulting to local deterministic analysis (Synthetic Sandbox).',
   },
   {
     id: 'agents-light',
-    title: 'AI Research Team',
-    category: 'Research',
+    title: 'AI Team',
+    category: 'AI Laboratory',
     src: 'screenshots/agents-light.png',
-    alt: 'CONFLUENCE AI Research Team workspace separating configured roles from live runtime worker activity and showing the 7-stage pipeline.',
-    caption: 'Five specialized research roles with honest DB Configured vs. live Runtime State separation and deterministic pipeline stages.',
+    alt: 'CONFLUENCE AI V2.1 Five-Agent Research Team showing trader-friendly roles and honest idle/unavailable external inference states (Synthetic Sandbox).',
+    caption: 'Five specialized research roles with plain-English duties and transparent Local Deterministic vs. grant-gated NVIDIA status (Synthetic Sandbox).',
   },
   {
-    id: 'learning-light',
-    title: 'Adaptive Learning Center',
-    category: 'Research',
-    src: 'screenshots/learning-light.png',
-    alt: 'CONFLUENCE AI Adaptive Learning Center showing epistemic distinction guide, verified memory counts, and correction overlays.',
-    caption: 'Epistemic taxonomy separating stored records, verified training-scope memory, unverified hypotheses, and quarantined evidence.',
+    id: 'data-library-light',
+    title: 'Data Library',
+    category: 'AI Laboratory',
+    src: 'screenshots/data-library-light.png',
+    alt: 'CONFLUENCE AI V2.1 Data Library showing XAUUSD primary datasets, locked sealed holdouts, and 2,721 locked quarantined observations (Synthetic Sandbox).',
+    caption: 'Checksummed gold historical library displaying locked sealed confirmation partitions and preserved read-only EURUSD archives (Synthetic Sandbox).',
   },
   {
-    id: 'backtesting-light',
-    title: 'Historical Backtesting',
-    category: 'Simulation',
-    src: 'screenshots/backtesting-light.png',
-    alt: 'CONFLUENCE AI Historical Backtesting ledger displaying honest mixed synthetic runs with locked protected holdouts.',
-    caption: 'Searchable deterministic simulation archive with locked protected holdouts and honest mixed/negative synthetic demonstration runs.',
+    id: 'performance-light',
+    title: 'Performance',
+    category: 'Analytics',
+    src: 'screenshots/performance-light.png',
+    alt: 'CONFLUENCE AI V2.1 Performance workspace showing mandatory 5-bucket evidence separation and honest empty state for autonomous demo trades (Synthetic Sandbox).',
+    caption: 'Independent performance filters separating Autonomous Demo Trades, Historical Backtests, Paper Simulation, Infrastructure Tests, and Manual Overrides (Synthetic Sandbox).',
   },
   {
-    id: 'risk-safety-light',
-    title: 'Risk & Safety Center',
+    id: 'account-settings-light',
+    title: 'Account Settings',
+    category: 'Settings',
+    src: 'screenshots/account-settings-light.png',
+    alt: 'CONFLUENCE AI V2.1 Trading Account Settings showing masked MT5 demo details, allocated capital configuration, and small-balance lot-flooring table (Synthetic Sandbox).',
+    caption: 'Password-free MT5 account detection, automatic switch protection, allocated capital cap, and small-balance sizing disclosure (Synthetic Sandbox).',
+  },
+  {
+    id: 'advanced-diagnostics-light',
+    title: 'Advanced Diagnostics',
     category: 'Governance',
-    src: 'screenshots/risk-safety-light.png',
-    alt: 'CONFLUENCE AI Risk and Safety Center featuring configured ceilings, read-only position sizing preview, and ten activation gates.',
-    caption: 'Configured deterministic loss caps, interactive read-only lot-flooring calculator, and transparent 10-gate demo readiness board.',
+    src: 'screenshots/advanced-diagnostics-light.png',
+    alt: 'CONFLUENCE AI V2.1 Advanced Diagnostics showing activation gates, clock checks, bridge protocol identity, and durable audit trail (Synthetic Sandbox).',
+    caption: 'Deep engineering visibility tucked cleanly into Settings — exposing gates, clock integrity, boot IDs, and audit logs without cluttering daily trading (Synthetic Sandbox).',
+  },
+];
+
+export interface AuthorityBoundary {
+  component: string;
+  role: string;
+  permitted: string;
+  prohibited: string;
+}
+
+export const AUTHORITY_BOUNDARIES: AuthorityBoundary[] = [
+  {
+    component: 'NVIDIA Research Agents (Optional)',
+    role: 'Structured hypothesis & review reasoning',
+    permitted: 'Propose hypotheses, select registered templates, critique risk, summarize evidence.',
+    prohibited: 'Zero broker access, zero order submission, zero code execution, zero holdout reads.',
   },
   {
-    id: 'overview-dark',
-    title: 'Deep Pine Dark Theme',
-    category: 'Design System',
-    src: 'screenshots/overview-dark.png',
-    alt: 'CONFLUENCE AI Unified Intelligence Overview rendered in Deep Pine Dark theme.',
-    caption: 'Cohesive Deep Pine dark mode harmonized with Dorillo Portfolio for extended low-glare local laboratory monitoring.',
+    component: 'Deterministic Backtesting (Python)',
+    role: 'Sole numerical truth authority',
+    permitted: 'Replay historical bars with explicit spread, slippage, commission, and statistical tests.',
+    prohibited: 'Never fabricates candles, never accesses sealed holdouts without authorization.',
   },
   {
-    id: 'mobile-overview',
-    title: 'Responsive Mobile Interface',
-    category: 'Responsive',
-    src: 'screenshots/mobile-overview.png',
-    alt: 'CONFLUENCE AI Overview adapted cleanly for 390px mobile viewport with zero horizontal overflow.',
-    caption: 'Single-column mobile layout with collapsible navigation drawer and accessible touch targets (390×844 verified).',
+    component: 'Risk Engine',
+    role: 'Fail-closed exposure & sizing gate',
+    permitted: 'Enforce allocated capital cap, <=1% trade risk, strict 0.01-lot flooring, and 5% DD halt.',
+    prohibited: 'Never rounds volume upward to force a trade on small demo balances.',
+  },
+  {
+    component: 'Execution Gateway & MQL5 Bridge',
+    role: 'Local-only authenticated demo transport',
+    permitted: 'Verify DEMO account mode, boot-ID-bound signed grants, and 5 independent broker IDs.',
+    prohibited: 'Real-money accounts permanently blocked; zero DLL imports; zero silent retries.',
+  },
+  {
+    component: 'Human Operator',
+    role: 'Final authority & manual precedence',
+    permitted: 'Start/stop lab, switch MT5 accounts, approve bounded demo grants, override trades in MT5.',
+    prohibited: 'Emergency Stop halts new entries cleanly without auto-liquidating open positions.',
+  },
+];
+
+export interface ExperimentMilestone {
+  number: number;
+  title: string;
+  objective: string;
+  status: 'Completed' | 'Not Ready' | 'Planned';
+  tone: 'success' | 'warning' | 'info';
+  detail: string;
+}
+
+export const SIX_EXPERIMENT_ROADMAP: ExperimentMilestone[] = [
+  {
+    number: 1,
+    title: 'Experiment 1',
+    objective: 'Native demo execution and human override',
+    status: 'Completed',
+    tone: 'success',
+    detail:
+      'Verified end-to-end native XAUUSD demo fill, 5-ID reconciliation, 0.31s manual stop-loss override detection, and halt-first manual closure (+$12.29 infrastructure test, permanently excluded from strategy metrics).',
+  },
+  {
+    number: 2,
+    title: 'Experiment 2',
+    objective: 'Dual-engine operational reliability',
+    status: 'Completed',
+    tone: 'success',
+    detail:
+      'Completed 120 continuous minutes of concurrent Engine A + Engine B operation with NTFS atomic recovery plus a 30-minute live passive soak (179/179 live heartbeats, 0 broker orders).',
+  },
+  {
+    number: 3,
+    title: 'Experiment 3',
+    objective: 'Autonomous XAUUSD demo trading',
+    status: 'Not Ready',
+    tone: 'warning',
+    detail:
+      'Currently blocked: zero XAUUSD strategies have passed statistical qualification yet (NO_VALIDATED_STRATEGY_AVAILABLE), alongside pending clock synchronization, boot-ID handshake, and explicit operator approval.',
+  },
+  {
+    number: 4,
+    title: 'Experiment 4',
+    objective: 'Repeated autonomous trading consistency',
+    status: 'Planned',
+    tone: 'info',
+    detail: 'Evaluate repeatable bounded XAUUSD demo behavior across multiple authorized sessions after Experiment 3 completes.',
+  },
+  {
+    number: 5,
+    title: 'Experiment 5',
+    objective: 'Controlled learning-effectiveness measurement',
+    status: 'Planned',
+    tone: 'info',
+    detail: 'Predeclared matched Arms A/B/C study comparing memory-assisted research vs. baseline under identical compute and data bounds.',
+  },
+  {
+    number: 6,
+    title: 'Experiment 6',
+    objective: 'Long-term system reliability and performance',
+    status: 'Planned',
+    tone: 'info',
+    detail: 'Extended XAUUSD reliability, broker cost calibration, and long-horizon risk governance verification.',
   },
 ];
 
@@ -151,128 +301,26 @@ export interface AgentRole {
 }
 
 export const AGENT_ROLES: AgentRole[] = [
-  {
-    id: 'market',
-    step: '01',
-    name: 'Market Analyst',
-    focus: 'Regime diagnostics & falsifiable hypotheses',
-    inputs: 'Training-only OHLCV summary features, autocorrelation, volatility, and spread quality grade.',
-    outputs: 'Structured falsifiable hypothesis with explicit assumptions and disconfirmation criteria.',
-    guardrail: 'Cannot read protected holdouts; Evidence Guard blocks contradictory autocorrelation claims.',
-  },
-  {
-    id: 'strategy',
-    step: '02',
-    name: 'Strategy Researcher',
-    focus: 'Approved template & parameter specification',
-    inputs: 'Market Analyst hypothesis plus verified training-scope research memory.',
-    outputs: 'Strict Pydantic selection from registered deterministic templates (no arbitrary code generation).',
-    guardrail: 'Cannot invent executable code or silently override operator-pinned experiment parameters.',
-  },
-  {
-    id: 'risk',
-    step: '03',
-    name: 'Risk Analyst',
-    focus: 'Execution-cost, exposure & failure-mode critique',
-    inputs: 'Deterministic contract size, per-lot vs. per-position commission, notional ratio, and stop rules.',
-    outputs: 'Adversarial risk critique challenging leverage, spread sensitivity, and regime fragility.',
-    guardrail: 'Evidence Guard checks unit accuracy; never overrides deterministic risk ceilings.',
-  },
-  {
-    id: 'backtester',
-    step: '04',
-    name: 'Deterministic Backtester (Python)',
-    focus: 'Sole authoritative numerical evaluator',
-    inputs: 'Checksummed Parquet series, pinned strategy parameters, spread/slippage/commission config.',
-    outputs: 'Exact trade ledger, realized & marked equity curves, drawdown, benchmark OOS excess, cost stress.',
-    guardrail: '100% deterministic Python simulation — LLM agents never compute or modify performance numbers.',
-  },
-  {
-    id: 'reviewer',
-    step: '05',
-    name: 'Backtest Reviewer',
-    focus: 'Out-of-sample scrutiny & overfitting detection',
-    inputs: 'Compact deterministic digest (cep_v1.5.2) with IS/OOS splits, walk-forward folds, and costs.',
-    outputs: 'Structured audit classifying weaknesses vs. infrastructure errors without cherry-picking.',
-    guardrail: 'Explicitly distinguishes negative profitability from relative benchmark outperformance.',
-  },
-  {
-    id: 'coordinator',
-    step: '06',
-    name: 'Research Coordinator',
-    focus: 'Evidence synthesis & next-step governance',
-    inputs: 'All agent outputs, Evidence Guard report, and authoritative deterministic simulation metrics.',
-    outputs: 'Final evidence-based conclusion persisted to append-only JSONL memory and human-approval queue.',
-    guardrail: 'Zero broker execution access; cannot auto-promote candidates or launch unattended runs.',
-  },
+  { id: 'market', step: '01', name: 'Market Analyst', focus: 'Studies market behavior', inputs: 'XAUUSD training-only OHLCV features & spread quality.', outputs: 'Falsifiable gold regime hypothesis.', guardrail: 'Cannot access sealed holdouts.' },
+  { id: 'strategy', step: '02', name: 'Strategy Researcher', focus: 'Develops trading ideas', inputs: 'Hypothesis + verified training-scope memory.', outputs: 'Approved deterministic template parameters.', guardrail: 'Zero arbitrary code execution.' },
+  { id: 'risk', step: '03', name: 'Risk Analyst', focus: 'Evaluates potential losses', inputs: 'Contract size, lot floor, stop rules, cost stress.', outputs: 'Adversarial exposure critique.', guardrail: 'Cannot override risk caps.' },
+  { id: 'reviewer', step: '04', name: 'Backtest Reviewer', focus: 'Checks historical results', inputs: 'Deterministic Python IS/OOS & stress digest.', outputs: 'Statistical & drawdown qualification audit.', guardrail: 'Cannot fabricate metrics.' },
+  { id: 'coordinator', step: '05', name: 'Research Coordinator', focus: 'Summarizes findings', inputs: 'All agent outputs & deterministic metrics.', outputs: 'Append-only memory entry & follow-up proposal.', guardrail: 'Zero broker execution authority.' },
 ];
 
-export const LEARNING_STEPS = [
-  { step: '01', name: 'Observe', desc: 'Collect checksummed historical archives or read-only MT5 market diagnostics.' },
-  { step: '02', name: 'Analyze', desc: 'Compute deterministic market features, spread quality, and regime statistics.' },
-  { step: '03', name: 'Test', desc: 'Run reproducible next-bar-open backtests with explicit execution-cost sensitivity.' },
-  { step: '04', name: 'Review', desc: 'Audit results across all five roles and classify failures vs. strategy weaknesses.' },
-  { step: '05', name: 'Remember', desc: 'Append verified findings and correction overlays to local JSONL research memory.' },
-  { step: '06', name: 'Propose', desc: 'Generate falsifiable follow-up hypotheses scoped strictly to training partitions.' },
-  { step: '07', name: 'Validate', desc: 'Require explicit operator approval before running new tests or advancing stages.' },
-];
-
-export interface RoadmapMilestone {
-  version: string;
-  title: string;
-  status: 'Implemented' | 'Offline Verified' | 'Live Non-Executing Verified' | 'Live Demo Infra Verified' | 'Pending Authorization';
-  tone: 'success' | 'info' | 'warning';
-  detail: string;
-}
-
-export const ROADMAP_ITEMS: RoadmapMilestone[] = [
-  {
-    version: 'V1.0 – V1.5',
-    title: 'Deterministic Engine, Evidence Guard & Multi-Year Library',
-    status: 'Implemented',
-    tone: 'success',
-    detail: 'Reproducible backtesting, 5-agent schemas, hard token budgets, pre-exposure 60/20/20 partitions, and 291,515 registered historical bars.',
-  },
-  {
-    version: 'V1.6 – V1.7.3',
-    title: 'Adaptive Memory, Trial Accounting & Protected Paper Replay',
-    status: 'Offline Verified',
-    tone: 'success',
-    detail: 'Append-only memory with correction overlays, failure taxonomy, V1.6.2 matched learning harness, and 21 frozen V1.7.3 experimental arms (awaiting separate run approval).',
-  },
-  {
-    version: 'V1.8 – V1.9.2b',
-    title: 'Unified Workspace, Clock Verification & Native Demo Infrastructure Proof',
-    status: 'Live Demo Infra Verified',
-    tone: 'info',
-    detail: '14-page Dorillo-aligned workspace, winter-only UTC+2 clock normalization, `.cmd.txt` authenticated IPC, and verified single-trade native demo fill + manual SL override + halt-first closure (classified exclusively as infrastructure test; not strategy profitability).',
-  },
-  {
-    version: 'V1.9.3 – V2.0-rc1',
-    title: 'Autonomous Dual-Engine Supervision, Isolation & Bounded Demo Runtime',
-    status: 'Offline Verified',
-    tone: 'success',
-    detail: 'Engine A 11-state lifecycle & passive disconnect recovery, Engine B 13-state workload & storage/env isolation, 16 GB local Resource Guard, hard memory_eligible gate, 6 separated performance buckets, and V1.9.5 bounded autonomous demo runtime.',
-  },
-  {
-    version: 'Next Gate',
-    title: '2-Hour Live Observation, Strategy Validation & Matched Learning Benchmark',
-    status: 'Pending Authorization',
-    tone: 'warning',
-    detail: 'Awaits separate operator authorizations for 2-hour read-only soak, V1.7.3/V1.6.2 historical studies, and supervised demo cohorts once a strategy passes validation. Real-money execution remains permanently prohibited.',
-  },
+export const TECH_STACK = [
+  { layer: 'Web Workspace', stack: 'Laravel 13 · Inertia · React 19 · TypeScript · Tailwind CSS 4 · Vite 7' },
+  { layer: 'Quantitative Engine', stack: 'Python 3.12 · Pandas · NumPy · PyArrow Parquet · Pydantic v2' },
+  { layer: 'Native MT5 Bridge', stack: 'MQL5 Zero-DLL Expert Advisor · Local HMAC-SHA256 `.cmd.txt` IPC' },
+  { layer: 'Storage & Memory', stack: 'MariaDB / SQLite · Atomic NTFS Checkpoints · Append-Only JSONL Ledgers' },
+  { layer: 'Optional AI Reasoning', stack: 'Local Deterministic Default · Opt-In Grant-Gated NVIDIA NIM (Qwen 4)' },
 ];
 
 export const DOC_LINKS = [
-  { title: 'Installation & Quick Start', desc: 'Windows 11 / XAMPP / Python 3.12 setup and zero-credential synthetic demo.', href: `${REPO_URL}#quick-start` },
-  { title: 'V2.0 Release Architecture & Acceptance', desc: 'Engine A/B lifecycles, isolation boundaries, learning semantics, and release criteria.', href: `${REPO_URL}/blob/main/docs/V2_0_INTEGRATED_RELEASE_REPORT.md` },
-  { title: 'System Architecture', desc: 'Dual-engine separation, local storage boundaries, and component contracts.', href: `${REPO_URL}/blob/main/docs/ARCHITECTURE.md` },
-  { title: 'Research Methodology', desc: 'Chronological splits, protected holdouts, benchmark discipline, and cost realism.', href: `${REPO_URL}/blob/main/docs/RESEARCH_METHODOLOGY.md` },
-  { title: 'Native MT5 Integration', desc: 'Zero-DLL MQL5 bridge, `.cmd.txt` HMAC-SHA256 IPC, and 5-ID reconciliation.', href: `${REPO_URL}/blob/main/docs/MT5_INTEGRATION.md` },
-  { title: 'Demo Execution Runbook', desc: 'Non-circular 10-point activation gates and halt-first verification procedures.', href: `${REPO_URL}/blob/main/docs/DEMO_EXECUTION_RUNBOOK.md` },
-  { title: 'Risk Management Policy', desc: 'Allocated capital cap, strict 0.01-lot flooring, loss breakers, and manual override.', href: `${REPO_URL}/blob/main/docs/RISK_MANAGEMENT.md` },
-  { title: 'Clock Recovery Runbook', desc: 'Windows Time diagnostics, MetaQuotes-Demo winter policy, and DST rules.', href: `${REPO_URL}/blob/main/docs/CLOCK_RECOVERY_RUNBOOK.md` },
-  { title: 'Local Operation Guide', desc: 'Headless Engine A & Engine B PowerShell supervision and clean shutdown.', href: `${REPO_URL}/blob/main/docs/LOCAL_OPERATION_GUIDE.md` },
-  { title: 'Changelog', desc: 'Versioned history of verified engineering milestones from V1.0 through V2.0.0-rc1.', href: `${REPO_URL}/blob/main/CHANGELOG.md` },
-  { title: 'Roadmap & Status', desc: 'Honest separation of implemented, verified, and pending-authorization work.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
+  { title: 'README & Quick Start', desc: 'Complete V2.1 overview, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
+  { title: 'System Architecture', desc: 'Engine A / Engine B separation, authority boundaries, and local storage design.', href: `${REPO_URL}/blob/main/docs/ARCHITECTURE.md` },
+  { title: 'Research Methodology', desc: 'Chronological splits, locked holdouts, statistical qualification, and cost realism.', href: `${REPO_URL}/blob/main/docs/RESEARCH_METHODOLOGY.md` },
+  { title: 'Native MT5 Integration', desc: 'Zero-DLL MQL5 bridge, authenticated local IPC, and 5-ID reconciliation.', href: `${REPO_URL}/blob/main/docs/MT5_INTEGRATION.md` },
+  { title: 'Risk Management Policy', desc: 'Allocated capital cap, strict 0.01-lot flooring, and manual override precedence.', href: `${REPO_URL}/blob/main/docs/RISK_MANAGEMENT.md` },
+  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.1 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
 ];
