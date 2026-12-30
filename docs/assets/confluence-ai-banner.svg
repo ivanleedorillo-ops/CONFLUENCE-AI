@@ -97,7 +97,7 @@
     <g transform="translate(68, 66)">
       <!-- Eyebrow rule -->
       <rect x="0" y="10" width="32" height="2.5" rx="1.25" fill="#146043" />
-      <text x="44" y="16" font-family="DM Sans, Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700" letter-spacing="2.2" fill="#146043">V2.1 TRADER-FIRST QUANTITATIVE LABORATORY · XAUUSD GOLD</text>
+      <text x="44" y="16" font-family="DM Sans, Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700" letter-spacing="2.2" fill="#146043">V2.1.1 REAL-TIME GOLD QUANTITATIVE LABORATORY · XAUUSD</text>
 
       <!-- CONFLUENCE AI Spark Brand Mark (exact web/public/brand/brand-mark.svg geometry) -->
       <g transform="translate(0, 44)">
@@ -137,7 +137,7 @@
         </g>
       </g>
 
-      <text x="0" y="274" font-family="DM Sans, Segoe UI, system-ui, sans-serif" font-size="13.5" fill="#5d6a62">Five-page trader-first workspace · Four live controls · Deterministic Python backtesting · XAUUSD focus · Real-money prohibited</text>
+      <text x="0" y="274" font-family="DM Sans, Segoe UI, system-ui, sans-serif" font-size="13.5" fill="#5d6a62">Five-page workspace · TradingView Lightweight Charts · Read-only MT5 feed · Deterministic backtesting · Real-money prohibited</text>
     </g>
   </g>
 

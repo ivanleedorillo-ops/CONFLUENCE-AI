@@ -109,3 +109,10 @@ The scoped provider reserves a request in the shared V2 ledger before dispatch. 
 The dashboard reads local operation records and validates final report digests. A separate worker snapshot describes current activity. The existing API field names preserve compatibility with older clients. The local release label tracks the application version independently of the bridge protocol.
 
 Research replays record both intended and actual intervals. Cost stress derives a complete configuration and checks the changed fields before execution. The lineage registry distinguishes exact matches, controlled changes and descriptive comparisons. Reviewed evidence stays isolated until explicitly admitted.
+
+---
+
+### V2.1.1 — Read-Only Real-Time Operational Chart Pipeline
+
+- **Visualization Isolation:** The operational charting layer (`engine/execution/chart_feed.py` -> `<data_root>/chart_buffer/` -> `ChartDataController` -> `GET /api/v21/chart/{snapshot,updates,history}` -> `useLiveGoldChart.ts` -> locally bundled `lightweight-charts@5.4.0`) is strictly read-only. Forming candles are permitted exclusively for visual display (`chart_forming_candle_display = permitted_when_valid`) while strategies remain restricted to completed bars (`forming_candle_strategy_input = prohibited`), broker orders remain impossible (`chart_to_broker_execution = prohibited`), and sealed holdout archives / research memory remain physically isolated.
+- **Persistent Single-Session Read-Only Observer:** `run_chart_feed_daemon()` holds one read-only `MT5ReadOnlyAdapter` session (zero per-poll Python spawns, zero repeated `mt5.initialize()`/`shutdown()` calls, auto-exit on idle), observes `symbol_info_tick` (~250 ms), reconciles forming bars & broker-aligned `M1–D1` rollovers via `copy_rates_from_pos(pos=0, count=3)` (~1.25 s), preserves `SYMBOL_CHART_MODE_BID` vs. `LAST` conventions without fabricating volume, enforces quote-bar session consistency, and invalidates caches automatically on account/server/terminal switches via SHA-256 `context_id`.
