@@ -4,6 +4,14 @@ All notable milestones and verified engineering changes for **CONFLUENCE AI** ar
 
 ---
 
+## [V2.0.0-rc5] — Inference Reliability & Research Integrity (2026-12-31)
+
+- Added scoped request deadlines, conservative role budgets, structured response checks and bounded SSE parsing for offline verification. Live streaming requires capability evidence and explicit authorization.
+- Preserved unknown usage after dispatch. A catalog listing confirms availability in the catalog only. Operation 07 ended partially completed after the first inference timed out.
+- Fixed execution-aware cost stress to preserve all non-cost controls. Added canonical lineage checks, coverage reporting and dependence diagnostics.
+- Added isolated evidence review and per-candidate retrieval diagnostics. The dashboard reads sealed operation records and reports the worker independently.
+- Operation 07A awaits separate authorization. Operation 07B depends on a successful minimal verification. Execution authority remains denied.
+
 ## [V2.0.0-rc4] — Live AI Research Activation & Evidence Intelligence (2026-12-30)
 
 ### Motivation (Operation 06 Verified Findings & NVIDIA Catalog-Grant Blocker)

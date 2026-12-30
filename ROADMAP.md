@@ -44,4 +44,4 @@
 2. **Sealed Final Holdout Evaluation (Strictly Gated):** Unseal protected final holdout partitions ONLY if a future Operation 07 arm achieves `VALIDATION_CANDIDATE` (`10/10` frozen gates) and receives explicit separate holdout authorization.
 3. **Optional Administrative OS Isolation Approval:** Authorize creation of a dedicated least-privilege Windows service account (`confluence_engine_b`) and NTFS deny ACLs for OS-principal separation beyond the verified `8/8` restricted subprocess guard.
 4. **Experiment 3 — Bounded Autonomous MT5 Demo Execution (Strictly Gated):** Only after independent holdout confirmation, live non-executing verification, and fresh per-session operator authorization (`<= 0.01` lots, `<= 0.25%` / `\$25` risk, mandatory SL, `0` retries; real-money execution remains permanently prohibited).
-5. **Public Publication Approval:** Review local sanitized V2.0.0-rc4 commits before authorizing any push to `origin/main` or public GitHub Pages update.
+5. **Public Publication Approval:** Review local sanitized V2.0.0-rc5 commits before authorizing any push to `origin/main` or public GitHub Pages update.

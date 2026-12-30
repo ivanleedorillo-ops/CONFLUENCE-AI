@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "confluence-ai-research"
-version = "1.6.0a1"
+version = "2.0.0rc5"
 description = "CONFLUENCE AI local-first multi-agent historical market research laboratory and deterministic backtesting engine (research & simulation only)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
