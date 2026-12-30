@@ -35,12 +35,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from agents.external_request_policy import (
+    ExternalRequestCategory,
+    RequestLifecycleState,
+    normalize_request_category,
+)
 from agents.process_lock import (
     get_current_process_identity,
     get_process_creation_time,
     verify_process_ownership,
 )
 from engine.storage import ResearchStorage
+
+LEDGER_SCHEMA_VERSION_ID = "shared-external-budget-ledger-v2"
 
 
 class BudgetLimitExceededError(RuntimeError):
@@ -61,11 +68,14 @@ class CorruptedBudgetLedgerError(RuntimeError):
 
 @dataclass
 class BudgetPolicy:
-    """Safe default V1.4.1 scheduling and resource limits."""
+    """Safe default scheduling and category-aware external resource limits (`shared-external-budget-ledger-v2`)."""
 
     max_concurrent_experiments: int = 1
     max_queue_depth: int = 20
     max_requests_per_job: int = 5
+    max_catalog_requests_per_job: int = 1
+    max_inference_requests_per_job: int = 5
+    max_total_http_requests_per_job: int = 6
     max_tokens_per_job: int = 12000
     max_job_duration_seconds: int = 660
     automatic_external_retries: int = 0
@@ -73,6 +83,10 @@ class BudgetPolicy:
     min_interval_between_experiments_seconds: int = 60
     daily_api_request_limit: int = 50
     daily_token_limit: int = 60000
+    # V2.0.0-rc4 conservative pilot daily ceilings (catalog counts toward total daily HTTP!)
+    daily_inference_request_limit: int = 25
+    daily_total_http_request_limit: int = 25
+    daily_inference_token_limit: int = 50000
     storage_quota_mb: int = 2048
     max_consecutive_failures: int = 3
     broker_orders_prohibited: bool = True
@@ -91,6 +105,15 @@ class ActiveReservation:
     pid: int | None = None
     process_create_time: int | None = None
     created_at_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    catalog_requests_reserved: int = 0
+    inference_requests_reserved: int | None = None
+    max_catalog_requests: int = 0
+    max_inference_requests: int = 5
+    max_total_http_requests: int = 5
+
+    def __post_init__(self) -> None:
+        if self.inference_requests_reserved is None:
+            self.inference_requests_reserved = max(0, int(self.requests_reserved) - int(self.catalog_requests_reserved))
 
 
 class SharedBudgetLedger:
@@ -162,6 +185,7 @@ class SharedBudgetLedger:
     def _default_doc(self) -> dict[str, Any]:
         return {
             "schema_version": 2,
+            "ledger_schema_version": LEDGER_SCHEMA_VERSION_ID,
             "policy": asdict(BudgetPolicy()),
             "emergency_stop": False,
             "emergency_stop_reason": None,
@@ -172,6 +196,7 @@ class SharedBudgetLedger:
             "in_flight_requests": [],
             "unresolved_requests": [],
             "reconciled_requests": {},
+            "failed_before_dispatch_requests": {},
             "late_reconciliations": [],
             "integrity_warnings": [],
             "reconciled_telemetry_baselines": {},
@@ -230,6 +255,9 @@ class SharedBudgetLedger:
             doc["reconciled_telemetry_baselines"] = {}
         if not isinstance(doc.get("budget_violations"), list):
             doc["budget_violations"] = []
+        if not isinstance(doc.get("failed_before_dispatch_requests"), dict):
+            doc["failed_before_dispatch_requests"] = {}
+        doc["ledger_schema_version"] = LEDGER_SCHEMA_VERSION_ID
         return doc
 
     def _write_doc_unlocked(self, doc: dict[str, Any]) -> None:
@@ -251,11 +279,25 @@ class SharedBudgetLedger:
                 "background_jobs": 0,
                 "api_requests": 0,
                 "api_tokens": 0,
+                "catalog_requests_dispatched": 0,
+                "catalog_requests_confirmed": 0,
+                "inference_requests_dispatched": 0,
+                "inference_requests_confirmed": 0,
+                "total_http_requests_confirmed": 0,
+                "input_tokens_confirmed": 0,
+                "output_tokens_confirmed": 0,
                 "released_unused_tokens": 0,
                 "budget_violation_count": 0,
                 "confirmed_request_ids": [],
             }
             doc["days"][day_key] = bucket
+        bucket.setdefault("catalog_requests_dispatched", 0)
+        bucket.setdefault("catalog_requests_confirmed", 0)
+        bucket.setdefault("inference_requests_dispatched", int(bucket.get("api_requests", 0)))
+        bucket.setdefault("inference_requests_confirmed", int(bucket.get("api_requests", 0)))
+        bucket.setdefault("total_http_requests_confirmed", int(bucket.get("api_requests", 0)))
+        bucket.setdefault("input_tokens_confirmed", 0)
+        bucket.setdefault("output_tokens_confirmed", 0)
         bucket.setdefault("released_unused_tokens", 0)
         bucket.setdefault("budget_violation_count", 0)
         bucket.setdefault("confirmed_request_ids", [])
@@ -417,6 +459,52 @@ class SharedBudgetLedger:
         avail_reqs = max(0, req_limit - confirmed_reqs - reserved_reqs - unresolved_reqs)
         avail_toks = max(0, tok_limit - confirmed_toks - reserved_toks - unresolved_toks)
 
+        # Category-aware V2 accounting (catalog counts toward total daily HTTP, consumes 0 inference tokens!)
+        cat_confirmed = int(day.get("catalog_requests_confirmed", 0))
+        inf_confirmed = baseline_reqs + int(day.get("inference_requests_confirmed", day.get("api_requests", 0)))
+        cat_reserved = sum(
+            int(r.get("catalog_requests_reserved", 0))
+            for r in doc["active_reservations"]
+            if (r.get("day_utc") or day_key) == day_key
+        ) + sum(
+            1
+            for req in doc["in_flight_requests"]
+            if (req.get("day_utc") or day_key) == day_key
+            and str(req.get("job_id")) not in active_job_ids
+            and req.get("request_category") == ExternalRequestCategory.CATALOG_DISCOVERY.value
+        )
+        inf_reserved = sum(
+            int(
+                r.get(
+                    "inference_requests_reserved",
+                    max(0, int(r.get("requests_reserved", 0)) - int(r.get("catalog_requests_reserved", 0))),
+                )
+            )
+            for r in doc["active_reservations"]
+            if (r.get("day_utc") or day_key) == day_key
+        ) + sum(
+            1
+            for req in doc["in_flight_requests"]
+            if (req.get("day_utc") or day_key) == day_key
+            and str(req.get("job_id")) not in active_job_ids
+            and req.get("request_category", ExternalRequestCategory.CHAT_COMPLETION_INFERENCE.value)
+            == ExternalRequestCategory.CHAT_COMPLETION_INFERENCE.value
+        )
+        unresolved_cat = sum(
+            1
+            for u in doc["unresolved_requests"]
+            if (u.get("day_utc") or day_key) == day_key
+            and u.get("request_category") == ExternalRequestCategory.CATALOG_DISCOVERY.value
+        )
+        unresolved_inf = unresolved_reqs - unresolved_cat
+
+        rc4_daily_http_limit = min(req_limit, int(pol.get("daily_total_http_request_limit", 25)))
+        rc4_daily_inf_limit = min(req_limit, int(pol.get("daily_inference_request_limit", 25)))
+        rc4_daily_tok_limit = min(tok_limit, int(pol.get("daily_inference_token_limit", 50000)))
+        rc4_avail_http = max(0, rc4_daily_http_limit - confirmed_reqs - reserved_reqs - unresolved_reqs)
+        rc4_avail_inf = max(0, rc4_daily_inf_limit - inf_confirmed - inf_reserved - unresolved_inf)
+        rc4_avail_toks = max(0, rc4_daily_tok_limit - confirmed_toks - reserved_toks - unresolved_toks)
+
         return {
             "date_utc": day_key,
             "baseline_imported_requests": baseline_reqs,
@@ -435,6 +523,29 @@ class SharedBudgetLedger:
             "daily_api_request_limit": req_limit,
             "daily_token_limit": tok_limit,
             "budget_violation_count": int(day.get("budget_violation_count", 0)),
+            "category_accounting": {
+                "ledger_schema_version": LEDGER_SCHEMA_VERSION_ID,
+                "catalog_requests_reserved": cat_reserved,
+                "catalog_requests_dispatched": int(day.get("catalog_requests_dispatched", 0)),
+                "catalog_requests_confirmed": cat_confirmed,
+                "inference_requests_reserved": inf_reserved,
+                "inference_requests_dispatched": int(day.get("inference_requests_dispatched", 0)),
+                "inference_requests_confirmed": inf_confirmed,
+                "total_http_requests_reserved": reserved_reqs,
+                "total_http_requests_confirmed": confirmed_reqs,
+                "input_tokens_confirmed": int(day.get("input_tokens_confirmed", 0)),
+                "output_tokens_confirmed": int(day.get("output_tokens_confirmed", 0)),
+                "total_inference_tokens_confirmed": confirmed_toks,
+                "unresolved_catalog_requests": unresolved_cat,
+                "unresolved_inference_requests": unresolved_inf,
+                "unresolved_tokens": unresolved_toks,
+                "rc4_daily_http_limit": rc4_daily_http_limit,
+                "rc4_daily_inference_limit": rc4_daily_inf_limit,
+                "rc4_daily_token_limit": rc4_daily_tok_limit,
+                "rc4_available_daily_http_requests": rc4_avail_http,
+                "rc4_available_daily_inference_requests": rc4_avail_inf,
+                "rc4_available_daily_inference_tokens": rc4_avail_toks,
+            },
         }
 
     def compute_storage_usage_bytes(self) -> int:
@@ -452,12 +563,18 @@ class SharedBudgetLedger:
             "max_concurrent_experiments": (1, 1),
             "max_queue_depth": (1, 100),
             "max_requests_per_job": (1, 20),
+            "max_catalog_requests_per_job": (0, 1),
+            "max_inference_requests_per_job": (1, 5),
+            "max_total_http_requests_per_job": (1, 6),
             "max_tokens_per_job": (500, 100000),
             "max_job_duration_seconds": (60, 900),
             "daily_job_limit": (1, 200),
             "min_interval_between_experiments_seconds": (0, 86400),
             "daily_api_request_limit": (1, 1000),
             "daily_token_limit": (1000, 500000),
+            "daily_inference_request_limit": (1, 25),
+            "daily_total_http_request_limit": (1, 25),
+            "daily_inference_token_limit": (1000, 50000),
             "storage_quota_mb": (10, 100000),
             "max_consecutive_failures": (1, 20),
         }
@@ -529,6 +646,7 @@ class SharedBudgetLedger:
         job_id: str,
         requests_needed: int = 0,
         tokens_needed: int = 0,
+        catalog_requests_needed: int = 0,
         enforce_min_interval: bool = True,
         owner_id: str | None = None,
         record_process_identity: bool = True,
@@ -590,22 +708,43 @@ class SharedBudgetLedger:
                 )
 
             acct = self._day_accounting(doc, today)
-            if requests_needed > 0 or tokens_needed > 0:
-                if requests_needed > int(pol["max_requests_per_job"]):
+            cat_needed = max(0, int(catalog_requests_needed))
+            inf_needed = max(0, int(requests_needed))
+            total_http_needed = cat_needed + inf_needed
+            if total_http_needed > 0 or tokens_needed > 0:
+                if cat_needed > int(pol.get("max_catalog_requests_per_job", 1)):
                     raise BudgetLimitExceededError(
-                        f"Requested job API calls ({requests_needed}) exceed per-job cap ({pol['max_requests_per_job']})."
+                        f"Requested catalog calls ({cat_needed}) exceed per-job catalog cap ({pol.get('max_catalog_requests_per_job', 1)})."
+                    )
+                if inf_needed > int(pol["max_requests_per_job"]):
+                    raise BudgetLimitExceededError(
+                        f"Requested job API calls ({inf_needed}) exceed per-job cap ({pol['max_requests_per_job']})."
+                    )
+                if cat_needed > 0 and total_http_needed > int(pol.get("max_total_http_requests_per_job", 6)):
+                    raise BudgetLimitExceededError(
+                        f"Requested total HTTP calls ({total_http_needed}) exceed per-job total HTTP cap ({pol.get('max_total_http_requests_per_job', 6)})."
                     )
                 if tokens_needed > int(pol["max_tokens_per_job"]):
                     raise BudgetLimitExceededError(
                         f"Requested job token budget ({tokens_needed}) exceeds per-job cap ({pol['max_tokens_per_job']})."
                     )
-                if requests_needed > acct["available_requests"]:
+                eff_avail_reqs = (
+                    min(acct["available_requests"], acct["category_accounting"]["rc4_available_daily_http_requests"])
+                    if cat_needed > 0
+                    else acct["available_requests"]
+                )
+                eff_avail_toks = (
+                    min(acct["available_tokens"], acct["category_accounting"]["rc4_available_daily_inference_tokens"])
+                    if cat_needed > 0
+                    else acct["available_tokens"]
+                )
+                if total_http_needed > eff_avail_reqs:
                     raise BudgetLimitExceededError(
                         f"Shared daily API request budget insufficient (confirmed={acct['confirmed_requests']}, "
                         f"reserved={acct['reserved_requests']}, unresolved={acct['unresolved_requests']}, "
-                        f"requested={requests_needed}, limit={acct['daily_api_request_limit']})."
+                        f"requested={total_http_needed}, limit={acct['daily_api_request_limit']})."
                     )
-                if tokens_needed > acct["available_tokens"]:
+                if tokens_needed > eff_avail_toks:
                     raise BudgetLimitExceededError(
                         f"Shared daily API token budget insufficient (confirmed={acct['confirmed_tokens']}, "
                         f"reserved={acct['reserved_tokens']}, unresolved={acct['unresolved_tokens']}, "
@@ -625,13 +764,18 @@ class SharedBudgetLedger:
                 reservation_id=f"res-{uuid.uuid4().hex[:10]}",
                 source=source,
                 job_id=job_id,
-                requests_reserved=max(0, int(requests_needed)),
+                requests_reserved=total_http_needed,
                 tokens_reserved=max(0, int(tokens_needed)),
                 day_utc=today,
                 owner_id=owner_id,
                 hostname=hostname,
                 pid=pid,
                 process_create_time=create_time,
+                catalog_requests_reserved=cat_needed,
+                inference_requests_reserved=inf_needed,
+                max_catalog_requests=cat_needed,
+                max_inference_requests=inf_needed if inf_needed > 0 else int(pol["max_requests_per_job"]),
+                max_total_http_requests=total_http_needed if total_http_needed > 0 else int(pol["max_requests_per_job"]),
             )
             active_res.append(asdict(res))
             self._write_doc_unlocked(doc)
@@ -650,8 +794,20 @@ class SharedBudgetLedger:
         reserved_tokens: int,
         model: str,
         grant_id: str | None = None,
+        request_category: str | ExternalRequestCategory = ExternalRequestCategory.CHAT_COMPLETION_INFERENCE,
+        http_method: str | None = None,
+        endpoint_path: str | None = None,
+        enforce_v2_caps: bool = False,
+        max_catalog_requests_for_job: int | None = None,
+        max_inference_requests_for_job: int | None = None,
+        max_total_http_requests_for_job: int | None = None,
     ) -> dict[str, Any]:
-        """Persist per-request reservation BEFORE dispatching HTTP call (handles UTC midnight rollover safely)."""
+        """Persist durable per-request reservation BEFORE dispatching HTTP call (atomic, category-aware)."""
+        cat = normalize_request_category(request_category)
+        res_tok = max(0, int(reserved_tokens))
+        if cat is ExternalRequestCategory.CATALOG_DISCOVERY and res_tok != 0:
+            raise BudgetLimitExceededError("CATALOG_DISCOVERY requests must reserve exactly 0 inference tokens.")
+
         with self._exclusive_lock():
             doc = self._read_doc_unlocked()
             self._reconcile_historical_telemetry_unlocked(doc)
@@ -661,38 +817,171 @@ class SharedBudgetLedger:
                     f"Emergency stop is active: {doc.get('emergency_stop_reason') or 'operator halt'}."
                 )
 
+            req_id_s = str(request_id).strip()
+            if not req_id_s:
+                raise ValueError("request_id must be non-empty.")
+
+            # Duplicate request_id protection across all durable buckets
+            if (
+                any(r.get("request_id") == req_id_s for r in doc["in_flight_requests"])
+                or any(r.get("request_id") == req_id_s for r in doc["unresolved_requests"])
+                or req_id_s in doc["reconciled_requests"]
+                or req_id_s in doc["failed_before_dispatch_requests"]
+            ):
+                raise BudgetLimitExceededError(
+                    f"Duplicate external request_id [{req_id_s}] denied; duplicate dispatch is prohibited."
+                )
+
             today = self._today_utc()
             acct = self._day_accounting(doc, today)
-            active_job_ids = {str(r.get("job_id")) for r in doc["active_reservations"]}
+            cat_acct = acct["category_accounting"]
+            active_res_by_job = {str(r.get("job_id")): r for r in doc["active_reservations"]}
+            parent_res = active_res_by_job.get(str(job_id))
 
-            # If caller did NOT pre-reserve a job-level slot (standalone direct provider call), verify daily budget directly.
-            if str(job_id) not in active_job_ids:
-                if acct["available_requests"] < 1:
+            # Concurrency protection for V2 category requests (max_concurrency == 1)
+            if enforce_v2_caps and any(str(r.get("job_id")) == str(job_id) for r in doc["in_flight_requests"]):
+                raise ConcurrencyLimitExceededError(
+                    f"Concurrent external request denied for job [{job_id}]: max_concurrency=1."
+                )
+
+            # Enforce per-job category and aggregate HTTP caps atomically under the ledger lock!
+            if (
+                enforce_v2_caps
+                or max_catalog_requests_for_job is not None
+                or max_inference_requests_for_job is not None
+                or max_total_http_requests_for_job is not None
+            ):
+                job_id_s = str(job_id)
+                job_all_reqs: list[dict[str, Any]] = [
+                    *[r for r in doc["in_flight_requests"] if str(r.get("job_id")) == job_id_s],
+                    *[r for r in doc["unresolved_requests"] if str(r.get("job_id")) == job_id_s],
+                    *[r for r in doc["reconciled_requests"].values() if isinstance(r, dict) and str(r.get("job_id")) == job_id_s],
+                ]
+                job_cat_used = sum(
+                    1 for r in job_all_reqs if r.get("request_category") == ExternalRequestCategory.CATALOG_DISCOVERY.value
+                )
+                job_inf_used = sum(
+                    1
+                    for r in job_all_reqs
+                    if r.get("request_category", ExternalRequestCategory.CHAT_COMPLETION_INFERENCE.value)
+                    == ExternalRequestCategory.CHAT_COMPLETION_INFERENCE.value
+                )
+                job_tot_used = len(job_all_reqs)
+
+                cap_cat = (
+                    int(max_catalog_requests_for_job)
+                    if max_catalog_requests_for_job is not None
+                    else int((parent_res or {}).get("max_catalog_requests", doc["policy"].get("max_catalog_requests_per_job", 1)))
+                )
+                cap_inf = (
+                    int(max_inference_requests_for_job)
+                    if max_inference_requests_for_job is not None
+                    else int((parent_res or {}).get("max_inference_requests", doc["policy"].get("max_inference_requests_per_job", 5)))
+                )
+                cap_tot = (
+                    int(max_total_http_requests_for_job)
+                    if max_total_http_requests_for_job is not None
+                    else int((parent_res or {}).get("max_total_http_requests", doc["policy"].get("max_total_http_requests_per_job", 6)))
+                )
+
+                if cat is ExternalRequestCategory.CATALOG_DISCOVERY and job_cat_used + 1 > cap_cat:
+                    raise BudgetLimitExceededError(
+                        f"Job [{job_id_s}] CATALOG_DISCOVERY budget exhausted ({job_cat_used}/{cap_cat})."
+                    )
+                if cat is ExternalRequestCategory.CHAT_COMPLETION_INFERENCE and job_inf_used + 1 > cap_inf:
+                    raise BudgetLimitExceededError(
+                        f"Job [{job_id_s}] CHAT_COMPLETION_INFERENCE budget exhausted ({job_inf_used}/{cap_inf})."
+                    )
+                if job_tot_used + 1 > cap_tot:
+                    raise BudgetLimitExceededError(
+                        f"Job [{job_id_s}] total HTTP budget exhausted ({job_tot_used}/{cap_tot})."
+                    )
+
+            # Daily budget check for standalone calls or V2 stricter ceilings
+            if parent_res is None:
+                eff_avail_reqs = (
+                    min(acct["available_requests"], cat_acct["rc4_available_daily_http_requests"])
+                    if enforce_v2_caps
+                    else acct["available_requests"]
+                )
+                eff_avail_toks = (
+                    min(acct["available_tokens"], cat_acct["rc4_available_daily_inference_tokens"])
+                    if enforce_v2_caps
+                    else acct["available_tokens"]
+                )
+                if eff_avail_reqs < 1:
                     raise BudgetLimitExceededError(
                         f"Shared daily API request budget exhausted (confirmed={acct['confirmed_requests']}, "
                         f"reserved={acct['reserved_requests']}, unresolved={acct['unresolved_requests']}, "
                         f"limit={acct['daily_api_request_limit']})."
                     )
-                if int(reserved_tokens) > acct["available_tokens"]:
+                if res_tok > eff_avail_toks:
                     raise BudgetLimitExceededError(
-                        f"Shared daily API token budget insufficient for request reservation ({reserved_tokens} > "
-                        f"available {acct['available_tokens']})."
+                        f"Shared daily API token budget insufficient for request reservation ({res_tok} > "
+                        f"available {eff_avail_toks})."
                     )
 
+            now_iso = datetime.now(timezone.utc).isoformat()
             entry = {
-                "request_id": str(request_id),
+                "request_id": req_id_s,
                 "job_id": str(job_id),
                 "grant_id": grant_id,
                 "source": source,
                 "model": model,
+                "request_category": cat.value,
+                "http_method": http_method or ("GET" if cat is ExternalRequestCategory.CATALOG_DISCOVERY else "POST"),
+                "endpoint_path": endpoint_path or ("/v1/models" if cat is ExternalRequestCategory.CATALOG_DISCOVERY else "/v1/chat/completions"),
                 "day_utc": today,
-                "reserved_tokens": max(0, int(reserved_tokens)),
-                "dispatched_at_utc": datetime.now(timezone.utc).isoformat(),
+                "reserved_tokens": res_tok,
+                "reserved_at_utc": now_iso,
+                "dispatched_at_utc": now_iso,
                 "status": "in_flight",
+                "lifecycle_state": RequestLifecycleState.RESERVED.value,
             }
             doc["in_flight_requests"].append(entry)
             self._write_doc_unlocked(doc)
             return entry
+
+    def mark_request_dispatched(self, *, request_id: str) -> dict[str, Any]:
+        """Transition a durably reserved request from RESERVED -> DISPATCHED immediately upon transport send."""
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            rec = next((r for r in doc["in_flight_requests"] if r.get("request_id") == request_id), None)
+            if rec is None:
+                return {"updated": False, "reason": "request_not_in_flight"}
+            now_iso = datetime.now(timezone.utc).isoformat()
+            rec["lifecycle_state"] = RequestLifecycleState.DISPATCHED.value
+            rec["dispatched_at_utc"] = now_iso
+            day = self._day_bucket(doc, str(rec.get("day_utc") or self._today_utc()))
+            if rec.get("request_category") == ExternalRequestCategory.CATALOG_DISCOVERY.value:
+                day["catalog_requests_dispatched"] = int(day.get("catalog_requests_dispatched", 0)) + 1
+            else:
+                day["inference_requests_dispatched"] = int(day.get("inference_requests_dispatched", 0)) + 1
+            self._write_doc_unlocked(doc)
+            return {"updated": True, "request_id": request_id, "lifecycle_state": RequestLifecycleState.DISPATCHED.value}
+
+    def mark_request_failed_before_dispatch(self, *, request_id: str, reason: str) -> dict[str, Any]:
+        """Record pre-dispatch failure (HTTP never sent) and safely release unused reservation."""
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            rec = next((r for r in doc["in_flight_requests"] if r.get("request_id") == request_id), None)
+            if rec is None:
+                return {"updated": False, "reason": "request_not_in_flight"}
+            if rec.get("lifecycle_state") == RequestLifecycleState.DISPATCHED.value:
+                raise BudgetLimitExceededError(
+                    f"Cannot mark already-DISPATCHED request [{request_id}] as FAILED_BEFORE_DISPATCH."
+                )
+            doc["in_flight_requests"] = [r for r in doc["in_flight_requests"] if r.get("request_id") != request_id]
+            audit = {
+                **rec,
+                "status": "failed_before_dispatch",
+                "lifecycle_state": RequestLifecycleState.FAILED_BEFORE_DISPATCH.value,
+                "failed_at_utc": datetime.now(timezone.utc).isoformat(),
+                "failure_reason": str(reason)[:240],
+            }
+            doc["failed_before_dispatch_requests"][request_id] = audit
+            self._write_doc_unlocked(doc)
+            return {"updated": True, "request_id": request_id, "lifecycle_state": RequestLifecycleState.FAILED_BEFORE_DISPATCH.value}
 
     def reconcile_external_request(
         self,
@@ -704,6 +993,8 @@ class SharedBudgetLedger:
         job_id: str | None = None,
         grant_id: str | None = None,
         authoritative_usage_available: bool = True,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
     ) -> dict[str, Any]:
         """Reconcile an external request from `in_flight_requests` OR `unresolved_requests` (strictly idempotent).
 
@@ -856,8 +1147,21 @@ class SharedBudgetLedger:
 
             reserved = int(record.get("reserved_tokens", 0))
             actual = int(confirmed_tokens)
+            rec_category = str(
+                record.get("request_category") or ExternalRequestCategory.CHAT_COMPLETION_INFERENCE.value
+            )
+            is_catalog = rec_category == ExternalRequestCategory.CATALOG_DISCOVERY.value
+            if is_catalog and actual != 0:
+                actual = 0
             day["api_requests"] = int(day["api_requests"]) + 1
             day["api_tokens"] = int(day["api_tokens"]) + actual
+            day["total_http_requests_confirmed"] = int(day.get("total_http_requests_confirmed", 0)) + 1
+            if is_catalog:
+                day["catalog_requests_confirmed"] = int(day.get("catalog_requests_confirmed", 0)) + 1
+            else:
+                day["inference_requests_confirmed"] = int(day.get("inference_requests_confirmed", 0)) + 1
+                day["input_tokens_confirmed"] = int(day.get("input_tokens_confirmed", 0)) + max(0, int(input_tokens))
+                day["output_tokens_confirmed"] = int(day.get("output_tokens_confirmed", 0)) + max(0, int(output_tokens))
             day["confirmed_request_ids"].append(request_id)
 
             released = max(0, reserved - actual)
@@ -871,6 +1175,7 @@ class SharedBudgetLedger:
                         "request_id": request_id,
                         "job_id": record.get("job_id"),
                         "grant_id": record.get("grant_id"),
+                        "request_category": rec_category,
                         "day_utc": day_key,
                         "reconciled_from": source_bucket,
                         "reserved_tokens": reserved,
@@ -880,14 +1185,29 @@ class SharedBudgetLedger:
                     }
                 )
 
+            final_lc = (
+                RequestLifecycleState.RECONCILED.value
+                if source_bucket == "unresolved"
+                else (
+                    RequestLifecycleState.CONFIRMED.value
+                    if succeeded
+                    else RequestLifecycleState.FAILED_AFTER_DISPATCH.value
+                )
+            )
             audit_rec = {
                 "request_id": request_id,
                 "job_id": record.get("job_id"),
                 "grant_id": record.get("grant_id"),
+                "request_category": rec_category,
+                "http_method": record.get("http_method"),
+                "endpoint_path": record.get("endpoint_path"),
                 "model": record.get("model"),
                 "day_utc": day_key,
                 "reconciled_from": source_bucket,
+                "lifecycle_state": final_lc,
                 "reserved_tokens": reserved,
+                "input_tokens": max(0, int(input_tokens)),
+                "output_tokens": max(0, int(output_tokens)),
                 "confirmed_tokens": actual,
                 "released_unused_tokens": released,
                 "budget_overshoot": overshoot,
@@ -900,13 +1220,17 @@ class SharedBudgetLedger:
                 doc["late_reconciliations"].append(audit_rec)
 
             # Decrement parent job reservation ONLY when transitioning from in_flight
-            # (unresolved entries already adjusted/cleared parent reservation upon transition).
             if source_bucket == "in_flight":
                 parent_job = str(record.get("job_id"))
                 for res in doc["active_reservations"]:
                     if str(res.get("job_id")) == parent_job:
                         res["requests_reserved"] = max(0, int(res.get("requests_reserved", 0)) - 1)
-                        res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - max(reserved, actual))
+                        if is_catalog:
+                            res["catalog_requests_reserved"] = max(0, int(res.get("catalog_requests_reserved", 0)) - 1)
+                        else:
+                            if "inference_requests_reserved" in res and res["inference_requests_reserved"] is not None:
+                                res["inference_requests_reserved"] = max(0, int(res["inference_requests_reserved"]) - 1)
+                            res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - max(reserved, actual))
                         break
 
             self._write_doc_unlocked(doc)
@@ -914,6 +1238,8 @@ class SharedBudgetLedger:
                 "reconciled": True,
                 "reconciled_from": source_bucket,
                 "late_reconciliation": source_bucket == "unresolved",
+                "request_category": rec_category,
+                "lifecycle_state": final_lc,
                 "day_utc": day_key,
                 "reserved_tokens": reserved,
                 "confirmed_tokens": actual,
@@ -933,9 +1259,14 @@ class SharedBudgetLedger:
                 return {"moved_to_unresolved": False}
 
             doc["in_flight_requests"] = [r for r in doc["in_flight_requests"] if r.get("request_id") != request_id]
+            rec_category = str(
+                inflight.get("request_category") or ExternalRequestCategory.CHAT_COMPLETION_INFERENCE.value
+            )
+            is_catalog = rec_category == ExternalRequestCategory.CATALOG_DISCOVERY.value
             unresolved_item = {
                 **inflight,
                 "status": "unresolved",
+                "lifecycle_state": RequestLifecycleState.UNKNOWN_OUTCOME.value,
                 "unresolved_at_utc": datetime.now(timezone.utc).isoformat(),
                 "unresolved_reason": str(reason)[:240],
             }
@@ -947,11 +1278,22 @@ class SharedBudgetLedger:
             for res in doc["active_reservations"]:
                 if str(res.get("job_id")) == parent_job:
                     res["requests_reserved"] = max(0, int(res.get("requests_reserved", 0)) - 1)
-                    res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - reserved)
+                    if is_catalog:
+                        res["catalog_requests_reserved"] = max(0, int(res.get("catalog_requests_reserved", 0)) - 1)
+                    else:
+                        if "inference_requests_reserved" in res and res["inference_requests_reserved"] is not None:
+                            res["inference_requests_reserved"] = max(0, int(res["inference_requests_reserved"]) - 1)
+                        res["tokens_reserved"] = max(0, int(res.get("tokens_reserved", 0)) - reserved)
                     break
 
             self._write_doc_unlocked(doc)
-            return {"moved_to_unresolved": True, "request_id": request_id, "reserved_tokens": reserved}
+            return {
+                "moved_to_unresolved": True,
+                "request_id": request_id,
+                "request_category": rec_category,
+                "lifecycle_state": RequestLifecycleState.UNKNOWN_OUTCOME.value,
+                "reserved_tokens": reserved,
+            }
 
     def resolve_unresolved_request_administratively(
         self,
@@ -1123,6 +1465,7 @@ class SharedBudgetLedger:
         return {
             "healthy": True,
             "corrupted": False,
+            "ledger_schema_version": LEDGER_SCHEMA_VERSION_ID,
             "policy": doc["policy"],
             "emergency_stop": bool(doc.get("emergency_stop", False)),
             "emergency_stop_reason": doc.get("emergency_stop_reason"),

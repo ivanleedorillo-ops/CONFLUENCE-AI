@@ -35,7 +35,17 @@ from agents.budget_ledger import (
     SharedBudgetLedger,
 )
 from agents.budget_planner import CycleTokenBudgetPlanner
-from agents.external_grants import ExternalGrantError, ExternalGrantStore
+from agents.external_grants import (
+    GRANT_SCHEMA_V2,
+    ExternalGrantError,
+    ExternalGrantStore,
+)
+from agents.external_request_policy import (
+    EndpointSecurityError,
+    ExternalRequestCategory,
+    ModelAvailabilityStatus,
+    validate_and_normalize_external_endpoint,
+)
 from agents.failure_taxonomy import (
     classify_provider_failure,
     classify_usage_accounting_basis,
@@ -768,50 +778,100 @@ class NvidiaNimProvider:
                     for value in client._mounts.values())
         )
 
-    def _require_scoped_dispatch(self, model: str, tokens: int = 1) -> None:
-        if self._mock_transport():
-            return
-        if (self._client is not None or not self.config.enabled or not self.config.allow_external_transmission
-                or not self._grant_store or not self._grant_id or not self._budget_ledger
-                or not self._grant_job_id or self._budget_job_id != self._grant_job_id
-                or not self._grant_config_fingerprint or not self._grant_dataset_sha256
-                or self._grant_store.storage.root != self._budget_ledger.storage.root
-                or self._budget_source != "background_worker"):
+    def _require_scoped_dispatch(
+        self,
+        model: str,
+        tokens: int = 1,
+        *,
+        request_category: ExternalRequestCategory = ExternalRequestCategory.CHAT_COMPLETION_INFERENCE,
+    ) -> Any:
+        # Pure legacy offline mock unit tests inject MockTransport without any grant store or grant_id.
+        # Real HTTP clients (not _mock_transport) and any grant-bound provider ALWAYS enforce full scoped validation.
+        if (
+            self._mock_transport()
+            and self._grant_store is None
+            and self._grant_id is None
+        ):
+            return None
+        if (
+            (self._client is not None and not self._mock_transport())
+            or not self.config.enabled
+            or not self.config.allow_external_transmission
+            or not self._grant_store
+            or not self._grant_id
+            or not self._budget_ledger
+            or not self._grant_job_id
+            or self._budget_job_id != self._grant_job_id
+            or not self._grant_config_fingerprint
+            or not self._grant_dataset_sha256
+            or self._grant_store.storage.root != self._budget_ledger.storage.root
+            or self._budget_source != "background_worker"
+        ):
             raise ExternalGrantError("External dispatch requires a scoped worker grant and reservation")
+
+        is_catalog = request_category is ExternalRequestCategory.CATALOG_DISCOVERY
         grant = self._grant_store.validate_grant(
-            grant_id=self._grant_id, job_id=self._grant_job_id, model=model,
-            dataset_sha256=self._grant_dataset_sha256, config_fingerprint=self._grant_config_fingerprint,
-            require_remaining_tokens=tokens,
+            grant_id=self._grant_id,
+            job_id=self._grant_job_id,
+            model=model,
+            dataset_sha256=self._grant_dataset_sha256,
+            config_fingerprint=self._grant_config_fingerprint,
+            require_remaining_requests=1,
+            require_remaining_tokens=0 if is_catalog else tokens,
+            request_category=request_category,
         )
+        if is_catalog:
+            if (
+                grant.grant_schema_version != GRANT_SCHEMA_V2
+                or int(grant.max_catalog_requests) > 1
+                or grant.effective_max_total_http_requests > 6
+            ):
+                raise ExternalGrantError("Catalog discovery requires a valid V2 grant with bounded catalog/total HTTP limits")
+        else:
+            if grant.effective_max_inference_requests > 5 or grant.effective_max_total_http_requests > 6:
+                raise ExternalGrantError("Inference grant exceeds approved per-job request ceiling")
+
         snapshot = self._budget_ledger.snapshot()
-        if (not grant.ever_started or grant.max_requests > 5 or grant.max_tokens > 12000
-                or not snapshot["healthy"] or snapshot["emergency_stop"]
-                or snapshot["active_reservations_count"] != 1
-                or snapshot["policy"]["max_concurrent_experiments"] != 1
-                or snapshot["policy"]["daily_token_limit"] > 60000
-                or snapshot["policy"]["daily_api_request_limit"] > 50
-                or snapshot["policy"]["automatic_external_retries"] != 0
-                or snapshot["global_concurrency"]["active_executions"][0]["source"] != "background_worker"
-                or snapshot["global_concurrency"]["active_executions"][0]["job_id"] != self._grant_job_id):
+        if (
+            not grant.ever_started
+            or grant.max_tokens > 12000
+            or not snapshot["healthy"]
+            or snapshot["emergency_stop"]
+            or snapshot["active_reservations_count"] != 1
+            or snapshot["policy"]["max_concurrent_experiments"] != 1
+            or snapshot["policy"]["daily_token_limit"] > 60000
+            or snapshot["policy"]["daily_api_request_limit"] > 50
+            or snapshot["policy"]["automatic_external_retries"] != 0
+            or snapshot["global_concurrency"]["active_executions"][0]["source"] != "background_worker"
+            or snapshot["global_concurrency"]["active_executions"][0]["job_id"] != self._grant_job_id
+        ):
             raise ExternalGrantError("Inactive grant or mismatched reservation")
+
         from agents.worker import BackgroundResearchWorker, _job_config_dict
         from agents.external_grants import compute_job_config_fingerprint
+
         worker = BackgroundResearchWorker(self._grant_store.storage)
         matches = [job for job in worker.load_queue() if job.job_id == self._grant_job_id]
         if len(matches) != 1:
             raise ExternalGrantError("Expected exactly one running job")
         job = matches[0]
-        if (job.status != "running" or job.grant_id != grant.grant_id or job.unlock_final_holdout
-                or job.requested_provider != "nvidia_nim" or job.config_fingerprint != grant.config_fingerprint
-                or compute_job_config_fingerprint(_job_config_dict(job)) != grant.config_fingerprint
-                or job.dataset_sha256 != grant.authorized_dataset_sha256
-                or job.evaluation_manifest_fingerprint != grant.authorized_evaluation_manifest_fingerprint
-                or job.eligible_subset_fingerprint != grant.authorized_eligible_subset_fingerprint
-                or job.end_utc != grant.authorized_end_utc
-                or self.config.reasoning_mode != job.reasoning_mode
-                or self.config.max_requests_per_cycle > job.max_requests
-                or self.config.token_budget_per_cycle > job.token_budget):
+        if (
+            job.status != "running"
+            or job.grant_id != grant.grant_id
+            or job.unlock_final_holdout
+            or job.requested_provider != "nvidia_nim"
+            or job.config_fingerprint != grant.config_fingerprint
+            or compute_job_config_fingerprint(_job_config_dict(job)) != grant.config_fingerprint
+            or job.dataset_sha256 != grant.authorized_dataset_sha256
+            or job.evaluation_manifest_fingerprint != grant.authorized_evaluation_manifest_fingerprint
+            or job.eligible_subset_fingerprint != grant.authorized_eligible_subset_fingerprint
+            or job.end_utc != grant.authorized_end_utc
+            or self.config.reasoning_mode != job.reasoning_mode
+            or self.config.max_requests_per_cycle > job.max_requests
+            or self.config.token_budget_per_cycle > job.token_budget
+        ):
             raise ExternalGrantError("Running job differs from the scoped grant")
+        return grant
 
     def is_available(self) -> bool:
         return bool(
@@ -1090,8 +1150,14 @@ class NvidiaNimProvider:
             time.sleep(self.config.min_request_interval_seconds - elapsed)
 
         base = self._normalized_base_url()
-        parsed = urlparse(base)
-        url = f"{base}/chat/completions"
+        validated_ep = validate_and_normalize_external_endpoint(
+            base_url=base,
+            category=ExternalRequestCategory.CHAT_COMPLETION_INFERENCE,
+            method="POST",
+            allow_mock_local_http=self._mock_transport(),
+        )
+        parsed = urlparse(validated_ep.normalized_url)
+        url = validated_ep.normalized_url
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -1120,14 +1186,14 @@ class NvidiaNimProvider:
             self.budget.reasoning_control_last_call = reasoning_meta
 
         own_client = self._client is None
-        client = self._client or httpx.Client(timeout=effective_timeout, verify=True)
+        client = self._client or httpx.Client(timeout=effective_timeout, verify=True, follow_redirects=False)
         last_error_msg = "Unknown provider error"
         last_stage = "http_request"
         last_category = "connection_error"
         last_http_status: int | None = None
         last_latency_ms: float | None = None
         attempts = max(1, max_attempts_override if max_attempts_override is not None else self.config.max_retries)
-        if not self._mock_transport():
+        if not self._mock_transport() or self._grant_store is not None:
             attempts = 1
 
         try:
@@ -1145,7 +1211,10 @@ class NvidiaNimProvider:
                     )
 
                 request_id = f"req-{uuid.uuid4().hex[:12]}"
-                self._require_scoped_dispatch(model, reserved_total)
+                active_grant = self._require_scoped_dispatch(
+                    model, reserved_total, request_category=ExternalRequestCategory.CHAT_COMPLETION_INFERENCE
+                )
+                is_v2_grant = bool(active_grant is not None and active_grant.grant_schema_version == GRANT_SCHEMA_V2)
                 ledger_request_open = False
                 if self._budget_ledger is not None:
                     self._budget_ledger.begin_external_request(
@@ -1155,14 +1224,26 @@ class NvidiaNimProvider:
                         reserved_tokens=reserved_total,
                         model=model,
                         grant_id=self._grant_id,
+                        request_category=ExternalRequestCategory.CHAT_COMPLETION_INFERENCE,
+                        http_method="POST",
+                        endpoint_path=validated_ep.path,
+                        enforce_v2_caps=is_v2_grant,
+                        max_catalog_requests_for_job=(int(active_grant.max_catalog_requests) if is_v2_grant else None),
+                        max_inference_requests_for_job=(active_grant.effective_max_inference_requests if is_v2_grant else None),
+                        max_total_http_requests_for_job=(active_grant.effective_max_total_http_requests if is_v2_grant else None),
                     )
+                    self._budget_ledger.mark_request_dispatched(request_id=request_id)
                     ledger_request_open = True
 
                 def _reconcile_dispatched(
-                    confirmed_tokens: int,
+                    confirmed_tokens: int | None,
                     *,
                     succeeded: bool,
                     http_status: int | None,
+                    input_tokens: int = 0,
+                    output_tokens: int = 0,
+                    authoritative_usage_available: bool = True,
+                    grant_tokens_delta: int | None = None,
                 ) -> None:
                     nonlocal ledger_request_open
                     if ledger_request_open and self._budget_ledger is not None:
@@ -1173,13 +1254,22 @@ class NvidiaNimProvider:
                             http_status=http_status,
                             job_id=self._budget_job_id or self._grant_job_id or "direct",
                             grant_id=self._grant_id,
+                            authoritative_usage_available=authoritative_usage_available,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
                         )
                         ledger_request_open = False
                     if self._grant_store is not None and self._grant_id is not None:
+                        eff_grant_tok = (
+                            int(grant_tokens_delta)
+                            if grant_tokens_delta is not None
+                            else int(confirmed_tokens or 0)
+                        )
                         self._grant_store.record_consumption(
                             self._grant_id,
                             requests_delta=1,
-                            tokens_delta=confirmed_tokens,
+                            tokens_delta=max(0, eff_grant_tok),
+                            request_category=ExternalRequestCategory.CHAT_COMPLETION_INFERENCE,
                         )
 
                 def _mark_dispatched_unresolved(reason: str) -> None:
@@ -1203,9 +1293,16 @@ class NvidiaNimProvider:
                     self.budget.requests_used += 1
                     self.budget.requests_dispatched += 1
                     raw_body_chunks: list[bytes] = []
-                    with client.stream("POST", url, headers=headers, json=payload, timeout=effective_timeout) as resp:
+                    with client.stream(
+                        "POST", url, headers=headers, json=payload, timeout=effective_timeout, follow_redirects=False
+                    ) as resp:
                         status_code = resp.status_code
                         resp_headers = resp.headers
+                        if 300 <= status_code < 400:
+                            _reconcile_dispatched(0, succeeded=False, http_status=status_code)
+                            raise EndpointSecurityError(
+                                f"Cross-origin or HTTP redirect (HTTP {status_code}) blocked on NVIDIA inference endpoint."
+                            )
                         mid_stream = True
                         for chunk in resp.iter_bytes():
                             if (
@@ -1447,11 +1544,26 @@ class NvidiaNimProvider:
                     self.budget.completion_tokens_used += c_tok
                     self.budget.tokens_used += t_tok
 
-                    _reconcile_dispatched(
-                        t_tok,
-                        succeeded=(finish_reason != "length" and bool(content.strip())),
-                        http_status=status_code,
-                    )
+                    if is_v2_grant and estimated:
+                        # Conservative V2 handling: missing/unknown provider usage NEVER silently releases
+                        # reserved tokens as zero; keep reserved tokens accounted conservatively.
+                        _reconcile_dispatched(
+                            None,
+                            succeeded=(finish_reason != "length" and bool(content.strip())),
+                            http_status=status_code,
+                            input_tokens=0,
+                            output_tokens=0,
+                            authoritative_usage_available=False,
+                            grant_tokens_delta=max(t_tok, reserved_total),
+                        )
+                    else:
+                        _reconcile_dispatched(
+                            t_tok,
+                            succeeded=(finish_reason != "length" and bool(content.strip())),
+                            http_status=status_code,
+                            input_tokens=p_tok,
+                            output_tokens=c_tok,
+                        )
 
                     exceeded_res = (t_tok > reserved_total) or (self.budget.tokens_used > self.budget.token_budget_per_cycle)
                     if exceeded_res:
@@ -1579,13 +1691,22 @@ class NvidiaNimProvider:
             latency_ms=last_latency_ms,
         )
 
-    def list_models(self, *, allow_external_transmission: bool = False) -> dict[str, Any]:
-        """Execute a single read-only GET /models discovery request (never retries automatically)."""
-        cfg_check = self.validate_local_config()
+    def list_models(
+        self,
+        *,
+        allow_external_transmission: bool = False,
+        target_model: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a scoped read-only GET /v1/models catalog discovery request (V2 grant + ledger enforced, 0 retries)."""
+        expected_model = (target_model or self.config.model).strip()
+        cfg_check = self.validate_local_config(expected_model)
         if not cfg_check["api_key_configured"]:
             return {
                 "ok": False,
                 "status": "configuration_required",
+                "model_availability_status": ModelAvailabilityStatus.PROVIDER_AUTHENTICATION_FAILED.value,
+                "requested_model": expected_model,
+                "model_listed": False,
                 "models": [],
                 "diagnostics": self._safe_diagnostics(
                     request_stage="config_validation",
@@ -1598,6 +1719,9 @@ class NvidiaNimProvider:
             return {
                 "ok": False,
                 "status": "approval_required",
+                "model_availability_status": ModelAvailabilityStatus.CATALOG_AUTHORIZATION_DENIED.value,
+                "requested_model": expected_model,
+                "model_listed": False,
                 "models": [],
                 "diagnostics": self._safe_diagnostics(
                     request_stage="approval_gate",
@@ -1607,26 +1731,179 @@ class NvidiaNimProvider:
                 "message": "External NVIDIA model discovery requires explicit user approval.",
             }
 
+        # Strict endpoint normalization & anti-bypass check BEFORE dispatch
+        try:
+            validated_ep = validate_and_normalize_external_endpoint(
+                base_url=self._normalized_base_url(),
+                category=ExternalRequestCategory.CATALOG_DISCOVERY,
+                method="GET",
+                allow_mock_local_http=self._mock_transport(),
+            )
+        except EndpointSecurityError as exc:
+            return {
+                "ok": False,
+                "status": "endpoint_security_denied",
+                "model_availability_status": ModelAvailabilityStatus.CATALOG_AUTHORIZATION_DENIED.value,
+                "requested_model": expected_model,
+                "model_listed": False,
+                "models": [],
+                "diagnostics": self._safe_diagnostics(
+                    request_stage="endpoint_validation",
+                    error_category="endpoint_security_denied",
+                    endpoint_path="/v1/models",
+                ),
+                "message": sanitize_error_text(str(exc)),
+            }
+
+        # Require valid V2 grant + active job + ledger reservation (except legacy standalone MockTransport tests)
+        try:
+            active_grant = self._require_scoped_dispatch(
+                expected_model,
+                tokens=0,
+                request_category=ExternalRequestCategory.CATALOG_DISCOVERY,
+            )
+        except ExternalGrantError as exc:
+            return {
+                "ok": False,
+                "status": "grant_required",
+                "model_availability_status": ModelAvailabilityStatus.CATALOG_AUTHORIZATION_DENIED.value,
+                "requested_model": expected_model,
+                "model_listed": False,
+                "models": [],
+                "diagnostics": self._safe_diagnostics(
+                    request_stage="grant_validation",
+                    error_category="catalog_authorization_denied",
+                    endpoint_path="/v1/models",
+                ),
+                "message": sanitize_error_text(str(exc)),
+            }
+
         api_key = self._api_key()
         assert api_key is not None
-        base = self._normalized_base_url()
-        parsed = urlparse(base)
-        if not self._mock_transport():
-            return {"ok": False, "status": "grant_required", "models": [],
-                    "message": "Model discovery has no authorized worker scope."}
-        url = f"{base}/models"
+        url = validated_ep.normalized_url
         headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+        request_id = f"cat-{uuid.uuid4().hex[:12]}"
+        ledger_open = False
+
+        if self._budget_ledger is not None:
+            try:
+                is_v2_grant = bool(active_grant is not None and active_grant.grant_schema_version == GRANT_SCHEMA_V2)
+                self._budget_ledger.begin_external_request(
+                    request_id=request_id,
+                    job_id=self._budget_job_id or self._grant_job_id or "direct",
+                    source=self._budget_source,
+                    reserved_tokens=0,
+                    model=expected_model,
+                    grant_id=self._grant_id,
+                    request_category=ExternalRequestCategory.CATALOG_DISCOVERY,
+                    http_method="GET",
+                    endpoint_path=validated_ep.path,
+                    enforce_v2_caps=is_v2_grant,
+                    max_catalog_requests_for_job=(int(active_grant.max_catalog_requests) if is_v2_grant else 1),
+                    max_inference_requests_for_job=(active_grant.effective_max_inference_requests if is_v2_grant else 5),
+                    max_total_http_requests_for_job=(active_grant.effective_max_total_http_requests if is_v2_grant else 6),
+                )
+                self._budget_ledger.mark_request_dispatched(request_id=request_id)
+                ledger_open = True
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "ok": False,
+                    "status": "budget_denied",
+                    "model_availability_status": ModelAvailabilityStatus.CATALOG_AUTHORIZATION_DENIED.value,
+                    "requested_model": expected_model,
+                    "model_listed": False,
+                    "models": [],
+                    "request_id": request_id,
+                    "diagnostics": self._safe_diagnostics(
+                        request_stage="ledger_reservation",
+                        error_category="budget_denied",
+                        endpoint_path="/v1/models",
+                    ),
+                    "message": sanitize_error_text(str(exc)),
+                }
+
+        def _reconcile_catalog(*, succeeded: bool, http_status: int | None) -> None:
+            nonlocal ledger_open
+            if ledger_open and self._budget_ledger is not None:
+                self._budget_ledger.reconcile_external_request(
+                    request_id=request_id,
+                    confirmed_tokens=0,
+                    succeeded=succeeded,
+                    http_status=http_status,
+                    job_id=self._budget_job_id or self._grant_job_id or "direct",
+                    grant_id=self._grant_id,
+                )
+                ledger_open = False
+            if self._grant_store is not None and self._grant_id is not None:
+                self._grant_store.record_consumption(
+                    self._grant_id,
+                    requests_delta=1,
+                    tokens_delta=0,
+                    request_category=ExternalRequestCategory.CATALOG_DISCOVERY,
+                )
+
+        def _mark_catalog_unknown(reason: str) -> None:
+            nonlocal ledger_open
+            if ledger_open and self._budget_ledger is not None:
+                self._budget_ledger.mark_request_unresolved(request_id=request_id, reason=reason)
+                ledger_open = False
+            if self._grant_store is not None and self._grant_id is not None:
+                self._grant_store.record_consumption(
+                    self._grant_id,
+                    requests_delta=1,
+                    tokens_delta=0,
+                    request_category=ExternalRequestCategory.CATALOG_DISCOVERY,
+                )
 
         own_client = self._client is None
-        client = self._client or httpx.Client(timeout=self.config.timeout_seconds, verify=True)
+        bounded_timeout = min(30.0, max(5.0, float(self.config.timeout_seconds)))
+        client = self._client or httpx.Client(timeout=bounded_timeout, verify=True, follow_redirects=False)
         t0 = time.monotonic()
         try:
-            resp = client.get(url, headers=headers)
+            resp = client.get(url, headers=headers, follow_redirects=False)
             latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            if resp.status_code >= 400:
-                cat = "authentication_failed" if resp.status_code in (401, 403) else (
-                    "rate_limited" if resp.status_code == 429 else "http_client_error"
+
+            if 300 <= resp.status_code < 400:
+                _reconcile_catalog(succeeded=False, http_status=resp.status_code)
+                self._record_daily_telemetry(
+                    requests_delta=1,
+                    tokens_delta=0,
+                    rate_limited=False,
+                    error=True,
+                    http_status=resp.status_code,
+                    error_category="redirect_blocked",
+                    latency_ms=latency_ms,
                 )
+                return {
+                    "ok": False,
+                    "status": "redirect_blocked",
+                    "model_availability_status": ModelAvailabilityStatus.CATALOG_AUTHORIZATION_DENIED.value,
+                    "requested_model": expected_model,
+                    "model_listed": False,
+                    "http_status": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "request_id": request_id,
+                    "models": [],
+                    "diagnostics": self._safe_diagnostics(
+                        request_stage="http_request",
+                        error_category="redirect_blocked",
+                        http_status=resp.status_code,
+                        endpoint_path="/v1/models",
+                    ),
+                    "message": f"Redirect (HTTP {resp.status_code}) blocked on NVIDIA model catalog endpoint.",
+                }
+
+            if resp.status_code >= 400:
+                if resp.status_code in (401, 403):
+                    cat = "authentication_failed"
+                    avail_status = ModelAvailabilityStatus.PROVIDER_AUTHENTICATION_FAILED
+                elif resp.status_code == 429:
+                    cat = "rate_limited"
+                    avail_status = ModelAvailabilityStatus.PROVIDER_RATE_LIMITED
+                else:
+                    cat = "http_server_error" if resp.status_code >= 500 else "http_client_error"
+                    avail_status = ModelAvailabilityStatus.PROVIDER_UNAVAILABLE
+                _reconcile_catalog(succeeded=False, http_status=resp.status_code)
                 self._record_daily_telemetry(
                     requests_delta=1,
                     tokens_delta=0,
@@ -1639,8 +1916,12 @@ class NvidiaNimProvider:
                 return {
                     "ok": False,
                     "status": "discovery_failed",
+                    "model_availability_status": avail_status.value,
+                    "requested_model": expected_model,
+                    "model_listed": False,
                     "http_status": resp.status_code,
                     "latency_ms": latency_ms,
+                    "request_id": request_id,
                     "models": [],
                     "diagnostics": self._safe_diagnostics(
                         request_stage="http_request",
@@ -1651,11 +1932,52 @@ class NvidiaNimProvider:
                     "message": f"NVIDIA model catalog returned HTTP {resp.status_code}.",
                 }
 
-            body = resp.json()
-            raw_data = body.get("data", []) if isinstance(body, dict) else []
+            try:
+                body = resp.json()
+            except Exception:
+                body = None
+
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+                _reconcile_catalog(succeeded=False, http_status=resp.status_code)
+                self._record_daily_telemetry(
+                    requests_delta=1,
+                    tokens_delta=0,
+                    rate_limited=False,
+                    error=True,
+                    http_status=resp.status_code,
+                    error_category="catalog_response_invalid",
+                    latency_ms=latency_ms,
+                )
+                return {
+                    "ok": False,
+                    "status": "catalog_response_invalid",
+                    "model_availability_status": ModelAvailabilityStatus.CATALOG_RESPONSE_INVALID.value,
+                    "requested_model": expected_model,
+                    "model_listed": False,
+                    "http_status": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "request_id": request_id,
+                    "models": [],
+                    "diagnostics": self._safe_diagnostics(
+                        request_stage="response_parsing",
+                        error_category="catalog_response_invalid",
+                        http_status=resp.status_code,
+                        endpoint_path="/v1/models",
+                    ),
+                    "message": "NVIDIA model catalog returned malformed JSON schema (missing 'data' array).",
+                }
+
+            raw_data = body["data"]
             model_ids = sorted(
                 {str(item.get("id")).strip() for item in raw_data if isinstance(item, dict) and item.get("id")}
             )
+            model_listed = expected_model in model_ids
+            avail_status = (
+                ModelAvailabilityStatus.AVAILABLE_IN_CATALOG
+                if model_listed
+                else ModelAvailabilityStatus.MODEL_NOT_LISTED
+            )
+            _reconcile_catalog(succeeded=True, http_status=resp.status_code)
             self._record_daily_telemetry(
                 requests_delta=1,
                 tokens_delta=0,
@@ -1668,8 +1990,15 @@ class NvidiaNimProvider:
             return {
                 "ok": True,
                 "status": "discovered",
+                "model_availability_status": avail_status.value,
+                "requested_model": expected_model,
+                "model_listed": model_listed,
+                "inference_verified": False,
                 "http_status": resp.status_code,
                 "latency_ms": latency_ms,
+                "request_id": request_id,
+                "request_category": ExternalRequestCategory.CATALOG_DISCOVERY.value,
+                "inference_tokens_consumed": 0,
                 "total_models": len(model_ids),
                 "models": model_ids,
                 "diagnostics": self._safe_diagnostics(
@@ -1682,6 +2011,7 @@ class NvidiaNimProvider:
         except Exception as exc:  # noqa: BLE001
             latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
             stage, cat = _classify_transport_error(exc)
+            _mark_catalog_unknown(f"{cat}:{stage}")
             self._record_daily_telemetry(
                 requests_delta=1,
                 tokens_delta=0,
@@ -1694,8 +2024,12 @@ class NvidiaNimProvider:
             return {
                 "ok": False,
                 "status": "discovery_failed",
+                "model_availability_status": ModelAvailabilityStatus.CATALOG_OUTCOME_UNKNOWN.value,
+                "requested_model": expected_model,
+                "model_listed": False,
                 "http_status": None,
                 "latency_ms": latency_ms,
+                "request_id": request_id,
                 "models": [],
                 "diagnostics": self._safe_diagnostics(
                     request_stage=stage,
