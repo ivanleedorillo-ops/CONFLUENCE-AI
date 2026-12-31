@@ -34,7 +34,7 @@ class EngineBIsolationViolationError(PermissionError):
     """Raised whenever isolated Engine B attempts to touch a forbidden path or authority."""
 
 
-# Minimal explicit Windows environment allowlist for Engine B subprocesses
+# Minimal explicit cross-platform environment allowlist for Engine B subprocesses
 ENGINE_B_ENV_ALLOWLIST: tuple[str, ...] = (
     "SYSTEMROOT",
     "WINDIR",
@@ -48,6 +48,13 @@ ENGINE_B_ENV_ALLOWLIST: tuple[str, ...] = (
     "USERPROFILE",
     "HOMEDRIVE",
     "HOMEPATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "PYTHONHOME",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
     "PYTHONIOENCODING",

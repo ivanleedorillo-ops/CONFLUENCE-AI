@@ -325,3 +325,24 @@ def test_v212_presets_nvidia_gate_and_cancel_after_partial_progress(tmp_path: Pa
     nv = ctrl.ai_research_control("start", preset="deep", provider="nvidia_nim", spawn_worker=False)
     assert nv["ok"] is False
     assert nv["code"] == "EXTERNAL_APPROVAL_REQUIRED"
+
+
+def test_v212_engine_b_isolated_env_preserves_linux_loader_paths_and_strips_secrets():
+    from engine.execution.isolation import build_isolated_engine_b_env
+
+    clean = build_isolated_engine_b_env(
+        base_env={
+            "PATH": "/usr/bin",
+            "LD_LIBRARY_PATH": "/opt/hostedtoolcache/Python/3.12/lib",
+            "HOME": "/home/runner",
+            "NVIDIA_NIM_API_KEY": "secret-do-not-pass",
+            "MT5_BRIDGE_SECRET": "bridge-secret-do-not-pass",
+            "DB_PASSWORD": "db-secret-do-not-pass",
+        },
+        allow_nvidia_key=False,
+    )
+    assert clean["LD_LIBRARY_PATH"] == "/opt/hostedtoolcache/Python/3.12/lib"
+    assert clean["HOME"] == "/home/runner"
+    assert "NVIDIA_NIM_API_KEY" not in clean
+    assert "MT5_BRIDGE_SECRET" not in clean
+    assert "DB_PASSWORD" not in clean
