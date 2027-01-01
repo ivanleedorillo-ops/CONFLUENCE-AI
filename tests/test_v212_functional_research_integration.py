@@ -268,7 +268,7 @@ def test_v212_detached_single_engine_b_worker_executes_in_background_and_complet
         custom_minutes=2,
         spawn_worker=True,
     )
-    assert started["ok"] is True
+    assert started["ok"] is True, started
     sid = str(started["session_id"])
     wpid = started.get("worker_pid")
     assert isinstance(wpid, int) and wpid > 0
@@ -296,7 +296,9 @@ def test_v212_detached_single_engine_b_worker_executes_in_background_and_complet
     finally:
         # Cleanly terminate detached Engine B worker so pytest exits spotless
         ctrl.power_ai_control("stop")
-        time.sleep(0.3)
+        stop_deadline = time.monotonic() + 3.0
+        while time.monotonic() < stop_deadline and _pid_is_alive(wpid):
+            time.sleep(0.1)
         assert not _pid_is_alive(wpid)
 
 

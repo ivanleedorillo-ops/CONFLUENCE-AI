@@ -137,15 +137,29 @@ ENGINE_B_ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
 def _default_trusted_posix_lib_prefixes() -> tuple[str, ...]:
     """Return trusted immutable Python interpreter & system library prefixes on POSIX."""
     prefixes: list[str] = list(_POSIX_TRUSTED_SYSTEM_LIB_ROOTS)
-    for raw in (
+    candidates: list[str | None] = [
         sysconfig.get_config_var("LIBDIR"),
+        sysconfig.get_config_var("LIBPL"),
         str(Path(sys.base_prefix) / "lib") if sys.base_prefix else None,
         str(Path(sys.prefix) / "lib") if sys.prefix else None,
-    ):
+    ]
+    if sys.executable:
+        try:
+            exe_parent_lib = str(Path(sys.executable).resolve().parent.parent / "lib")
+            candidates.append(exe_parent_lib)
+        except OSError:
+            pass
+    for raw in candidates:
         if isinstance(raw, str) and raw.startswith("/"):
             norm = raw.rstrip("/")
             if norm and norm not in prefixes:
                 prefixes.append(norm)
+            try:
+                resolved = str(Path(norm).resolve()).rstrip("/")
+                if resolved.startswith("/") and resolved not in prefixes:
+                    prefixes.append(resolved)
+            except OSError:
+                pass
     return tuple(prefixes)
 
 

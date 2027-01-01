@@ -303,7 +303,7 @@ class LabControlManager:
         *,
         session_id: str,
         worker_spawn_fn: Callable[[list[str], dict[str, str], Path], Any] | None = None,
-        startup_wait_seconds: float = 5.0,
+        startup_wait_seconds: float = 15.0,
     ) -> dict[str, Any]:
         """Reuse an existing healthy Engine B worker or spawn & verify exactly one isolated Engine B process."""
         from engine.execution.runtime_workers import EngineBRuntimeLock
@@ -389,9 +389,13 @@ class LabControlManager:
 
         info_final = self._inspect_engine_b_worker()
         if not info_final["alive"]:
+            err_tail = ""
+            if stderr_path.is_file():
+                err_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+            _terminate_pid_tree(pid)
             return {
                 "ok": False,
-                "error": "Engine B worker did not establish a healthy lock or checkpoint within startup window.",
+                "error": f"Engine B worker did not establish a healthy lock or checkpoint within startup window. {err_tail}".strip(),
                 "pid": pid,
             }
 
