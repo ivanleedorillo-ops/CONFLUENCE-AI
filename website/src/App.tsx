@@ -154,7 +154,7 @@ export const App: React.FC = () => {
         <section id="hero" className="hero">
           <div className="container hero-grid">
             <div>
-              <span className="eyebrow">V2.1.2 Functional Research &amp; Gold Workspace · XAUUSD</span>
+              <span className="eyebrow">V2.1.3 Adaptive Research &amp; Gold Workspace · XAUUSD</span>
               <h1 className="font-editorial hero-title">
                 CONFLUENCE <em>AI</em>
               </h1>
@@ -186,10 +186,10 @@ export const App: React.FC = () => {
             <div className="hero-frame">
               <img
                 src={assetUrl(theme === 'dark' ? 'screenshots/trading-dark.png' : 'screenshots/trading-light.png')}
-                alt="CONFLUENCE AI V2.1.2 Real-Time Gold Workspace featuring TradingView Lightweight Charts rendered in Synthetic Demo Sandbox mode."
+                alt="CONFLUENCE AI V2.1.3 Adaptive Gold Research Workspace featuring TradingView Lightweight Charts rendered in Synthetic Demo Sandbox mode."
               />
               <div className="hero-caption">
-                <span>CONFLUENCE AI V2.1.2 Trading Workspace (Synthetic Sandbox)</span>
+                <span>CONFLUENCE AI V2.1.3 Trading Workspace (Synthetic Sandbox)</span>
                 <span className="font-mono">TradingView Lightweight Charts · 5 Pages</span>
               </div>
             </div>
@@ -295,7 +295,7 @@ export const App: React.FC = () => {
               </h2>
               <p className="section-lead">
                 Try the locally bundled TradingView Lightweight Charts demonstration below using deterministic synthetic
-                data, or browse all twelve V2.1.2 workspace screenshots captured from an isolated sandbox with zero
+                data, or browse all twelve V2.1.3 workspace screenshots captured from an isolated sandbox with zero
                 private accounts or real broker history.
               </p>
             </div>
@@ -523,7 +523,7 @@ python -m venv .venv
       <footer className="site-footer">
         <div className="container" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', fontSize: '0.83rem' }}>
           <div>
-            <strong>CONFLUENCE AI V2.1.2</strong> · Imagine. Plan. Build. · Apache 2.0 License
+            <strong>CONFLUENCE AI V2.1.3</strong> · Imagine. Plan. Build. · Apache 2.0 License
             <div style={{ color: 'var(--text-muted)', marginTop: '0.2rem' }}>
               Maintained by <a href={PORTFOLIO_URL} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Ivan Lee Dorillo</a> · Charting powered by{' '}
               <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>TradingView Lightweight Charts™</a> (Apache 2.0) · Static showcase site (zero localhost or broker connections).
