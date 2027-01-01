@@ -41,6 +41,7 @@ from agents.providers.bounded_transport import (
     CATALOG,
     Incomplete,
     MINIMAL,
+    MODEL_CAPABILITIES,
     RESEARCH,
     RESEARCH_V52,
     ROLE_LIMITS,
@@ -48,6 +49,8 @@ from agents.providers.bounded_transport import (
     STREAMING_DIAGNOSTIC,
     STREAMING_RESEARCH,
     estimate_input,
+    get_model_capabilities,
+    verify_model_streaming_marker,
 )
 from agents.response_normalizer import normalize_json_response
 from agents.token_architecture import classify_finish_reason, estimate_input_for_model
@@ -93,7 +96,10 @@ MIN_STRUCTURED_COMPLETION_TOKENS = 256
 
 # Models with NVIDIA build.nvidia.com / docs.nvidia.com documented reasoning-control parameters.
 # Unsupported models preserve the standard OpenAI chat-completions payload untouched.
-DOCUMENTED_DISABLE_THINKING_MODELS: tuple[str, ...] = ("qwen/qwen4-35b-a3b",)
+DOCUMENTED_DISABLE_THINKING_MODELS: tuple[str, ...] = (
+    "qwen/qwen4-35b-a3b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+)
 DOCUMENTED_REASONING_BUDGET_MODELS: tuple[str, ...] = ("nvidia/nemotron-3.5-lightning-30b-a3b",)
 VALID_REASONING_MODES: tuple[str, ...] = ("auto", "default", "disable_thinking", "reasoning_budget")
 
@@ -1255,8 +1261,9 @@ class NvidiaNimProvider:
                 bounded = None
                 if is_v2_grant:
                     profile = self.config.request_profile
+                    model_caps = get_model_capabilities(model)
                     if self.config.stream:
-                        if model != CAPABILITIES["model"]:
+                        if model_caps is None:
                             raise ExternalGrantError("Streaming capability unverified for live model")
                         if (not self._mock_transport()) and (
                             not self.config.allow_live_streaming
@@ -1265,6 +1272,23 @@ class NvidiaNimProvider:
                             raise ExternalGrantError(
                                 "Live streaming requires explicit allow_live_streaming with STREAMING_DIAGNOSTIC or STREAMING_RESEARCH profile"
                             )
+                        # Unverified models may access ONLY explicitly authorized STREAMING_DIAGNOSTIC operations,
+                        # NEVER live production STREAMING_RESEARCH workflows!
+                        if (not self._mock_transport()) and profile == STREAMING_RESEARCH:
+                            if self._storage is None:
+                                raise ExternalGrantError(
+                                    "Live STREAMING_RESEARCH requires storage access to verify the model-isolated marker"
+                                )
+                            marker_check = verify_model_streaming_marker(
+                                self._storage,
+                                model=model,
+                                provider="nvidia_nim",
+                                endpoint=url,
+                            )
+                            if not marker_check["valid"]:
+                                raise ExternalGrantError(
+                                    f"Live STREAMING_RESEARCH blocked for unverified model [{model}]: {marker_check['reason']}"
+                                )
                     if profile not in APPROVED_CHAT_PROFILES:
                         raise ExternalGrantError("Unapproved transport profile")
                     if profile == MINIMAL and (active_grant.max_tokens>512 or active_grant.effective_max_inference_requests!=1 or active_grant.effective_max_total_http_requests>2 or
@@ -1276,10 +1300,19 @@ class NvidiaNimProvider:
                         or active_grant.effective_max_total_http_requests > 2
                     ):
                         raise ExternalGrantError("Streaming diagnostic profile requires a single-inference grant <= 2,500 tokens")
-                    if model == CAPABILITIES["model"]:
-                        if self.config.reasoning_mode not in {"auto","disabled","off"}:
+                    if model_caps is not None:
+                        rmode = (self.config.reasoning_mode or "auto").strip().lower()
+                        if rmode in {"auto", "disable_thinking", "disabled", "off"}:
+                            payload.update(model_caps["reasoning"])
+                        elif rmode == "reasoning_budget":
+                            if model.strip().lower() not in DOCUMENTED_REASONING_BUDGET_MODELS:
+                                raise ExternalGrantError("Unapproved reasoning mode for model")
+                            if self.config.reasoning_budget_tokens is None or int(self.config.reasoning_budget_tokens) < 64:
+                                raise ExternalGrantError("reasoning_budget requires integer >= 64")
+                            bounded_rb = min(int(self.config.reasoning_budget_tokens), max(64, effective_max_tokens - 64))
+                            payload["reasoning_budget"] = bounded_rb
+                        else:
                             raise ExternalGrantError("Unapproved reasoning mode")
-                        payload.update(CAPABILITIES["reasoning"])
                     if self.config.stream:
                         payload.update(stream=True,stream_options={"include_usage":True})
 

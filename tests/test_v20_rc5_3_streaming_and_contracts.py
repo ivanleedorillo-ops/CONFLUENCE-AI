@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1257,6 +1258,370 @@ def test_mt5_spread_points_summary_explicitly_distinguishes_points_pips_and_pric
 
     with pytest.raises(ValueError):
         format_mt5_spread_points_summary(-1.0, symbol="XAUUSD")
+
+
+# ---------------------------------------------------------------------------
+# Multi-Model Capability Registry, Nemotron Streaming, Isolated Markers & Audited CB Reset
+# ---------------------------------------------------------------------------
+
+
+def _setup_model_streaming_provider(
+    tmp_path: Path,
+    handler: Any,
+    *,
+    model: str,
+    max_tokens: int = 2500,
+    max_inference: int = 1,
+    max_total_http: int = 1,
+    ttl_seconds: int = 300,
+    profile=STREAMING_DIAGNOSTIC,
+    reasoning_mode: str = "auto",
+    allow_live_streaming: bool = False,
+):
+    storage = ResearchStorage(tmp_path)
+    storage.ensure_structure()
+    worker = BackgroundResearchWorker(storage)
+    gs = ExternalGrantStore(storage)
+    ledger = SharedBudgetLedger(storage)
+    ds_sha = hashlib.sha256(f"diag-{model}".encode("utf-8")).hexdigest()
+    job_id = f"job-diag-{uuid.uuid4().hex[:8]}"
+
+    job = QueuedResearchJob(
+        job_id=job_id,
+        job_key=f"diag:{job_id}",
+        experiment_fingerprint="fpdiag1234567890",
+        dataset_path="synthetic/synth-stream-diag-v53-001.json",
+        symbol="SYNTH_FX",
+        timeframe="H4",
+        strategy_override="synthetic_transport_diagnostic",
+        requested_provider="nvidia_nim",
+        model_override=model,
+        random_seed=42,
+        max_rounds=1,
+        experiment_name=f"Model Streaming Test {model}",
+        max_requests=max_inference,
+        token_budget=max_tokens,
+        max_completion_tokens=1200,
+        timeout_seconds=180.0,
+        deadline_seconds=float(max(ttl_seconds, 240)),
+        reasoning_mode=reasoning_mode,
+        dataset_id="synth-stream-diag-v53-001",
+        dataset_sha256=ds_sha,
+        status="running",
+        started_at_utc=datetime.now(timezone.utc).isoformat(),
+    )
+    cfg_fp = compute_job_config_fingerprint(_job_config_dict(job))
+    job.config_fingerprint = cfg_fp
+
+    grant = gs.issue_grant_v2(
+        operation_id="test-multimodel-diag",
+        job_id=job_id,
+        config_fingerprint=cfg_fp,
+        provider="nvidia_nim",
+        model=model,
+        dataset_id=job.dataset_id,
+        dataset_sha256=ds_sha,
+        strategy=job.strategy_override,
+        authorized_request_categories=["CHAT_COMPLETION_INFERENCE"],
+        max_catalog_requests=0,
+        max_inference_requests=max_inference,
+        max_total_http_requests=max_total_http,
+        max_tokens=max_tokens,
+        ttl_seconds=ttl_seconds,
+    )
+    gs.mark_started(grant.grant_id, job_id=job_id)
+    job.grant_id = grant.grant_id
+    worker.save_queue([job])
+
+    ledger.reserve_job_budget(
+        source="background_worker",
+        job_id=job_id,
+        requests_needed=max_inference,
+        catalog_requests_needed=0,
+        tokens_needed=max_tokens,
+        enforce_min_interval=False,
+    )
+
+    cfg = NvidiaNimConfig(
+        enabled=True,
+        allow_external_transmission=True,
+        model=model,
+        timeout_seconds=180.0,
+        request_profile=profile,
+        stream=True,
+        allow_live_streaming=allow_live_streaming,
+        max_retries=0,
+        max_requests_per_cycle=max_inference,
+        token_budget_per_cycle=max_tokens,
+        reasoning_mode=reasoning_mode,
+    )
+    client = httpx.Client(transport=httpx.MockTransport(handler)) if handler is not None else None
+    provider = NvidiaNimProvider(
+        cfg,
+        http_client=client,
+        storage=storage,
+        budget_ledger=ledger,
+        budget_job_id=job_id,
+        budget_source="background_worker",
+        grant_store=gs,
+        grant_id=grant.grant_id,
+        grant_job_id=job_id,
+        grant_config_fingerprint=cfg_fp,
+        grant_dataset_sha256=ds_sha,
+    )
+    return storage, gs, ledger, worker, provider, grant, job
+
+
+def test_multimodel_capability_registry_and_unapproved_model_rejected(tmp_path: Path):
+    """Registry separates documented/offline/live status; Nemotron is NOT marked live-verified; unapproved models fail closed."""
+    from agents.providers.bounded_transport import MODEL_CAPABILITIES, get_model_capabilities
+
+    qwen = get_model_capabilities("qwen/qwen4-35b-a3b")
+    nemo = get_model_capabilities("nvidia/nemotron-3.5-lightning-30b-a3b")
+    assert qwen is not None and nemo is not None
+    assert nemo["live_verified_status"] == "UNVERIFIED_DIAGNOSTIC_ONLY"
+    assert nemo["offline_implementation_status"] == "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC"
+    assert nemo["reasoning"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert get_model_capabilities("unapproved/rogue-model-7b") is None
+
+    # Unapproved model must fail closed on streaming even with a valid V2 grant
+    unapproved = "moonshotai/kimi-k3.1-pro"
+    storage, gs, ledger, worker, provider, grant, job = _setup_model_streaming_provider(
+        tmp_path, lambda r: httpx.Response(200), model=unapproved
+    )
+    with pytest.raises(ExternalGrantError, match="Streaming capability unverified"):
+        provider._post_chat_completion(
+            system_prompt="Return JSON.",
+            user_prompt="Hello.",
+            model=unapproved,
+            max_tokens=512,
+            apply_reasoning_control=True,
+            agent_role="market_analyst",
+        )
+
+
+def test_nemotron_mock_sse_streaming_reasoning_params_usage_and_v53_contract(tmp_path: Path):
+    """Mock Nemotron SSE diagnostic injects enable_thinking=false, stream_options.include_usage, validates v5.3 & preserves conservative estimator."""
+    from agents.token_architecture import estimate_input_for_model
+
+    nemo_model = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    pkg = build_streaming_diagnostic_package()
+    valid_obj = _valid_market_analyst_payload(pkg)
+    valid_json = json.dumps(valid_obj)
+    captured_body: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_body.update(json.loads(request.content.decode("utf-8")))
+        chunks = [
+            _sse({"model": nemo_model, "choices": [{"index": 0, "delta": {"role": "assistant"}}]}),
+            _sse({"model": nemo_model, "choices": [{"index": 0, "delta": {"content": valid_json[:120]}}]}),
+            _sse({"model": nemo_model, "choices": [{"index": 0, "delta": {"content": valid_json[120:]}}]}),
+            _sse({"model": nemo_model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            _sse({"model": nemo_model, "choices": [], "usage": {"prompt_tokens": 280, "completion_tokens": 340, "total_tokens": 620}}),
+            b"data: [DONE]\n\n",
+        ]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamChunks(chunks))
+
+    storage, gs, ledger, worker, provider, grant, job = _setup_model_streaming_provider(
+        tmp_path, handler, model=nemo_model
+    )
+    sys_p = "Return raw JSON for MarketAnalystContractV53."
+    usr_p = json.dumps({"package_id": pkg["package_id"], "evidence_ids": pkg["evidence_ids"]})
+
+    # Conservative estimator must remain worst_case_utf8_byte_fallback for Nemotron (zero fabricated calibration!)
+    est = estimate_input_for_model(sys_p, usr_p, model=nemo_model)
+    assert est.method == "worst_case_utf8_byte_fallback"
+    assert est.input_reservation_upper_bound == len(sys_p.encode("utf-8")) + len(usr_p.encode("utf-8")) + 128
+
+    text, rec = provider._post_chat_completion(
+        system_prompt=sys_p,
+        user_prompt=usr_p,
+        model=nemo_model,
+        max_tokens=1200,
+        apply_reasoning_control=True,
+        agent_role="market_analyst",
+    )
+    assert captured_body["model"] == nemo_model
+    assert captured_body["stream"] is True
+    assert captured_body["stream_options"] == {"include_usage": True}
+    assert captured_body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured_body["temperature"] == 0.1
+    assert rec.tokens_estimated is False
+    assert rec.prompt_tokens == 280 and rec.completion_tokens == 340 and rec.total_tokens == 620
+    assert provider.budget.retry_attempts == 0
+
+    audit = validate_agent_contract_response(
+        text,
+        expected_role="market_analyst",
+        known_evidence_ids=set(pkg["evidence_ids"]),
+        expected_numeric_facts=pkg["expected_numeric_facts"],
+    )
+    assert audit.overall_valid is True and audit.raw_validation_passed is True
+    assert audit.numeric_checks["all_matched"] is True
+
+
+def test_nemotron_http_400_unsupported_reasoning_fails_closed_zero_retry(tmp_path: Path):
+    """Hosted endpoint rejecting chat_template_kwargs must fail closed cleanly with 0 retries and never strip params."""
+    nemo_model = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    calls = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Unknown field chat_template_kwargs.enable_thinking", "code": 400}},
+        )
+
+    storage, gs, ledger, worker, provider, grant, job = _setup_model_streaming_provider(
+        tmp_path, handler, model=nemo_model
+    )
+    with pytest.raises(NimRequestDiagnosticsError) as ei:
+        provider._post_chat_completion(
+            system_prompt="Return raw JSON.",
+            user_prompt="Diagnostic.",
+            model=nemo_model,
+            max_tokens=800,
+            apply_reasoning_control=True,
+            agent_role="market_analyst",
+        )
+    assert calls[0] == 1
+    assert ei.value.http_status == 400
+    assert ei.value.error_category == "unsupported_reasoning_parameter"
+    assert provider.budget.retry_attempts == 0
+    assert gs.get_grant(grant.grant_id).status == "revoked"
+
+
+def test_model_isolated_verification_markers_and_live_research_gate(tmp_path: Path):
+    """Qwen's marker cannot authorize Nemotron, Nemotron's marker cannot authorize Qwen, and unverified models cannot run live STREAMING_RESEARCH."""
+    from agents.providers.bounded_transport import (
+        LEGACY_QWEN_STREAMING_MARKER_REL,
+        build_model_streaming_marker,
+        streaming_verification_marker_rel,
+        verify_model_streaming_marker,
+    )
+
+    storage = ResearchStorage(tmp_path)
+    storage.ensure_structure()
+    qwen = "qwen/qwen4-35b-a3b"
+    nemo = "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+    # Seed ONLY legacy Qwen marker
+    legacy_qwen = {
+        "schema_version": "nvidia-streaming-verified-v1",
+        "verified": True,
+        "provider": "nvidia_nim",
+        "model": qwen,
+        "transport_profile": "streaming_diagnostic",
+        "contract_schema_version": CONTRACT_SCHEMA_VERSION,
+        "request_id": "req-qwen-001",
+        "grant_id": "grantv2-qwen-001",
+        "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+        "stream_include_usage_verified": True,
+        "zero_retries_verified": True,
+    }
+    storage.atomic_write_json(LEGACY_QWEN_STREAMING_MARKER_REL, legacy_qwen, overwrite=True)
+
+    # Qwen verifies via preserved legacy marker; Nemotron MUST FAIL (cannot borrow Qwen's marker!)
+    assert verify_model_streaming_marker(storage, model=qwen)["valid"] is True
+    nemo_check = verify_model_streaming_marker(storage, model=nemo)
+    assert nemo_check["valid"] is False
+    assert nemo_check["reason"] == "missing_model_verification_marker"
+
+    # Live STREAMING_RESEARCH must block unverified Nemotron BEFORE dispatching any HTTP request!
+    _, gs, ledger, worker, provider, grant, job = _setup_model_streaming_provider(
+        tmp_path,
+        None,
+        model=nemo,
+        max_tokens=12000,
+        max_inference=5,
+        max_total_http=5,
+        profile=STREAMING_RESEARCH,
+        allow_live_streaming=True,
+    )
+    with pytest.raises(ExternalGrantError, match="blocked for unverified model"):
+        provider._post_chat_completion(
+            system_prompt="Return raw JSON.",
+            user_prompt="Research.",
+            model=nemo,
+            max_tokens=800,
+            apply_reasoning_control=True,
+            agent_role="market_analyst",
+        )
+
+    # Persist Nemotron v2 marker -> isolated path; Qwen legacy marker remains byte-for-byte untouched!
+    nemo_marker = build_model_streaming_marker(
+        model=nemo,
+        authorization_id="op-nvidia-nemotron-diag-test",
+        job_id="job-nemo-001",
+        grant_id="grantv2-nemo-001",
+        request_id="req-nemo-001",
+        package_id="synth-stream-diag-v53-001",
+        contract_schema_version=CONTRACT_SCHEMA_VERSION,
+        reasoning_config={"chat_template_kwargs": {"enable_thinking": False}},
+        first_content_ms=950.0,
+        total_ms=4200.0,
+        prompt_tokens=290,
+        completion_tokens=310,
+        total_tokens=600,
+        normalization_classification="RAW_JSON_ACCEPTED",
+        raw_response_sha256="a" * 64,
+    )
+    storage.atomic_write_json(streaming_verification_marker_rel(nemo), nemo_marker, overwrite=True)
+    assert verify_model_streaming_marker(storage, model=nemo)["valid"] is True
+    assert json.loads(storage.resolve_safe_path(LEGACY_QWEN_STREAMING_MARKER_REL).read_text(encoding="utf-8")) == legacy_qwen
+
+    # Endpoint / reasoning / model mismatch must fail closed
+    assert verify_model_streaming_marker(storage, model=nemo, endpoint="https://evil.example/v1")["valid"] is False
+    assert verify_model_streaming_marker(storage, model=nemo, contract_version="wrong-v1")["valid"] is False
+    assert verify_model_streaming_marker(
+        storage, model=nemo, expected_reasoning_config={"reasoning_budget": 1024}
+    )["valid"] is False
+
+
+def test_audited_circuit_breaker_reset_preserves_unresolved_and_refuses_active_emergency_stop(tmp_path: Path):
+    """reset_consecutive_failures_audited resets 3->0, preserves unresolved spend & threshold, and NEVER clears emergency_stop."""
+    from agents.budget_ledger import EmergencyStopActiveError
+
+    storage = ResearchStorage(tmp_path)
+    ledger = SharedBudgetLedger(storage)
+    doc = ledger._read_doc_unlocked()
+    doc["consecutive_failures"] = 3
+    doc["unresolved_requests"].append(
+        {"request_id": "req-hist-001", "job_id": "j1", "day_utc": "2027-01-01", "reserved_tokens": 2000, "status": "unresolved"}
+    )
+    ledger._write_doc_unlocked(doc)
+
+    # 1. If emergency_stop is active, audited CB reset MUST refuse and leave emergency_stop=True!
+    ledger.trigger_emergency_stop("unrelated_operator_halt")
+    with pytest.raises(EmergencyStopActiveError):
+        ledger.reset_consecutive_failures_audited(
+            authorization_id="op-test-cb-001",
+            reason="Should fail while emergency stop active",
+        )
+    assert ledger._read_doc_unlocked()["emergency_stop"] is True
+
+    # 2. Clear emergency stop, re-set 3/3 consecutive failures, and perform audited reset
+    ledger.clear_emergency_stop()
+    doc2 = ledger._read_doc_unlocked()
+    doc2["consecutive_failures"] = 3
+    ledger._write_doc_unlocked(doc2)
+
+    rec = ledger.reset_consecutive_failures_audited(
+        authorization_id="op-test-cb-002",
+        reason="Reviewed upstream HTTP 529 failures before Nemotron diagnostic",
+        previous_failure_summary="3 prior failures on qwen/qwen4-35b-a3b",
+    )
+    assert rec["previous_consecutive_failures"] == 3
+    assert rec["new_consecutive_failures"] == 0
+    assert rec["threshold_preserved"] == 3
+    assert rec["preserved_unresolved_requests"] == 1
+    assert rec["preserved_unresolved_tokens"] == 2000
+    post = ledger._read_doc_unlocked()
+    assert post["consecutive_failures"] == 0
+    assert post["policy"]["max_consecutive_failures"] == 3
+    assert len(post["unresolved_requests"]) == 1
+    assert len(post["circuit_breaker_resets"]) == 1
+
 
 
 

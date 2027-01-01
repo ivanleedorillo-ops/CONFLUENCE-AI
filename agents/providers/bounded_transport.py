@@ -25,6 +25,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -203,17 +204,245 @@ ROLE_LIMITS = {
     "backtest_reviewer": 3000,
     "research_coordinator": 2000,
 }
-CAPABILITIES = {
-    "model": "qwen/qwen4-35b-a3b",
-    "format": "chat/completions",
-    "reasoning": {"chat_template_kwargs": {"enable_thinking": False}},
-    "output_parameter": "max_tokens",
-    "streaming": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
-    "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53",
-    "usage_reporting": "STREAM_INCLUDE_USAGE_PENDING_LIVE_VERIFICATION",
-    "context_limit": "UNKNOWN",
-    "provenance": "Operation 07 catalog listing, Op 07A/07B non-streaming evidence, and V2.0.0-rc5.3 offline SSE tests.",
+
+DEFAULT_NVIDIA_CHAT_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
+LEGACY_QWEN_STREAMING_MARKER_REL = Path("checkpoints/nvidia_streaming_verified.json")
+MODEL_STREAMING_MARKERS_DIR_REL = Path("checkpoints/streaming_verified")
+STREAMING_MARKER_SCHEMA_V2 = "nvidia-streaming-verified-v2"
+STREAMING_MARKER_COMPAT_VERSION = "bounded-sse-v2.1.3-diag-obs"
+_MARKER_MODEL_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$")
+
+# Explicit per-model capability registry separating documented capabilities, offline
+# implementation status, and live-verified status. Unapproved models fail closed.
+MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
+    "qwen/qwen4-35b-a3b": {
+        "model": "qwen/qwen4-35b-a3b",
+        "provider": "nvidia_nim",
+        "endpoint": DEFAULT_NVIDIA_CHAT_ENDPOINT,
+        "format": "chat/completions",
+        "reasoning": {"chat_template_kwargs": {"enable_thinking": False}},
+        "output_parameter": "max_tokens",
+        "documented_capabilities": {
+            "streaming": True,
+            "stream_include_usage": True,
+            "reasoning_controls": ["chat_template_kwargs.enable_thinking=false"],
+            "structured_output": True,
+            "context_limit": "UNKNOWN",
+        },
+        "offline_implementation_status": "IMPLEMENTED_AND_TESTED",
+        "live_verified_status": "REQUIRES_VALID_MODEL_MARKER",
+        "streaming": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
+        "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53",
+        "usage_reporting": "STREAM_INCLUDE_USAGE_PENDING_LIVE_VERIFICATION",
+        "context_limit": "UNKNOWN",
+        "provenance": "Operation 07 catalog listing, Op 07A/07B non-streaming evidence, and V2.0.0-rc5.3 offline SSE tests.",
+    },
+    "nvidia/nemotron-3.5-lightning-30b-a3b": {
+        "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "provider": "nvidia_nim",
+        "endpoint": DEFAULT_NVIDIA_CHAT_ENDPOINT,
+        "format": "chat/completions",
+        "reasoning": {"chat_template_kwargs": {"enable_thinking": False}},
+        "output_parameter": "max_tokens",
+        "documented_capabilities": {
+            "streaming": True,
+            "stream_include_usage": True,
+            "reasoning_controls": [
+                "chat_template_kwargs.enable_thinking=false",
+                "reasoning_budget",
+            ],
+            "structured_output": True,
+            "context_limit": "UP_TO_1M_DOCUMENTED_HOSTED_CAP_UNVERIFIED",
+        },
+        "offline_implementation_status": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
+        "live_verified_status": "UNVERIFIED_DIAGNOSTIC_ONLY",
+        "streaming": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
+        "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53",
+        "usage_reporting": "STREAM_INCLUDE_USAGE_PENDING_LIVE_VERIFICATION",
+        "context_limit": "UP_TO_1M_DOCUMENTED_HOSTED_CAP_UNVERIFIED",
+        "provenance": "NVIDIA NIM / docs.nvidia.com & build.nvidia.com documentation plus 2026-12-25 catalog listing; NOT live-verified.",
+    },
 }
+
+STREAMING_APPROVED_MODELS: tuple[str, ...] = tuple(MODEL_CAPABILITIES.keys())
+# Preserved alias for legacy single-model callers (`qwen/qwen4-35b-a3b`)
+CAPABILITIES = MODEL_CAPABILITIES["qwen/qwen4-35b-a3b"]
+
+
+def get_model_capabilities(model: str | None) -> dict[str, Any] | None:
+    """Return capability metadata for an explicitly approved streaming model, or None (fail-closed)."""
+    if not isinstance(model, str) or not model.strip():
+        return None
+    return MODEL_CAPABILITIES.get(model.strip())
+
+
+def streaming_verification_marker_slug(model: str) -> str:
+    """Convert an approved 'org/model' identifier into a safe, unambiguous filename slug."""
+    cleaned = str(model or "").strip()
+    if not _MARKER_MODEL_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid model identifier for verification marker: [{model}]")
+    return cleaned.replace("/", "__")
+
+
+def streaming_verification_marker_rel(model: str) -> Path:
+    """Return the model-isolated checkpoint path for a model's streaming verification marker."""
+    return MODEL_STREAMING_MARKERS_DIR_REL / f"{streaming_verification_marker_slug(model)}.json"
+
+
+def build_model_streaming_marker(
+    *,
+    model: str,
+    authorization_id: str,
+    job_id: str,
+    grant_id: str,
+    request_id: str,
+    package_id: str,
+    contract_schema_version: str,
+    reasoning_config: dict[str, Any],
+    first_content_ms: float | None,
+    total_ms: float | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    normalization_classification: str,
+    raw_response_sha256: str,
+    provider: str = "nvidia_nim",
+    endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
+    transport_profile: str = "streaming_diagnostic",
+    confirmed_reasoning_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Construct an immutable, model-isolated v2 verification marker bound to exact provenance."""
+    return {
+        "schema_version": STREAMING_MARKER_SCHEMA_V2,
+        "verified": True,
+        "provider": str(provider).strip().lower(),
+        "model": str(model).strip(),
+        "endpoint": str(endpoint).strip(),
+        "transport_profile": str(transport_profile).strip(),
+        "transport_compatibility_version": STREAMING_MARKER_COMPAT_VERSION,
+        "contract_schema_version": str(contract_schema_version).strip(),
+        "reasoning_config": dict(reasoning_config),
+        "authorization_id": str(authorization_id).strip(),
+        "job_id": str(job_id).strip(),
+        "grant_id": str(grant_id).strip(),
+        "request_id": str(request_id).strip(),
+        "package_id": str(package_id).strip(),
+        "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+        "first_content_ms": first_content_ms,
+        "total_ms": total_ms,
+        "prompt_tokens": int(prompt_tokens),
+        "completion_tokens": int(completion_tokens),
+        "total_tokens": int(total_tokens),
+        "confirmed_reasoning_tokens": confirmed_reasoning_tokens,
+        "normalization_classification": str(normalization_classification),
+        "raw_response_sha256": str(raw_response_sha256),
+        "stream_include_usage_verified": True,
+        "zero_retries_verified": True,
+        "broker_execution_authority": "DENIED",
+        "note": (
+            "Model-isolated live SSE streaming diagnostic proof only; binds strictly to this "
+            "provider/model/endpoint/contract and does not authorize another model, Phase C/D, or trading."
+        ),
+    }
+
+
+def verify_model_streaming_marker(
+    storage: Any,
+    *,
+    model: str,
+    provider: str = "nvidia_nim",
+    endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
+    contract_version: str = "confluence-agent-contract-v5.3",
+    expected_reasoning_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify a model-isolated streaming marker; one model's marker can NEVER authorize another model."""
+    req_model = str(model or "").strip()
+    if get_model_capabilities(req_model) is None:
+        return {"valid": False, "reason": "unapproved_model", "marker_path": None, "marker": None}
+
+    candidates: list[Path] = [streaming_verification_marker_rel(req_model)]
+    # Read-only compatibility for Qwen's preserved legacy Phase B marker ONLY (never usable by other models!).
+    if req_model == "qwen/qwen4-35b-a3b":
+        candidates.append(LEGACY_QWEN_STREAMING_MARKER_REL)
+
+    marker_path_used: Path | None = None
+    data: dict[str, Any] | None = None
+    for rel in candidates:
+        p = storage.resolve_safe_path(rel)
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "valid": False,
+                    "reason": f"corrupted_marker_json:{type(exc).__name__}",
+                    "marker_path": rel.as_posix(),
+                    "marker": None,
+                }
+            if not isinstance(loaded, dict):
+                return {
+                    "valid": False,
+                    "reason": "invalid_marker_root_type",
+                    "marker_path": rel.as_posix(),
+                    "marker": None,
+                }
+            marker_path_used = rel
+            data = loaded
+            break
+
+    if data is None or marker_path_used is None:
+        return {
+            "valid": False,
+            "reason": "missing_model_verification_marker",
+            "marker_path": candidates[0].as_posix(),
+            "marker": None,
+        }
+
+    mismatches: list[str] = []
+    if data.get("verified") is not True:
+        mismatches.append("verified_flag_false")
+    if str(data.get("provider") or "").strip().lower() != str(provider).strip().lower():
+        mismatches.append("provider_mismatch")
+    if str(data.get("model") or "").strip() != req_model:
+        mismatches.append("model_mismatch")
+    if str(data.get("contract_schema_version") or "").strip() != str(contract_version).strip():
+        mismatches.append("contract_version_mismatch")
+    if data.get("stream_include_usage_verified") is not True:
+        mismatches.append("stream_usage_unverified")
+    if data.get("zero_retries_verified") is not True:
+        mismatches.append("zero_retries_unverified")
+    for req_field in ("request_id", "grant_id", "verified_at_utc", "transport_profile"):
+        if not isinstance(data.get(req_field), str) or not str(data.get(req_field)).strip():
+            mismatches.append(f"missing_{req_field}")
+
+    is_v2 = data.get("schema_version") == STREAMING_MARKER_SCHEMA_V2
+    if is_v2 or data.get("endpoint") is not None:
+        if str(data.get("endpoint") or "").strip() != str(endpoint).strip():
+            mismatches.append("endpoint_mismatch")
+    if is_v2:
+        if not isinstance(data.get("transport_compatibility_version"), str) or not data["transport_compatibility_version"].strip():
+            mismatches.append("missing_transport_compatibility_version")
+        if not isinstance(data.get("reasoning_config"), dict) or not data["reasoning_config"]:
+            mismatches.append("missing_reasoning_config")
+        elif expected_reasoning_config is not None and data.get("reasoning_config") != expected_reasoning_config:
+            mismatches.append("reasoning_config_mismatch")
+    elif expected_reasoning_config is not None and data.get("reasoning_config") is not None:
+        if data.get("reasoning_config") != expected_reasoning_config:
+            mismatches.append("reasoning_config_mismatch")
+
+    if mismatches:
+        return {
+            "valid": False,
+            "reason": ",".join(mismatches),
+            "marker_path": marker_path_used.as_posix(),
+            "marker": data,
+        }
+    return {
+        "valid": True,
+        "reason": "verified",
+        "marker_path": marker_path_used.as_posix(),
+        "marker": data,
+    }
 
 
 def estimate_input(system, user):

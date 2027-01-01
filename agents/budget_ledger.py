@@ -201,6 +201,7 @@ class SharedBudgetLedger:
             "integrity_warnings": [],
             "reconciled_telemetry_baselines": {},
             "budget_violations": [],
+            "circuit_breaker_resets": [],
             "days": {},
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -634,6 +635,62 @@ class SharedBudgetLedger:
             doc["consecutive_failures"] = 0
             self._write_doc_unlocked(doc)
             return doc
+
+    def reset_consecutive_failures_audited(
+        self,
+        *,
+        authorization_id: str,
+        reason: str,
+        previous_failure_summary: str | None = None,
+    ) -> dict[str, Any]:
+        """Audited single circuit-breaker reset (NEVER clears an active emergency stop or unresolved spend)."""
+        auth_clean = str(authorization_id or "").strip()
+        reason_clean = str(reason or "").strip()
+        if not auth_clean or not reason_clean:
+            raise ValueError("authorization_id and reason are required for an audited circuit-breaker reset.")
+
+        with self._exclusive_lock():
+            doc = self._read_doc_unlocked()
+            self._reconcile_historical_telemetry_unlocked(doc)
+            self._reconcile_orphaned_unlocked(doc)
+
+            # NEVER clear an unrelated emergency stop!
+            if doc.get("emergency_stop"):
+                raise EmergencyStopActiveError(
+                    "Refusing circuit-breaker reset while emergency_stop is active; resolve emergency stop separately."
+                )
+            if doc.get("active_reservations"):
+                raise ConcurrencyLimitExceededError(
+                    "Refusing circuit-breaker reset while active reservations exist."
+                )
+            if doc.get("in_flight_requests"):
+                raise ConcurrencyLimitExceededError(
+                    "Refusing circuit-breaker reset while in-flight external requests exist."
+                )
+
+            prev_failures = int(doc.get("consecutive_failures", 0))
+            threshold = int((doc.get("policy") or {}).get("max_consecutive_failures", 3))
+            unresolved = list(doc.get("unresolved_requests") or [])
+            unresolved_tokens = sum(int(u.get("reserved_tokens") or 0) for u in unresolved)
+
+            doc["consecutive_failures"] = 0
+            doc.setdefault("circuit_breaker_resets", [])
+            reset_record = {
+                "reset_id": f"cbreset-{uuid.uuid4().hex[:10]}",
+                "authorization_id": auth_clean[:120],
+                "reason": reason_clean[:300],
+                "previous_failure_summary": (str(previous_failure_summary).strip()[:400] if previous_failure_summary else None),
+                "previous_consecutive_failures": prev_failures,
+                "new_consecutive_failures": 0,
+                "threshold_preserved": threshold,
+                "preserved_unresolved_requests": len(unresolved),
+                "preserved_unresolved_tokens": unresolved_tokens,
+                "emergency_stop_was_active": False,
+                "reset_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            doc["circuit_breaker_resets"].append(reset_record)
+            self._write_doc_unlocked(doc)
+            return reset_record
 
     # ------------------------------------------------------------------
     # Atomic Global Concurrency Gate + Job Budget Reservation
