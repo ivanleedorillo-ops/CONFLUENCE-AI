@@ -33,6 +33,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agents.external_grants import ExternalGrantStore
+from agents.hybrid_orchestrator import (
+    DEFAULT_HYBRID_MODEL,
+    HYBRID_GRANT_TTL_SECONDS,
+    HYBRID_MAX_INFERENCE_REQUESTS,
+    HYBRID_MAX_TOKENS,
+    _init_stage_list,
+)
 from agents.statistical_audit import FROZEN_RC3_QUALIFICATION_THRESHOLDS
 from agents.strategy_lifecycle import StrategyLifecycleRegistry
 from agents.worker import BackgroundResearchWorker
@@ -40,6 +47,7 @@ from engine.data.protocol import PROTOCOL_CHRONOLOGICAL_PRE_EXPOSURE
 from engine.execution.dual_engine import DualEngineCoordinator
 from engine.execution.engine_b_runtime import EngineBControlStore, EngineBWorkloadState, ResearchOrchestrationPhase
 from engine.execution.grants import DemoSessionGrantStore
+from engine.execution.hybrid_auth import HybridAuthorizationStore, build_hybrid_readiness_catalog
 from engine.execution.intervention import PositionOwnershipRegistry
 from engine.execution.isolation import build_isolated_engine_b_env
 from engine.execution.plain_status import translate_status
@@ -294,6 +302,18 @@ class LabControlManager:
                 "target_duration_minutes": 15,
                 "target_duration_seconds": 900,
                 "provider": "local_deterministic",
+                "model": None,
+                "research_mode": "local_deterministic",
+                "grant_id": None,
+                "stages": [],
+                "agent_summaries": [],
+                "requests_consumed": 0,
+                "max_requests": 0,
+                "confirmed_tokens": 0,
+                "unresolved_tokens": 0,
+                "max_tokens": 0,
+                "current_strategy_family": None,
+                "failure_classification": None,
                 "historical_period": "Pre-exposure training/validation (<= 2026-09-28 UTC)",
                 "strategy_scope": "XAUUSD approved deterministic templates",
                 "permitted_evidence": "Training & validation partitions only (sealed holdout locked)",
@@ -552,6 +572,151 @@ class LabControlManager:
             "heartbeat_utc": verified_hb,
         }
 
+    def _spawn_hybrid_session_worker(
+        self,
+        *,
+        session_id: str,
+        grant_id: str,
+        model: str,
+        authorization_id: str,
+        worker_spawn_fn: Callable[[list[str], dict[str, str], Path], Any] | None = None,
+        startup_wait_seconds: float = 15.0,
+    ) -> dict[str, Any]:
+        """Spawn ONE short-lived, credential-scoped hybrid worker subprocess bound to a single session & grant.
+
+        NEVER reuses a long-lived Local Deterministic Engine B worker so long-lived workers never
+        inherit NVIDIA_NIM_API_KEY. Stops any idle local Engine B worker first so EngineBRuntimeLock
+        is cleanly transferred for concurrency=1 enforcement.
+        """
+        from engine.execution.runtime_workers import EngineBRuntimeLock
+
+        existing = self._inspect_engine_b_worker()
+        if existing["alive"] and existing["pid"]:
+            # Terminate idle long-lived local worker before starting the single-session hybrid process
+            _terminate_pid_tree(int(existing["pid"]))
+            time.sleep(0.25)
+
+        EngineBRuntimeLock(self.storage).try_reclaim_dead_lock()
+
+        stderr_rel = Path("experiments/research_sessions") / session_id / "hybrid_worker_stderr.log"
+        stderr_path = self.storage.resolve_safe_path(stderr_rel)
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Credential isolation (Section 19): allow_nvidia_key=True ONLY for this single confirmed hybrid process!
+        hyb_env = build_isolated_engine_b_env(allow_nvidia_key=True)
+        hyb_env["PYTHONPATH"] = str(self.repo_root)
+        # Propagate optional isolated acceptance namespace if explicitly configured server-side
+        for acc_key in ("CONFLUENCE_HYBRID_ACCEPTANCE_RESULTS_DIR", "CONFLUENCE_HYBRID_ACCEPTANCE_ALLOW_MEMORY"):
+            if os.environ.get(acc_key):
+                hyb_env[acc_key] = os.environ[acc_key]
+
+        hyb_cmd = [
+            sys.executable,
+            "-m",
+            "engine.cli",
+            "--data-root",
+            str(self.storage.root),
+            "engine-b-hybrid-run",
+            "--session-id",
+            session_id,
+            "--grant-id",
+            grant_id,
+            "--model",
+            model,
+            "--authorization-id",
+            authorization_id,
+        ]
+
+        spawn_started_utc = datetime.now(timezone.utc) - timedelta(seconds=1.5)
+        try:
+            if worker_spawn_fn is not None:
+                proc = worker_spawn_fn(hyb_cmd, hyb_env, stderr_path)
+            else:
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                with stderr_path.open("wb") as err_fh:
+                    proc = subprocess.Popen(
+                        hyb_cmd,
+                        cwd=str(self.repo_root),
+                        env=hyb_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=err_fh,
+                        creationflags=creation_flags,
+                    )
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to launch hybrid Engine B process: {exc}", "pid": None}
+
+        launcher_pid = getattr(proc, "pid", None)
+        deadline = time.monotonic() + max(0.5, float(startup_wait_seconds))
+        verified_pid: int | None = None
+        verified_hb: str | None = None
+        sess_store = ResearchSessionStore(self.storage)
+
+        while time.monotonic() < deadline:
+            info = self._inspect_engine_b_worker()
+            cand_pid = info.get("pid")
+            cur_s = sess_store.load_session(session_id)
+            if cur_s is not None and str(cur_s.get("state") or "").upper() in ("COMPLETED", "FAILED", "CANCELLED"):
+                return {
+                    "ok": True,
+                    "reused": False,
+                    "pid": int(cand_pid) if isinstance(cand_pid, int) else (int(launcher_pid) if isinstance(launcher_pid, int) else 0),
+                    "launcher_pid": int(launcher_pid) if isinstance(launcher_pid, int) else None,
+                    "heartbeat_utc": info.get("heartbeat_utc") or datetime.now(timezone.utc).isoformat(),
+                    "completed_quickly": True,
+                }
+            if info["alive"] and isinstance(cand_pid, int) and info["lock_held"]:
+                raw_acq = info.get("lock_acquired_at_utc") or info.get("heartbeat_utc")
+                acq_ok = False
+                if isinstance(raw_acq, str) and raw_acq.strip():
+                    try:
+                        acq_ok = datetime.fromisoformat(raw_acq.replace("Z", "+00:00")).astimezone(timezone.utc) >= spawn_started_utc
+                    except Exception:
+                        acq_ok = False
+                if _is_same_or_descendant_pid(cand_pid, launcher_pid) or acq_ok:
+                    verified_pid = int(cand_pid)
+                    verified_hb = info["heartbeat_utc"]
+                    break
+            rc = proc.poll() if hasattr(proc, "poll") else None
+            if rc is not None:
+                cur_post = sess_store.load_session(session_id)
+                if cur_post is not None and str(cur_post.get("state") or "").upper() in ("COMPLETED", "FAILED", "CANCELLED"):
+                    return {
+                        "ok": True,
+                        "reused": False,
+                        "pid": int(launcher_pid) if isinstance(launcher_pid, int) else 0,
+                        "launcher_pid": int(launcher_pid) if isinstance(launcher_pid, int) else None,
+                        "heartbeat_utc": datetime.now(timezone.utc).isoformat(),
+                        "completed_quickly": True,
+                    }
+                err_tail = ""
+                if stderr_path.is_file():
+                    err_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                return {
+                    "ok": False,
+                    "error": f"Hybrid Engine B worker exited immediately (code={rc}). {err_tail}".strip(),
+                    "pid": launcher_pid,
+                }
+            time.sleep(0.15)
+
+        if verified_pid is None or not _pid_is_alive(verified_pid):
+            err_tail = ""
+            if stderr_path.is_file():
+                err_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+            _terminate_pid_tree(launcher_pid)
+            return {
+                "ok": False,
+                "error": f"Hybrid Engine B worker did not acquire lock within startup window. {err_tail}".strip(),
+                "pid": launcher_pid,
+            }
+
+        return {
+            "ok": True,
+            "reused": False,
+            "pid": int(verified_pid),
+            "launcher_pid": int(launcher_pid) if isinstance(launcher_pid, int) else int(verified_pid),
+            "heartbeat_utc": verified_hb,
+        }
+
     def _reconcile_live_state(self, state: dict[str, Any], *, now_utc: datetime | None = None) -> dict[str, Any]:
         """Reconcile worker PIDs and V2.1.2 research session telemetry honestly against persisted execution records.
 
@@ -609,6 +774,15 @@ class LabControlManager:
                         admit_eligible_memory=(done_n > 0),
                     )
                     self._cancel_session_queue_jobs(str(fresh_sess["session_id"]), reason="worker_exited_unexpectedly")
+                    if fresh_sess.get("grant_id"):
+                        try:
+                            ExternalGrantStore(self.storage).revoke_grant(
+                                str(fresh_sess["grant_id"]),
+                                reason="hybrid_worker_exited_unexpectedly",
+                                terminal_status="revoked",
+                            )
+                        except Exception:
+                            pass
                     sess = sess_store.load_session(str(fresh_sess["session_id"])) or fresh_sess
                     mutated = True
 
@@ -652,6 +826,18 @@ class LabControlManager:
                     "target_duration_minutes": int(sess.get("target_duration_minutes") or 15),
                     "target_duration_seconds": int(sess.get("target_duration_seconds") or 900),
                     "provider": sess.get("provider", "local_deterministic"),
+                    "model": sess.get("model"),
+                    "research_mode": sess.get("research_mode", "local_deterministic"),
+                    "grant_id": sess.get("grant_id"),
+                    "stages": list(sess.get("stages") or []),
+                    "agent_summaries": list(sess.get("agent_summaries") or []),
+                    "requests_consumed": int(sess.get("requests_consumed") or 0),
+                    "max_requests": int(sess.get("max_requests") or 0),
+                    "confirmed_tokens": int(sess.get("confirmed_tokens") or 0),
+                    "unresolved_tokens": int(sess.get("unresolved_tokens") or 0),
+                    "max_tokens": int(sess.get("max_tokens") or 0),
+                    "current_strategy_family": sess.get("current_strategy_family"),
+                    "failure_classification": sess.get("failure_classification"),
                     "historical_period": sess.get("historical_period") or res.get("historical_period"),
                     "strategy_scope": sess.get("strategy_scope") or res.get("strategy_scope"),
                     "permitted_evidence": sess.get("permitted_evidence") or res.get("permitted_evidence"),
@@ -1051,6 +1237,9 @@ class LabControlManager:
         preset: str = "standard",
         custom_minutes: int | None = None,
         provider: str = "local_deterministic",
+        model: str | None = None,
+        confirm_token: str | None = None,
+        confirmed_operator_authorization: bool = False,
         historical_period: str | None = None,
         strategy_scope: str | None = None,
         completed_evaluations_delta: int = 0,
@@ -1059,9 +1248,9 @@ class LabControlManager:
         spawn_worker: bool = True,
         worker_spawn_fn: Callable[[list[str], dict[str, str], Path], Any] | None = None,
     ) -> dict[str, Any]:
-        """Start, pause, resume, stop, or inspect genuine bounded AI Research sessions via Engine B."""
+        """Start, prepare_hybrid, pause, resume, stop, or inspect genuine bounded AI Research sessions."""
         act = action.strip().lower()
-        if act not in ("start", "pause", "resume", "stop", "status"):
+        if act not in ("start", "prepare_hybrid", "pause", "resume", "stop", "status"):
             return {"ok": False, "error": "invalid_action", "message": f"Unsupported AI Research action: {action}"}
 
         now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -1072,7 +1261,30 @@ class LabControlManager:
         sess_store = ResearchSessionStore(self.storage)
 
         if act == "status":
-            return {"ok": True, "control": "ai_research", **self._decorate_research_timing(res, now)}
+            return {
+                "ok": True,
+                "control": "ai_research",
+                **self._decorate_research_timing(res, now),
+                "hybrid_readiness": build_hybrid_readiness_catalog(self.storage, now_utc=now),
+            }
+
+        if act == "prepare_hybrid":
+            hyb_auth = HybridAuthorizationStore(self.storage)
+            prep = hyb_auth.prepare_authorization(
+                provider=provider,
+                model=model or DEFAULT_HYBRID_MODEL,
+                objective=objective or "",
+                historical_period=historical_period,
+                strategy_scope=strategy_scope,
+                now_utc=now,
+            )
+            self._audit(
+                "ai_research",
+                "prepare_hybrid",
+                "prepared" if prep.get("ok") else str(prep.get("code") or "rejected"),
+                {"model": model or DEFAULT_HYBRID_MODEL, "provider": provider},
+            )
+            return prep
 
         if act == "start":
             # 1. Duplicate session prevention (authoritative check across control state, session store & queue)
@@ -1116,22 +1328,215 @@ class LabControlManager:
                 return {"ok": False, "code": "invalid_provider", "message": "Research provider must be local_deterministic or nvidia_nim."}
 
             if prov == "nvidia_nim":
-                grant_snap = ExternalGrantStore(self.storage).snapshot()
-                if grant_snap.get("active_grant") is None:
-                    self._audit("ai_research", "start", "blocked_external_grant_required", {"provider": prov})
+                # Section 18: Server-enforced two-step operator authorization (independent of frontend!)
+                hyb_auth = HybridAuthorizationStore(self.storage)
+                consumed = hyb_auth.consume_authorization(
+                    confirm_token=confirm_token,
+                    confirmed_operator_authorization=bool(confirmed_operator_authorization),
+                    provider=prov,
+                    model=model,
+                    objective=objective or "",
+                    historical_period=historical_period,
+                    strategy_scope=strategy_scope,
+                    now_utc=now,
+                )
+                if not consumed.get("ok"):
+                    code = str(consumed.get("code") or "EXTERNAL_APPROVAL_REQUIRED")
+                    self._audit("ai_research", "start", f"blocked_hybrid:{code}", {"provider": prov, "model": model})
                     return {
                         "ok": False,
-                        "code": "EXTERNAL_APPROVAL_REQUIRED",
+                        "code": code,
                         "plain_status": translate_status("EXTERNAL_APPROVAL_REQUIRED"),
-                        "message": "External NVIDIA research requires a separate scoped external grant and verified provider authorization. Use Local Deterministic mode (default) for local research.",
+                        "message": str(
+                            consumed.get("message")
+                            or "NVIDIA Hybrid Research requires verified model workflow completion and explicit two-step operator confirmation."
+                        ),
                     }
-                # Never bypass unresolved Genesis III external verification requirements
-                self._audit("ai_research", "start", "blocked_genesis_iii_external_verification", {"provider": prov})
+
+                hyb_sid = str(consumed["session_id"])
+                hyb_jid = str(consumed["job_id"])
+                hyb_gid = str(consumed["grant_id"])
+                hyb_aid = str(consumed["authorization_id"])
+                hyb_model = str(consumed["model"])
+                hyb_obj = str(consumed["objective"])
+                hyb_period = str(consumed["historical_period"])
+                hyb_scope = str(consumed["strategy_scope"])
+
+                initial_stages = _init_stage_list()
+                hyb_session_rec = {
+                    "schema_version": "v2.2.0-hybrid-session-v1",
+                    "session_id": hyb_sid,
+                    "job_id": hyb_jid,
+                    "authorization_id": hyb_aid,
+                    "grant_id": hyb_gid,
+                    "config_fingerprint": consumed["config_fingerprint"],
+                    "objective": hyb_obj,
+                    "preset": "standard",
+                    "target_duration_minutes": int(HYBRID_GRANT_TTL_SECONDS // 60),
+                    "target_duration_seconds": HYBRID_GRANT_TTL_SECONDS,
+                    "provider": "nvidia_nim",
+                    "model": hyb_model,
+                    "research_mode": "nvidia_hybrid",
+                    "historical_period": hyb_period,
+                    "strategy_scope": hyb_scope,
+                    "permitted_evidence": f"Training & validation partitions only (< {SEALED_HOLDOUT_CUTOFF_UTC}; sealed holdout locked)",
+                    "state": "QUEUED",
+                    "current_stage": "PREPARING_EVIDENCE",
+                    "stages": initial_stages,
+                    "agent_summaries": [],
+                    "current_strategy": None,
+                    "current_strategy_family": None,
+                    "started_at_utc": now_iso,
+                    "paused_at_utc": None,
+                    "accumulated_paused_seconds": 0.0,
+                    "deadline_utc": (now + timedelta(seconds=HYBRID_GRANT_TTL_SECONDS)).isoformat(),
+                    "ended_at_utc": None,
+                    "planned_evaluations": 1,
+                    "completed_evaluations": 0,
+                    "completed_backtests": 0,
+                    "qualified_count": 0,
+                    "rejected_count": 0,
+                    "inconclusive_count": 0,
+                    "memory_admissions_count": 0,
+                    "memory_rejections_count": 0,
+                    "requests_consumed": 0,
+                    "max_requests": HYBRID_MAX_INFERENCE_REQUESTS,
+                    "confirmed_tokens": 0,
+                    "unresolved_tokens": 0,
+                    "max_tokens": HYBRID_MAX_TOKENS,
+                    "worker_pid": None,
+                    "launcher_pid": None,
+                    "worker_heartbeat_utc": None,
+                    "spawned_worker": bool(spawn_worker),
+                    "latest_activity": f"Authorized {hyb_model} (grant {hyb_gid}); launching isolated hybrid worker.",
+                    "latest_discovery": None,
+                    "failure_classification": None,
+                    "failure_reason": None,
+                    "current_blocker": None,
+                    "report_available": False,
+                    "report_path": None,
+                    "report_markdown_path": None,
+                    "outcome_summary": None,
+                    "scientific_thresholds_preserved": True,
+                    "qualification_thresholds": dict(FROZEN_RC3_QUALIFICATION_THRESHOLDS),
+                }
+                sess_store.save_session(hyb_session_rec)
+
+                worker_pid = None
+                worker_hb = None
+                if spawn_worker:
+                    w_launch = self._spawn_hybrid_session_worker(
+                        session_id=hyb_sid,
+                        grant_id=hyb_gid,
+                        model=hyb_model,
+                        authorization_id=hyb_aid,
+                        worker_spawn_fn=worker_spawn_fn,
+                    )
+                    if not w_launch["ok"]:
+                        err_msg = str(w_launch.get("error") or "Hybrid Engine B worker failed to start.")
+                        ExternalGrantStore(self.storage).revoke_grant(
+                            hyb_gid,
+                            reason="hybrid_worker_startup_failed",
+                            terminal_status="revoked",
+                        )
+                        fresh_fail = sess_store.load_session(hyb_sid) or hyb_session_rec
+                        fresh_fail["state"] = "FAILED"
+                        fresh_fail["current_stage"] = "FAILED"
+                        fresh_fail["ended_at_utc"] = datetime.now(timezone.utc).isoformat()
+                        fresh_fail["failure_classification"] = "local_worker_failure"
+                        fresh_fail["failure_reason"] = err_msg
+                        fresh_fail["current_blocker"] = err_msg
+                        fresh_fail["outcome_summary"] = f"FAILED: {err_msg}"
+                        sess_store.save_session(fresh_fail)
+                        state = self._reconcile_live_state(state, now_utc=now)
+                        self._audit("ai_research", "start", "hybrid_worker_startup_failed", {"session_id": hyb_sid, "error": err_msg})
+                        return {
+                            "ok": False,
+                            "code": "worker_startup_failed",
+                            "control": "ai_research",
+                            "action": "start",
+                            "session_id": hyb_sid,
+                            "state": "FAILED",
+                            "worker_error": err_msg,
+                            "message": f"Hybrid research worker failed to start: {err_msg}",
+                        }
+                    worker_pid = w_launch["pid"]
+                    worker_hb = w_launch["heartbeat_utc"]
+                    hyb_session_rec = (
+                        sess_store.patch_session_worker_metadata(
+                            hyb_sid,
+                            worker_pid=worker_pid,
+                            launcher_pid=w_launch.get("launcher_pid"),
+                            worker_heartbeat_utc=worker_hb,
+                            latest_activity_if_queued=f"Isolated hybrid worker (PID {worker_pid}) active for {hyb_model}.",
+                        )
+                        or sess_store.load_session(hyb_sid)
+                        or hyb_session_rec
+                    )
+                    state["power_ai"]["managed_workers"]["engine_b_pid"] = worker_pid
+
+                res.update(
+                    {
+                        "state": hyb_session_rec["state"],
+                        "session_id": hyb_sid,
+                        "objective": hyb_obj,
+                        "preset": "standard",
+                        "target_duration_minutes": int(HYBRID_GRANT_TTL_SECONDS // 60),
+                        "target_duration_seconds": HYBRID_GRANT_TTL_SECONDS,
+                        "provider": "nvidia_nim",
+                        "model": hyb_model,
+                        "research_mode": "nvidia_hybrid",
+                        "grant_id": hyb_gid,
+                        "stages": hyb_session_rec.get("stages") or initial_stages,
+                        "agent_summaries": hyb_session_rec.get("agent_summaries") or [],
+                        "requests_consumed": int(hyb_session_rec.get("requests_consumed") or 0),
+                        "max_requests": HYBRID_MAX_INFERENCE_REQUESTS,
+                        "confirmed_tokens": int(hyb_session_rec.get("confirmed_tokens") or 0),
+                        "unresolved_tokens": int(hyb_session_rec.get("unresolved_tokens") or 0),
+                        "max_tokens": HYBRID_MAX_TOKENS,
+                        "started_at_utc": now_iso,
+                        "deadline_utc": hyb_session_rec["deadline_utc"],
+                        "current_stage": hyb_session_rec["current_stage"],
+                        "completed_evaluations": int(hyb_session_rec.get("completed_evaluations") or 0),
+                        "planned_evaluations": 1,
+                        "completed_backtests": int(hyb_session_rec.get("completed_backtests") or 0),
+                        "worker_pid": worker_pid,
+                        "worker_alive": bool(worker_pid and _pid_is_alive(worker_pid)),
+                        "worker_heartbeat_utc": worker_hb,
+                        "worker_error": None,
+                        "spawned_worker": bool(spawn_worker),
+                        "latest_activity": hyb_session_rec["latest_activity"],
+                        "report_available": bool(hyb_session_rec.get("report_available")),
+                        "report_path": hyb_session_rec.get("report_path"),
+                        "outcome_summary": hyb_session_rec.get("outcome_summary"),
+                    }
+                )
+                state["ai_research"] = res
+                self._save(state)
+                self._audit(
+                    "ai_research",
+                    "start",
+                    "hybrid_started",
+                    {
+                        "session_id": hyb_sid,
+                        "job_id": hyb_jid,
+                        "grant_id": hyb_gid,
+                        "model": hyb_model,
+                        "worker_pid": worker_pid,
+                    },
+                )
                 return {
-                    "ok": False,
-                    "code": "EXTERNAL_APPROVAL_REQUIRED",
-                    "plain_status": translate_status("EXTERNAL_APPROVAL_REQUIRED"),
-                    "message": "Live NVIDIA five-agent streaming verification remains pending separate operator authorization. Use Local Deterministic mode.",
+                    "ok": True,
+                    "control": "ai_research",
+                    "action": "start",
+                    **self._decorate_research_timing(res, now),
+                    "grant_id": hyb_gid,
+                    "authorization_id": hyb_aid,
+                    "model": hyb_model,
+                    "message": (
+                        f"Started authorized NVIDIA Hybrid Research ({hyb_model}, max 5 requests / 12,000 tokens, "
+                        f"0 retries, research-only)."
+                    ),
                 }
 
             # 5. Duration preset validation (never weakens qualification thresholds!)
@@ -1542,6 +1947,15 @@ class LabControlManager:
         prev_sid = (sess or {}).get("session_id") or res.get("session_id")
         if sess is not None and sess.get("state") in ("QUEUED", "RUNNING", "PAUSED", "REVIEWING"):
             self._cancel_session_queue_jobs(str(sess["session_id"]), reason="stopped_by_operator")
+            if sess.get("grant_id"):
+                try:
+                    ExternalGrantStore(self.storage).revoke_grant(
+                        str(sess["grant_id"]),
+                        reason="cancelled_by_operator",
+                        terminal_status="revoked",
+                    )
+                except Exception:
+                    pass
             done_n = int(sess.get("completed_evaluations") or 0)
             if done_n > 0:
                 finalize_research_session(
@@ -1701,6 +2115,7 @@ class LabControlManager:
         res_view = {
             **self._decorate_research_timing(state["ai_research"], now),
             "plain_status": translate_status(state["ai_research"]["state"]),
+            "hybrid_readiness": build_hybrid_readiness_catalog(self.storage, now_utc=now),
         }
 
         auto_view = self.build_auto_trading_status(

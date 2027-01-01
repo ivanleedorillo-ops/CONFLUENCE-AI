@@ -99,8 +99,70 @@ class PythonEngineBridge
     }
 
     /**
-     * V2.1 Allow-listed local operational control (Power AI, Data Gathering, AI Research, Auto Trading status, Account).
-     * Strictly non-executing and NEVER forwards NVIDIA credentials or shell strings.
+     * Validate whether a pending Step-1 hybrid confirmation token is valid, unexpired, unconsumed,
+     * and bound to the exact requested model BEFORE forwarding NVIDIA_NIM_API_KEY to the control CLI.
+     * Fails CLOSED on any missing/expired/mismatched token or emergency stop.
+     */
+    public function hasValidPendingHybridToken(?string $confirmToken, ?string $model): bool
+    {
+        $tok = is_string($confirmToken) ? trim($confirmToken) : '';
+        $mod = is_string($model) ? trim($model) : '';
+        if ($tok === '' || $mod === '') {
+            return false;
+        }
+
+        $root = $this->pathValidator->dataRoot();
+        $ledgerFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'shared_budget_ledger.json';
+        if (is_file($ledgerFile)) {
+            $ledgerDoc = json_decode((string) @file_get_contents($ledgerFile), true);
+            if (! is_array($ledgerDoc) || (bool) ($ledgerDoc['emergency_stop'] ?? false)) {
+                return false;
+            }
+        }
+
+        $authFile = $root.DIRECTORY_SEPARATOR.'checkpoints'.DIRECTORY_SEPARATOR.'hybrid_auth_confirmations.json';
+        if (! is_file($authFile) || ! is_readable($authFile)) {
+            return false;
+        }
+        $decoded = json_decode((string) file_get_contents($authFile), true);
+        if (! is_array($decoded)) {
+            return false;
+        }
+        $records = is_array($decoded['records'] ?? null) ? $decoded['records'] : $decoded;
+
+        $nowUtc = now()->utc();
+        foreach ($records as $rec) {
+            if (! is_array($rec) || ($rec['confirm_token'] ?? null) !== $tok) {
+                continue;
+            }
+            if (($rec['status'] ?? '') !== 'pending') {
+                return false;
+            }
+            if (($rec['provider'] ?? '') !== 'nvidia_nim' || ($rec['model'] ?? '') !== $mod) {
+                return false;
+            }
+            $expRaw = (string) ($rec['expires_at_utc'] ?? '');
+            if ($expRaw === '') {
+                return false;
+            }
+            try {
+                if ($nowUtc->greaterThanOrEqualTo(\Illuminate\Support\Carbon::parse($expRaw)->utc())) {
+                    return false;
+                }
+            } catch (Throwable) {
+                return false;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * V2.1/V2.2 Allow-listed local operational control (Power AI, Data Gathering, AI Research, Auto Trading status, Account).
+     * Strictly non-executing; forwards NVIDIA credentials ONLY when starting a Step-2 confirmed hybrid session
+     * backed by a valid, unexpired, unconsumed Step-1 confirmation token.
      *
      * @param  array<string, mixed>  $options
      * @return array<string, mixed>
@@ -129,6 +191,17 @@ class PythonEngineBridge
             $args[] = '--provider';
             $args[] = trim((string) $options['provider']);
         }
+        if (isset($options['model']) && trim((string) $options['model']) !== '') {
+            $args[] = '--model';
+            $args[] = trim((string) $options['model']);
+        }
+        if (isset($options['confirm_token']) && trim((string) $options['confirm_token']) !== '') {
+            $args[] = '--confirm-token';
+            $args[] = trim((string) $options['confirm_token']);
+        }
+        if (! empty($options['confirmed_operator_authorization'])) {
+            $args[] = '--confirmed-operator-authorization';
+        }
         if (isset($options['historical_period']) && trim((string) $options['historical_period']) !== '') {
             $args[] = '--historical-period';
             $args[] = substr(trim((string) $options['historical_period']), 0, 120);
@@ -150,7 +223,18 @@ class PythonEngineBridge
             $args[] = substr(trim((string) $options['reason']), 0, 160);
         }
 
-        return $this->invokeCli($args, timeoutSeconds: 45, forwardNimEnv: false);
+        $forwardNimEnv = (
+            $control === 'ai_research'
+            && $action === 'start'
+            && (($options['provider'] ?? '') === 'nvidia_nim')
+            && ! empty($options['confirmed_operator_authorization'])
+            && $this->hasValidPendingHybridToken(
+                isset($options['confirm_token']) ? (string) $options['confirm_token'] : null,
+                isset($options['model']) ? (string) $options['model'] : null
+            )
+        );
+
+        return $this->invokeCli($args, timeoutSeconds: 45, forwardNimEnv: $forwardNimEnv);
     }
 
     /**
@@ -1377,6 +1461,8 @@ class PythonEngineBridge
             'HTTPS_PROXY',
             'ALL_PROXY',
             'NO_PROXY',
+            'CONFLUENCE_HYBRID_ACCEPTANCE_RESULTS_DIR',
+            'CONFLUENCE_HYBRID_ACCEPTANCE_ALLOW_MEMORY',
         ];
 
         $env = [];

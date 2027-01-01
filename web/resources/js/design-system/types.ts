@@ -404,6 +404,155 @@ export interface V212ResearchCandidateReport {
     duration_seconds: number;
 }
 
+export interface V22HybridModelReadiness {
+    model: string;
+    display_name: string;
+    provider: string;
+    diagnostic_verified: boolean;
+    diagnostic_status_label: string;
+    diagnostic_reason: string;
+    diagnostic_verified_at_utc: string | null;
+    diagnostic_request_id: string | null;
+    workflow_verified: boolean;
+    workflow_status_label: string;
+    workflow_reason: string;
+    workflow_verified_at_utc: string | null;
+    workflow_session_id: string | null;
+    eligible_for_dashboard_hybrid: boolean;
+    blockers: string[];
+    max_requests: number;
+    max_tokens: number;
+    grant_ttl_seconds: number;
+    automatic_retries: number;
+    availability_note: string;
+    documented_context_limit?: string | null;
+}
+
+export interface V22HybridReadinessCatalog {
+    schema_version: string;
+    evaluated_at_utc: string;
+    default_provider: string;
+    any_model_eligible: boolean;
+    recommended_model: string;
+    models: V22HybridModelReadiness[];
+    daily_budget: {
+        date_utc: string;
+        daily_request_limit: number;
+        daily_token_limit: number;
+        confirmed_requests_today: number;
+        confirmed_tokens_today: number;
+        available_requests: number;
+        available_tokens: number;
+        unresolved_requests_total: number;
+        unresolved_tokens_total: number;
+        session_max_requests: number;
+        session_max_tokens: number;
+        session_grant_ttl_seconds: number;
+    };
+    circuit_breaker: {
+        consecutive_failures: number;
+        threshold: number;
+        tripped: boolean;
+        emergency_stop: boolean;
+    };
+    expected_stages: string[];
+    architecture_disclosure: string;
+    research_only_notice: string;
+    api_key_configured_server_side: boolean;
+}
+
+export interface V22HybridStageItem {
+    id: string;
+    label: string;
+    status: 'waiting' | 'running' | 'completed' | 'rejected' | 'failed' | 'skipped' | 'cancelled';
+    started_at_utc: string | null;
+    ended_at_utc: string | null;
+    detail: string | null;
+}
+
+export interface V22HybridAgentSummary {
+    role: string;
+    label: string;
+    status: string;
+    request_id: string | null;
+    returned_model: string | null;
+    findings: string[];
+    evidence_references: string[];
+    uncertainty: string[];
+    limitations: string[];
+    risk_concerns: string[];
+    proposed_research_action: string | null;
+    confidence: number | null;
+    verdict: string | null;
+    handoff_next_role: string | null;
+    handoff_summary: string | null;
+    handoff_checks: string[];
+    prompt_tokens: number | null;
+    completion_tokens: number | null;
+    total_tokens: number | null;
+    first_content_ms: number | null;
+    total_ms: number | null;
+    normalization_classification: string | null;
+    evidence_guard_passed: boolean | null;
+    rejection_reasons: string[];
+}
+
+export interface V22HybridConfirmationSummary {
+    authorization_id: string;
+    session_id: string;
+    job_id: string;
+    provider: string;
+    model: string;
+    model_display_name: string;
+    objective: string;
+    historical_period: string;
+    strategy_scope: string;
+    permitted_evidence_scope: string;
+    config_fingerprint: string;
+    max_requests: number;
+    max_tokens: number;
+    remaining_daily_requests: number;
+    remaining_daily_tokens: number;
+    grant_ttl_seconds: number;
+    confirmation_expires_at_utc: string;
+    automatic_retries: number;
+    broker_execution_authority: string;
+    sealed_holdout_restriction: string;
+    diagnostic_verified: boolean;
+    workflow_verified: boolean;
+}
+
+export interface V22HybridResearchReport {
+    schema_version: string;
+    orchestrator_version: string;
+    report_type: 'nvidia_hybrid_five_agent';
+    authorization_id: string;
+    session_id: string;
+    job_id: string;
+    grant_id: string;
+    objective: string;
+    provider: string;
+    model: string;
+    is_mock: boolean;
+    prompt_contract_version: string;
+    transport_profile: string;
+    state: string;
+    verdict: string;
+    failure_classification: string | null;
+    halted_stage: string | null;
+    halted_error: Record<string, unknown> | null;
+    started_at_utc: string;
+    completed_at_utc: string;
+    total_wall_seconds: number;
+    outcome_summary: string;
+    stages: V22HybridStageItem[];
+    agent_summaries: V22HybridAgentSummary[];
+    sections_31: Record<string, unknown>;
+    pass_criteria_15?: Record<string, boolean>;
+    all_15_pass_criteria_met?: boolean;
+    research_only_notice: string;
+}
+
 export interface V212ResearchSessionReport {
     schema_version: string;
     session_id: string;
@@ -578,6 +727,19 @@ export interface V21TraderWorkspacePayload {
             elapsed_seconds: number;
             remaining_seconds: number | null;
             provider: string;
+            model?: string | null;
+            research_mode?: 'local_deterministic' | 'nvidia_hybrid' | string;
+            grant_id?: string | null;
+            stages?: V22HybridStageItem[];
+            agent_summaries?: V22HybridAgentSummary[];
+            requests_consumed?: number;
+            max_requests?: number;
+            confirmed_tokens?: number;
+            unresolved_tokens?: number;
+            max_tokens?: number;
+            current_strategy_family?: string | null;
+            failure_classification?: string | null;
+            hybrid_readiness?: V22HybridReadinessCatalog | null;
             historical_period: string;
             strategy_scope: string;
             permitted_evidence: string;

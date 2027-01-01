@@ -7,24 +7,40 @@ import {
     type V19JournalEntry,
     type V212ResearchSessionReport,
     type V21TraderWorkspacePayload,
+    type V22HybridConfirmationSummary,
+    type V22HybridReadinessCatalog,
+    type V22HybridResearchReport,
 } from '../../design-system/types';
 
 const MAX_RESEARCH_OBJECTIVE_CHARS = 5000;
 
+function getCookieCsrfToken(): string {
+    if (typeof document === 'undefined') return '';
+    const cookie = document.cookie
+        .split('; ')
+        .find((row) => row.startsWith('XSRF-TOKEN='));
+    return cookie ? decodeURIComponent(cookie.split('=')[1]) : '';
+}
+
 export function StartResearchDialog({
     open,
     busy,
+    hybridReadiness,
     onClose,
     onStart,
 }: {
     open: boolean;
     busy: boolean;
+    hybridReadiness?: V22HybridReadinessCatalog | null;
     onClose: () => void;
     onStart: (payload: {
         objective: string;
         preset: 'quick' | 'standard' | 'deep' | 'extended' | 'custom';
         custom_minutes?: number;
         provider: 'local_deterministic' | 'nvidia_nim';
+        model?: string;
+        confirm_token?: string;
+        confirmed_operator_authorization?: boolean;
         historical_period: string;
         strategy_scope: string;
     }) => Promise<void>;
@@ -33,11 +49,37 @@ export function StartResearchDialog({
     const [preset, setPreset] = useState<'quick' | 'standard' | 'deep' | 'extended' | 'custom'>('standard');
     const [customMinutes, setCustomMinutes] = useState(20);
     const [provider, setProvider] = useState<'local_deterministic' | 'nvidia_nim'>('local_deterministic');
+    const [selectedModel, setSelectedModel] = useState<string>(
+        hybridReadiness?.recommended_model ?? 'nvidia/nemotron-3.5-lightning-30b-a3b'
+    );
     const [historicalPeriod, setHistoricalPeriod] = useState('Pre-exposure XAUUSD training & validation (<= 2026-09-28 UTC)');
     const [strategyScope, setStrategyScope] = useState('XAUUSD approved deterministic strategy templates');
 
+    // Section 18: Two-step server-enforced confirmation state (auto-invalidated on ANY config edit!)
+    const [preparingHybrid, setPreparingHybrid] = useState(false);
+    const [prepareError, setPrepareError] = useState<string | null>(null);
+    const [confirmToken, setConfirmToken] = useState<string | null>(null);
+    const [confirmSummary, setConfirmSummary] = useState<V22HybridConfirmationSummary | null>(null);
+    const [operatorConfirmed, setOperatorConfirmed] = useState(false);
+
+    const invalidateHybridConfirmation = () => {
+        setConfirmToken(null);
+        setConfirmSummary(null);
+        setOperatorConfirmed(false);
+        setPrepareError(null);
+    };
+
     useEffect(() => {
-        if (!open) return;
+        if (hybridReadiness?.recommended_model) {
+            setSelectedModel((prev) => prev || hybridReadiness.recommended_model);
+        }
+    }, [hybridReadiness?.recommended_model]);
+
+    useEffect(() => {
+        if (!open) {
+            invalidateHybridConfirmation();
+            return;
+        }
         const onKey = (e: KeyboardEvent) => {
             if (e.key === 'Escape') onClose();
         };
@@ -55,6 +97,54 @@ export function StartResearchDialog({
         { key: 'custom', label: 'Custom', mins: '1–120m' },
     ];
 
+    const models = hybridReadiness?.models ?? [];
+    const activeModelInfo = models.find((m) => m.model === selectedModel) ?? models[0] ?? null;
+    const budget = hybridReadiness?.daily_budget;
+    const cb = hybridReadiness?.circuit_breaker;
+
+    const handlePrepareHybrid = async () => {
+        setPreparingHybrid(true);
+        setPrepareError(null);
+        setConfirmToken(null);
+        setConfirmSummary(null);
+        setOperatorConfirmed(false);
+        try {
+            const res = await fetch('/research/v21/control', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    'X-XSRF-TOKEN': getCookieCsrfToken(),
+                },
+                body: JSON.stringify({
+                    control: 'ai_research',
+                    action: 'prepare_hybrid',
+                    provider: 'nvidia_nim',
+                    model: selectedModel,
+                    objective,
+                    historical_period: historicalPeriod,
+                    strategy_scope: strategyScope,
+                }),
+            });
+            const body = (await res.json()) as {
+                ok?: boolean;
+                confirm_token?: string;
+                confirmation_summary?: V22HybridConfirmationSummary;
+                message?: string;
+            };
+            if (!res.ok || body.ok === false || !body.confirm_token || !body.confirmation_summary) {
+                setPrepareError(body.message ?? `Unable to prepare NVIDIA Hybrid authorization (HTTP ${res.status}).`);
+                return;
+            }
+            setConfirmToken(body.confirm_token);
+            setConfirmSummary(body.confirmation_summary);
+        } catch (err) {
+            setPrepareError(err instanceof Error ? err.message : 'Unable to reach localhost authorization endpoint.');
+        } finally {
+            setPreparingHybrid(false);
+        }
+    };
+
     return (
         <div
             className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -63,7 +153,7 @@ export function StartResearchDialog({
             aria-modal="true"
             aria-labelledby="start-research-title"
         >
-            <div className="cf-card w-full max-w-xl p-5 sm:p-6 max-h-[90vh] overflow-y-auto" style={{ boxShadow: 'var(--shadow-elevated)' }}>
+            <div className="cf-card w-full max-w-2xl p-5 sm:p-6 max-h-[92vh] overflow-y-auto" style={{ boxShadow: 'var(--shadow-elevated)' }}>
                 <div className="flex items-start justify-between gap-3">
                     <div>
                         <span className="eyebrow-rule">AI Laboratory</span>
@@ -77,6 +167,176 @@ export function StartResearchDialog({
                 </div>
 
                 <div className="mt-4 space-y-4 text-xs">
+                    {/* Provider Mode Selector (Section 17: Mode 1 Local Deterministic Default vs Mode 2 NVIDIA Hybrid) */}
+                    <div>
+                        <div className="font-bold mb-1.5" style={{ color: 'var(--text-primary)' }}>
+                            Research provider mode
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <button
+                                type="button"
+                                data-testid="provider-local-btn"
+                                onClick={() => {
+                                    setProvider('local_deterministic');
+                                    invalidateHybridConfirmation();
+                                }}
+                                aria-pressed={provider === 'local_deterministic'}
+                                className="rounded-lg border p-3 text-left cursor-pointer"
+                                style={{
+                                    background: provider === 'local_deterministic' ? 'var(--accent-soft)' : 'var(--bg-surface-2)',
+                                    borderColor: provider === 'local_deterministic' ? 'var(--accent)' : 'var(--border-subtle)',
+                                }}
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold" style={{ color: 'var(--text-primary)' }}>Local Deterministic</span>
+                                    <StatusBadge label="Default · 0 API" tone="success" compact />
+                                </div>
+                                <div className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    Programmed adaptive research, historical backtesting, statistical evaluation &amp; memory retrieval. Zero external requests.
+                                </div>
+                            </button>
+                            <button
+                                type="button"
+                                data-testid="provider-nvidia-btn"
+                                onClick={() => {
+                                    setProvider('nvidia_nim');
+                                    invalidateHybridConfirmation();
+                                }}
+                                aria-pressed={provider === 'nvidia_nim'}
+                                className="rounded-lg border p-3 text-left cursor-pointer"
+                                style={{
+                                    background: provider === 'nvidia_nim' ? 'var(--warning-bg)' : 'var(--bg-surface-2)',
+                                    borderColor: provider === 'nvidia_nim' ? 'var(--warning-border)' : 'var(--border-subtle)',
+                                }}
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold" style={{ color: 'var(--text-primary)' }}>NVIDIA Hybrid Research</span>
+                                    <StatusBadge
+                                        label={hybridReadiness?.any_model_eligible ? 'Model Verified' : 'Workflow Gate'}
+                                        tone={hybridReadiness?.any_model_eligible ? 'info' : 'warning'}
+                                        compact
+                                    />
+                                </div>
+                                <div className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    Five specialized AI roles + deterministic backtesting + governed memory. Max 5 requests / 12,000 tokens; explicit confirmation required.
+                                </div>
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Mode 2 Model Selector & Budget/Safety Panel (Sections 17 & 18) */}
+                    {provider === 'nvidia_nim' && (
+                        <div className="cf-card-soft p-3.5 space-y-3 border" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                    Select verified NVIDIA model
+                                </span>
+                                <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    Circuit breaker: {cb ? `${cb.consecutive_failures}/${cb.threshold}` : '—'}
+                                    {cb?.tripped ? ' (TRIPPED)' : ''}
+                                </span>
+                            </div>
+
+                            {models.length > 0 ? (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    {models.map((m) => {
+                                        const isSelected = selectedModel === m.model;
+                                        return (
+                                            <button
+                                                key={m.model}
+                                                type="button"
+                                                data-testid={`hybrid-model-${m.model.replace(/[^a-z0-9]/gi, '-')}`}
+                                                onClick={() => {
+                                                    setSelectedModel(m.model);
+                                                    invalidateHybridConfirmation();
+                                                }}
+                                                aria-pressed={isSelected}
+                                                className="rounded-lg border p-2.5 text-left cursor-pointer space-y-1.5"
+                                                style={{
+                                                    background: isSelected ? 'var(--bg-surface)' : 'var(--bg-surface-2)',
+                                                    borderColor: isSelected
+                                                        ? m.eligible_for_dashboard_hybrid
+                                                            ? 'var(--accent)'
+                                                            : 'var(--warning)'
+                                                        : 'var(--border-subtle)',
+                                                }}
+                                            >
+                                                <div className="font-bold text-xs" style={{ color: 'var(--text-primary)' }}>
+                                                    {m.display_name}
+                                                </div>
+                                                <div className="font-mono text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                                                    {m.model}
+                                                </div>
+                                                <div className="flex flex-wrap gap-1">
+                                                    <StatusBadge
+                                                        label={m.diagnostic_status_label}
+                                                        tone={m.diagnostic_verified ? 'success' : 'neutral'}
+                                                        compact
+                                                    />
+                                                    <StatusBadge
+                                                        label={m.workflow_status_label}
+                                                        tone={m.workflow_verified ? 'success' : 'warning'}
+                                                        compact
+                                                    />
+                                                </div>
+                                                <div className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                                                    {m.availability_note}
+                                                </div>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            ) : (
+                                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    Loading model verification catalog…
+                                </div>
+                            )}
+
+                            {/* Remaining daily budget & session ceiling strip */}
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums">
+                                <div className="rounded border px-2.5 py-1.5" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                    <div style={{ color: 'var(--text-muted)' }}>Remaining Requests</div>
+                                    <div className="font-mono font-bold">
+                                        {budget ? `${budget.available_requests} / ${budget.daily_request_limit}` : '—'}
+                                    </div>
+                                </div>
+                                <div className="rounded border px-2.5 py-1.5" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                    <div style={{ color: 'var(--text-muted)' }}>Remaining Tokens</div>
+                                    <div className="font-mono font-bold">
+                                        {budget ? `${budget.available_tokens.toLocaleString()} / ${budget.daily_token_limit.toLocaleString()}` : '—'}
+                                    </div>
+                                </div>
+                                <div className="rounded border px-2.5 py-1.5" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                    <div style={{ color: 'var(--text-muted)' }}>Max Session Cost</div>
+                                    <div className="font-mono font-bold">5 req · 12,000 tok</div>
+                                </div>
+                                <div className="rounded border px-2.5 py-1.5" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                    <div style={{ color: 'var(--text-muted)' }}>Grant TTL / Retries</div>
+                                    <div className="font-mono font-bold">15m · 0 retries</div>
+                                </div>
+                            </div>
+
+                            {activeModelInfo && activeModelInfo.blockers.length > 0 && (
+                                <div
+                                    className="rounded-lg border px-3 py-2 text-[11px] space-y-1"
+                                    style={{ background: 'var(--warning-bg)', borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
+                                >
+                                    <div className="font-bold">Model not currently eligible for dashboard hybrid research:</div>
+                                    {activeModelInfo.blockers.map((b, idx) => (
+                                        <div key={idx}>• {b}</div>
+                                    ))}
+                                </div>
+                            )}
+
+                            <div className="text-[11px] space-y-1" style={{ color: 'var(--text-secondary)' }}>
+                                <div>• <strong>Architecture:</strong> {hybridReadiness?.architecture_disclosure ?? 'One verified NVIDIA model executes five specialized sequential roles (not five separate AI models).'}</div>
+                                <div>• <strong>Stages (10):</strong> Preparing evidence → Market Analyst → Strategy Researcher → Risk Analyst → Deterministic validation → Historical backtesting → Backtest Reviewer → Research Coordinator → Memory review → Final reconciliation.</div>
+                                <div>• <strong>Safety notice:</strong> {hybridReadiness?.research_only_notice ?? 'Research-only authorization; zero broker execution and sealed holdouts remain locked.'}</div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Research Objective (5,000 chars multiline preserved) */}
                     <div>
                         <div className="flex items-center justify-between gap-2 mb-1">
                             <label htmlFor="res-objective" className="block font-bold" style={{ color: 'var(--text-primary)' }}>
@@ -88,9 +348,7 @@ export function StartResearchDialog({
                                 className="font-mono text-[11px] tabular-nums"
                                 style={{
                                     color:
-                                        objective.length >= MAX_RESEARCH_OBJECTIVE_CHARS
-                                            ? 'var(--warning)'
-                                            : objective.length >= MAX_RESEARCH_OBJECTIVE_CHARS * 0.9
+                                        objective.length >= MAX_RESEARCH_OBJECTIVE_CHARS * 0.9
                                             ? 'var(--warning)'
                                             : 'var(--text-muted)',
                                 }}
@@ -102,103 +360,73 @@ export function StartResearchDialog({
                             id="res-objective"
                             rows={6}
                             value={objective}
-                            onChange={(e) => setObjective(e.target.value)}
+                            onChange={(e) => {
+                                setObjective(e.target.value);
+                                if (provider === 'nvidia_nim') invalidateHybridConfirmation();
+                            }}
                             maxLength={MAX_RESEARCH_OBJECTIVE_CHARS}
                             aria-describedby="res-objective-counter res-objective-help"
                             placeholder="Describe the research objective, hypotheses to test, cost-stress focus, or failure modes to investigate…"
-                            className="w-full rounded-lg border px-3 py-2 text-sm leading-relaxed resize-y overflow-y-auto whitespace-pre-wrap break-words min-h-[8.5rem] max-h-72"
+                            className="w-full rounded-lg border px-3 py-2 text-sm leading-relaxed resize-y overflow-y-auto whitespace-pre-wrap break-words min-h-[7.5rem] max-h-64"
                             style={{ background: 'var(--bg-surface-2)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
                         />
                         <p id="res-objective-help" className="mt-1 mb-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                            Paragraphs and line breaks are preserved verbatim in the session manifest and report. Local Deterministic mode plans evaluations using structured scope filters and eligible historical memory (it does not interpret unrestricted prose like an LLM).
+                            {provider === 'nvidia_nim'
+                                ? 'In NVIDIA Hybrid Research mode, your permitted objective is passed as bounded untrusted context after scope validation. Objectives cannot request broker execution, sealed holdout access, secret disclosure, or threshold changes.'
+                                : 'Paragraphs and line breaks are preserved verbatim in the session manifest and report. Local Deterministic mode plans evaluations using structured scope filters and eligible historical memory (it does not interpret unrestricted prose like an LLM).'}
                         </p>
                     </div>
 
-                    <div>
-                        <div className="font-bold mb-1.5" style={{ color: 'var(--text-primary)' }}>
-                            Maximum duration preset
-                        </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-                            {presets.map((p) => {
-                                const active = preset === p.key;
-                                return (
-                                    <button
-                                        key={p.key}
-                                        type="button"
-                                        onClick={() => setPreset(p.key)}
-                                        aria-pressed={active}
-                                        className="rounded-lg border px-2.5 py-2 text-left transition cursor-pointer"
-                                        style={{
-                                            background: active ? 'var(--accent-soft)' : 'var(--bg-surface-2)',
-                                            borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
-                                            color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                                        }}
-                                    >
-                                        <div className="font-bold text-xs">{p.label}</div>
-                                        <div className="text-[11px] opacity-85">{p.mins}</div>
-                                    </button>
-                                );
-                            })}
-                        </div>
-                        {preset === 'custom' && (
-                            <div className="mt-2 flex items-center gap-2">
-                                <label htmlFor="res-custom-mins" style={{ color: 'var(--text-secondary)' }}>
-                                    Custom duration (minutes, 1–120):
-                                </label>
-                                <input
-                                    id="res-custom-mins"
-                                    type="number"
-                                    min={1}
-                                    max={120}
-                                    value={customMinutes}
-                                    onChange={(e) => setCustomMinutes(Math.max(1, Math.min(120, Number(e.target.value) || 5)))}
-                                    className="w-24 rounded-lg border px-2.5 py-1.5 font-mono text-xs"
-                                    style={{ background: 'var(--bg-surface-2)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-                                />
+                    {/* Local Deterministic duration presets (only needed in Mode 1) */}
+                    {provider === 'local_deterministic' && (
+                        <div>
+                            <div className="font-bold mb-1.5" style={{ color: 'var(--text-primary)' }}>
+                                Maximum duration preset
                             </div>
-                        )}
-                        <p className="mt-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                            Presets set the maximum runtime — sessions finish early once all planned evaluations complete, or checkpoint safely at the deadline. Qualification thresholds never weaken.
-                        </p>
-                    </div>
-
-                    <div>
-                        <div className="font-bold mb-1.5" style={{ color: 'var(--text-primary)' }}>
-                            Research provider
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <button
-                                type="button"
-                                onClick={() => setProvider('local_deterministic')}
-                                aria-pressed={provider === 'local_deterministic'}
-                                className="rounded-lg border p-3 text-left cursor-pointer"
-                                style={{
-                                    background: provider === 'local_deterministic' ? 'var(--accent-soft)' : 'var(--bg-surface-2)',
-                                    borderColor: provider === 'local_deterministic' ? 'var(--accent)' : 'var(--border-subtle)',
-                                }}
-                            >
-                                <div className="font-bold" style={{ color: 'var(--text-primary)' }}>Local Deterministic (Default)</div>
-                                <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                    Runs 100% locally. Zero external API requests or token cost.
+                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                                {presets.map((p) => {
+                                    const active = preset === p.key;
+                                    return (
+                                        <button
+                                            key={p.key}
+                                            type="button"
+                                            onClick={() => setPreset(p.key)}
+                                            aria-pressed={active}
+                                            className="rounded-lg border px-2.5 py-2 text-left transition cursor-pointer"
+                                            style={{
+                                                background: active ? 'var(--accent-soft)' : 'var(--bg-surface-2)',
+                                                borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                                                color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                                            }}
+                                        >
+                                            <div className="font-bold text-xs">{p.label}</div>
+                                            <div className="text-[11px] opacity-85">{p.mins}</div>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                            {preset === 'custom' && (
+                                <div className="mt-2 flex items-center gap-2">
+                                    <label htmlFor="res-custom-mins" style={{ color: 'var(--text-secondary)' }}>
+                                        Custom duration (minutes, 1–120):
+                                    </label>
+                                    <input
+                                        id="res-custom-mins"
+                                        type="number"
+                                        min={1}
+                                        max={120}
+                                        value={customMinutes}
+                                        onChange={(e) => setCustomMinutes(Math.max(1, Math.min(120, Number(e.target.value) || 5)))}
+                                        className="w-24 rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                                        style={{ background: 'var(--bg-surface-2)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                                    />
                                 </div>
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => setProvider('nvidia_nim')}
-                                aria-pressed={provider === 'nvidia_nim'}
-                                className="rounded-lg border p-3 text-left cursor-pointer"
-                                style={{
-                                    background: provider === 'nvidia_nim' ? 'var(--warning-bg)' : 'var(--bg-surface-2)',
-                                    borderColor: provider === 'nvidia_nim' ? 'var(--warning-border)' : 'var(--border-subtle)',
-                                }}
-                            >
-                                <div className="font-bold" style={{ color: 'var(--text-primary)' }}>NVIDIA NIM (Separate Grant Required)</div>
-                                <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                    Blocked unless an explicit scoped external grant &amp; token budget are authorized.
-                                </div>
-                            </button>
+                            )}
+                            <p className="mt-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                Presets set the maximum runtime — sessions finish early once all planned evaluations complete, or checkpoint safely at the deadline. Qualification thresholds never weaken.
+                            </p>
                         </div>
-                    </div>
+                    )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
@@ -208,7 +436,10 @@ export function StartResearchDialog({
                             <input
                                 id="res-period"
                                 value={historicalPeriod}
-                                onChange={(e) => setHistoricalPeriod(e.target.value)}
+                                onChange={(e) => {
+                                    setHistoricalPeriod(e.target.value);
+                                    if (provider === 'nvidia_nim') invalidateHybridConfirmation();
+                                }}
                                 className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
                                 style={{ background: 'var(--bg-surface-2)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
                             />
@@ -220,12 +451,68 @@ export function StartResearchDialog({
                             <input
                                 id="res-scope"
                                 value={strategyScope}
-                                onChange={(e) => setStrategyScope(e.target.value)}
+                                onChange={(e) => {
+                                    setStrategyScope(e.target.value);
+                                    if (provider === 'nvidia_nim') invalidateHybridConfirmation();
+                                }}
                                 className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
                                 style={{ background: 'var(--bg-surface-2)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
                             />
                         </div>
                     </div>
+
+                    {prepareError && (
+                        <div
+                            data-testid="hybrid-prepare-error"
+                            className="rounded-lg border px-3 py-2 text-xs font-semibold"
+                            style={{ background: 'var(--error-bg)', borderColor: 'var(--error-border)', color: 'var(--error)' }}
+                        >
+                            {prepareError}
+                        </div>
+                    )}
+
+                    {/* Section 18 Step 2 Confirmation Review Panel */}
+                    {provider === 'nvidia_nim' && confirmToken && confirmSummary && (
+                        <div
+                            data-testid="hybrid-step2-confirmation"
+                            className="rounded-xl border p-4 space-y-2.5 text-xs"
+                            style={{ background: 'var(--bg-surface-2)', borderColor: 'var(--accent)' }}
+                        >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-extrabold flex items-center gap-1.5" style={{ color: 'var(--accent)' }}>
+                                    <IconShield size={14} /> Step 2 — Explicit Operator Authorization Summary
+                                </span>
+                                <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                    FP: {confirmSummary.config_fingerprint.slice(0, 14)} · Expires {formatUtcDate(confirmSummary.confirmation_expires_at_utc).slice(11, 19)} UTC
+                                </span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                                <div><strong>Model:</strong> <span className="font-mono">{confirmSummary.model}</span></div>
+                                <div><strong>Session / Job:</strong> <span className="font-mono">{confirmSummary.session_id}</span></div>
+                                <div><strong>Max Requests:</strong> {confirmSummary.max_requests} inference (0 catalog, 0 retries)</div>
+                                <div><strong>Max Tokens:</strong> {confirmSummary.max_tokens.toLocaleString()} tokens</div>
+                                <div><strong>Remaining Daily:</strong> {confirmSummary.remaining_daily_requests} req · {confirmSummary.remaining_daily_tokens.toLocaleString()} tok</div>
+                                <div><strong>Grant Expiration:</strong> {Math.round(confirmSummary.grant_ttl_seconds / 60)} min ({confirmSummary.grant_ttl_seconds}s TTL)</div>
+                                <div><strong>Broker Authority:</strong> {confirmSummary.broker_execution_authority}</div>
+                                <div><strong>Holdout Lock:</strong> {confirmSummary.sealed_holdout_restriction}</div>
+                            </div>
+                            <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                <strong>Permitted evidence:</strong> {confirmSummary.permitted_evidence_scope}
+                            </div>
+                            <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                                <input
+                                    type="checkbox"
+                                    data-testid="hybrid-confirm-checkbox"
+                                    checked={operatorConfirmed}
+                                    onChange={(e) => setOperatorConfirmed(e.target.checked)}
+                                    className="mt-0.5"
+                                />
+                                <span className="text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                    I explicitly authorize this single bounded NVIDIA Hybrid Research session ({confirmSummary.model}, max {confirmSummary.max_requests} requests / {confirmSummary.max_tokens.toLocaleString()} tokens, 0 retries, research-only, no broker orders).
+                                </span>
+                            </label>
+                        </div>
+                    )}
 
                     <div className="cf-card-soft p-3 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
                         <div>
@@ -243,25 +530,62 @@ export function StartResearchDialog({
                     <button type="button" onClick={onClose} className="cf-btn cf-btn-outline text-xs">
                         Cancel
                     </button>
-                    <button
-                        type="button"
-                        disabled={busy}
-                        onClick={async () => {
-                            await onStart({
-                                objective,
-                                preset,
-                                custom_minutes: preset === 'custom' ? customMinutes : undefined,
-                                provider,
-                                historical_period: historicalPeriod,
-                                strategy_scope: strategyScope,
-                            });
-                            onClose();
-                        }}
-                        className="cf-btn cf-btn-primary text-xs font-bold"
-                    >
-                        <IconFlask size={14} />
-                        <span>{busy ? 'Starting…' : 'Start Research Session'}</span>
-                    </button>
+                    {provider === 'local_deterministic' ? (
+                        <button
+                            type="button"
+                            data-testid="start-local-research-btn"
+                            disabled={busy}
+                            onClick={async () => {
+                                await onStart({
+                                    objective,
+                                    preset,
+                                    custom_minutes: preset === 'custom' ? customMinutes : undefined,
+                                    provider: 'local_deterministic',
+                                    historical_period: historicalPeriod,
+                                    strategy_scope: strategyScope,
+                                });
+                                onClose();
+                            }}
+                            className="cf-btn cf-btn-primary text-xs font-bold"
+                        >
+                            <IconFlask size={14} />
+                            <span>{busy ? 'Starting…' : 'Start Research Session'}</span>
+                        </button>
+                    ) : !confirmToken ? (
+                        <button
+                            type="button"
+                            data-testid="prepare-hybrid-auth-btn"
+                            disabled={busy || preparingHybrid || !(activeModelInfo?.eligible_for_dashboard_hybrid ?? false)}
+                            onClick={() => void handlePrepareHybrid()}
+                            className="cf-btn cf-btn-primary text-xs font-bold"
+                        >
+                            <IconShield size={14} />
+                            <span>{preparingHybrid ? 'Validating…' : 'Review & Prepare Authorization'}</span>
+                        </button>
+                    ) : (
+                        <button
+                            type="button"
+                            data-testid="confirm-start-hybrid-btn"
+                            disabled={busy || !operatorConfirmed}
+                            onClick={async () => {
+                                await onStart({
+                                    objective,
+                                    preset: 'standard',
+                                    provider: 'nvidia_nim',
+                                    model: selectedModel,
+                                    confirm_token: confirmToken,
+                                    confirmed_operator_authorization: true,
+                                    historical_period: historicalPeriod,
+                                    strategy_scope: strategyScope,
+                                });
+                                onClose();
+                            }}
+                            className="cf-btn cf-btn-primary text-xs font-bold"
+                        >
+                            <IconFlask size={14} />
+                            <span>{busy ? 'Authorizing…' : 'Confirm & Start Hybrid Research'}</span>
+                        </button>
+                    )}
                 </div>
             </div>
         </div>
@@ -510,6 +834,7 @@ export function ResearchSessionReportModal({
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [report, setReport] = useState<V212ResearchSessionReport | null>(null);
+    const [hybridReport, setHybridReport] = useState<V22HybridResearchReport | null>(null);
     const [liveSession, setLiveSession] = useState<Record<string, unknown> | null>(null);
 
     useEffect(() => {
@@ -524,6 +849,7 @@ export function ResearchSessionReportModal({
     useEffect(() => {
         if (!sessionId) {
             setReport(null);
+            setHybridReport(null);
             setLiveSession(null);
             setError(null);
             return;
@@ -539,7 +865,7 @@ export function ResearchSessionReportModal({
                 const body = (await res.json()) as {
                     ok?: boolean;
                     report_ready?: boolean;
-                    report?: V212ResearchSessionReport;
+                    report?: (V212ResearchSessionReport & { report_type?: string }) | V22HybridResearchReport;
                     session?: Record<string, unknown>;
                     error?: string;
                 };
@@ -547,8 +873,15 @@ export function ResearchSessionReportModal({
                     throw new Error(body.error ?? `HTTP ${res.status}`);
                 }
                 if (!cancelled) {
-                    setReport(body.report_ready && body.report ? body.report : null);
-                    setLiveSession(!body.report_ready && body.session ? body.session : null);
+                    if (body.report_ready && body.report && (body.report as { report_type?: string }).report_type === 'nvidia_hybrid_five_agent') {
+                        setHybridReport(body.report as V22HybridResearchReport);
+                        setReport(null);
+                        setLiveSession(null);
+                    } else {
+                        setHybridReport(null);
+                        setReport(body.report_ready && body.report ? (body.report as V212ResearchSessionReport) : null);
+                        setLiveSession(!body.report_ready && body.session ? body.session : null);
+                    }
                 }
             })
             .catch((err) => {
@@ -588,7 +921,11 @@ export function ResearchSessionReportModal({
                 style={{ boxShadow: 'var(--shadow-elevated)' }}
             >
                 {(() => {
-                    const fullObj = (report?.objective ?? (liveSession?.objective ? String(liveSession.objective) : '')).trim();
+                    const fullObj = (
+                        hybridReport?.objective ??
+                        report?.objective ??
+                        (liveSession?.objective ? String(liveSession.objective) : '')
+                    ).trim();
                     const firstLine = fullObj.split(/\r?\n/).find((ln) => ln.trim().length > 0)?.trim() ?? '';
                     const isLongOrMultiline = fullObj.includes('\n') || fullObj.length > 140;
                     const headingText = !fullObj
@@ -602,14 +939,17 @@ export function ResearchSessionReportModal({
                         <>
                             <div className="flex items-start justify-between gap-3">
                                 <div className="min-w-0">
-                                    <span className="eyebrow-rule">Research Session Report</span>
+                                    <span className="eyebrow-rule">
+                                        {hybridReport ? 'NVIDIA Hybrid Five-Agent Research Report' : 'Research Session Report'}
+                                    </span>
                                     <h2 id="research-report-title" className="font-editorial text-2xl mt-1 m-0 break-words" style={{ color: 'var(--text-primary)' }}>
                                         {headingText}
                                     </h2>
                                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
                                         <span>ID: {sessionId}</span>
+                                        {hybridReport && <StatusBadge label={`${hybridReport.verdict} (${hybridReport.state})`} tone={statusTone(hybridReport.state)} compact />}
                                         {report && <StatusBadge label={report.status} tone={statusTone(report.status)} compact />}
-                                        {!report && liveSession && (
+                                        {!report && !hybridReport && liveSession && (
                                             <StatusBadge label={String(liveSession.state ?? 'IN PROGRESS')} tone={statusTone(String(liveSession.state ?? ''))} compact />
                                         )}
                                     </div>
@@ -653,7 +993,7 @@ export function ResearchSessionReportModal({
                     </div>
                 )}
 
-                {!loading && !error && !report && liveSession && (
+                {!loading && !error && !report && !hybridReport && liveSession && (
                     <div className="space-y-3 text-xs">
                         <div className="cf-card-soft p-4 space-y-1.5">
                             <div className="font-bold">Session still in progress — live checkpoint snapshot</div>
@@ -666,6 +1006,234 @@ export function ResearchSessionReportModal({
                         </div>
                     </div>
                 )}
+
+                {/* Section 22: Full 31-Section Trader-Friendly Hybrid Research Report */}
+                {!loading && !error && hybridReport && (() => {
+                    const s31 = (hybridReport.sections_31 ?? {}) as Record<string, any>;
+                    const provMod = s31['02_provider_and_model'] ?? {};
+                    const scope = s31['03_research_scope'] ?? {};
+                    const histPer = s31['04_historical_period'] ?? {};
+                    const prevEv = s31['05_previous_evidence_utilized'] ?? {};
+                    const handoffs = (s31['07_inter_agent_handoff_summaries'] ?? []) as Array<Record<string, any>>;
+                    const propStrat = s31['08_proposed_strategy'] ?? {};
+                    const stratRat = s31['09_strategy_rationale'] ?? {};
+                    const fw = s31['10_deterministic_firewall_decision'] ?? {};
+                    const baseCost = s31['13_baseline_transaction_costs'] ?? {};
+                    const stress15 = s31['14_cost_stress_1_5x'] ?? {};
+                    const stress20 = s31['15_cost_stress_2_0x'] ?? {};
+                    const tCount = s31['16_trade_count'] ?? {};
+                    const netPnl = s31['17_net_simulation_pnl_usd'] ?? {};
+                    const pf = s31['18_profit_factor'] ?? {};
+                    const wr = s31['19_win_rate'] ?? {};
+                    const exp = s31['20_expectancy_usd'] ?? {};
+                    const dd = s31['21_maximum_drawdown_pct'] ?? {};
+                    const bench = s31['22_benchmark_comparison'] ?? {};
+                    const statsQual = s31['23_statistical_qualification_results'] ?? {};
+                    const trials = s31['24_cumulative_trial_count'] ?? {};
+                    const lims = (s31['25_research_limitations'] ?? []) as string[];
+                    const lessons = (s31['26_lessons_learned'] ?? []) as string[];
+                    const memDec = s31['27_memory_admission_decisions'] ?? {};
+                    const nextDir = String(s31['28_recommended_next_research_direction'] ?? '');
+                    const tokTotals = s31['29_confirmed_token_consumption'] ?? {};
+                    const remBud = s31['30_remaining_budget'] ?? {};
+                    const resStatus = s31['31_research_only_and_qualification_status'] ?? {};
+                    const fmtOptMoney = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? formatMoney(v, true) : 'N/A');
+                    const fmtOptNum = (v: unknown, suffix = '', digits = 2) =>
+                        typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(digits)}${suffix}` : 'N/A';
+
+                    return (
+                        <div data-testid="hybrid-31-section-report" className="space-y-4 text-xs">
+                            <div className="cf-card-soft p-3.5 space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                        {provMod.provider ?? hybridReport.provider} · <span className="font-mono">{provMod.model ?? hybridReport.model}</span>
+                                    </span>
+                                    <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                        Grant: {hybridReport.grant_id} · {hybridReport.total_wall_seconds}s · {formatUtcDate(hybridReport.completed_at_utc)}
+                                    </span>
+                                </div>
+                                <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                    {provMod.architecture_disclosure}
+                                </div>
+                                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    <strong>Scope:</strong> {scope.instrument ?? 'XAUUSD'} · {histPer.summary} · Holdout rows accessed: <strong>{scope.holdout_rows_accessed ?? 0}</strong> · Broker authority: <strong>{scope.broker_execution_authority ?? 'DENIED'}</strong>
+                                </div>
+                            </div>
+
+                            {/* KPI Strip: Tokens, Budget, Trials, Qualification */}
+                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 tabular-nums">
+                                <div className="cf-card-soft p-3">
+                                    <div style={{ color: 'var(--text-muted)' }}>Requests / Tokens</div>
+                                    <div className="mt-0.5 font-mono font-extrabold">
+                                        {tokTotals.requests_dispatched ?? 0}/5 · {Number(tokTotals.total_tokens ?? 0).toLocaleString()} tok
+                                    </div>
+                                </div>
+                                <div className="cf-card-soft p-3">
+                                    <div style={{ color: 'var(--text-muted)' }}>Remaining Daily Budget</div>
+                                    <div className="mt-0.5 font-mono font-extrabold">
+                                        {remBud.available_requests_after ?? '—'} req · {typeof remBud.available_tokens_after === 'number' ? remBud.available_tokens_after.toLocaleString() : '—'} tok
+                                    </div>
+                                </div>
+                                <div className="cf-card-soft p-3">
+                                    <div style={{ color: 'var(--text-muted)' }}>Cumulative Trials</div>
+                                    <div className="mt-0.5 font-mono font-extrabold">
+                                        N = {trials.n_trials_before ?? '—'} → {trials.n_trials_after ?? '—'}
+                                    </div>
+                                </div>
+                                <div className="cf-card-soft p-3">
+                                    <div style={{ color: 'var(--text-muted)' }}>Qualification</div>
+                                    <div className="mt-0.5 font-extrabold">
+                                        {String(resStatus.deterministic_qualification_status ?? 'NOT_EVALUATED')}
+                                    </div>
+                                </div>
+                                <div className="cf-card-soft p-3">
+                                    <div style={{ color: 'var(--text-muted)' }}>Memory Decision</div>
+                                    <div className="mt-0.5 font-extrabold">
+                                        {String(memDec.decision ?? 'NOT_ADMITTED')}
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Proposed Strategy, Rationale & Firewall Decision (Sections 8–10) */}
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div className="cf-card-soft p-3.5 space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="font-bold">Proposed Strategy (AI Hypothesis)</span>
+                                        <StatusBadge label="AI Hypothesis" tone="info" compact />
+                                    </div>
+                                    <div className="font-mono font-bold">
+                                        {propStrat.strategy_name ?? 'None'} ({propStrat.timeframe ?? '—'}) · {propStrat.research_family ?? '—'}
+                                    </div>
+                                    <p className="m-0 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                        <strong>Rationale:</strong> {stratRat.rationale ?? 'N/A'}
+                                    </p>
+                                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                        <strong>Single changed factor:</strong> {stratRat.single_changed_factor ?? 'N/A'} · <strong>Falsification:</strong> {stratRat.falsification_criteria ?? 'N/A'}
+                                    </div>
+                                </div>
+                                <div className="cf-card-soft p-3.5 space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="font-bold">Deterministic Firewall &amp; Prior Evidence</span>
+                                        <StatusBadge label={fw.accepted ? 'Accepted' : 'Rejected'} tone={fw.accepted ? 'success' : 'error'} compact />
+                                    </div>
+                                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                        Eligible prior memory analyzed: <strong>{prevEv.eligible_memory_records_analyzed ?? 0}</strong> · Historical fingerprints checked: <strong>{prevEv.historical_fingerprints_checked ?? 0}</strong>
+                                    </div>
+                                    <div className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                        Manifest SHA-256: {String(propStrat.manifest_sha256 ?? 'N/A').slice(0, 16)} · Duplicate: {String(fw.duplicate_check?.is_duplicate ?? false)}
+                                    </div>
+                                    {(prevEv.parent_memory_ids?.length ?? 0) > 0 && (
+                                        <div className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                            Parent memory IDs: {(prevEv.parent_memory_ids as string[]).join(', ')}
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+
+                            {/* Authoritative Deterministic Performance & Cost Stress (Sections 11–23) */}
+                            <div className="cf-card-soft p-3.5 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-bold">Deterministic Backtest, Cost Stress, Benchmark &amp; Statistical Qualification</span>
+                                    <StatusBadge label="Deterministic Authority" tone="brand" compact />
+                                </div>
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] tabular-nums">
+                                    <div className="rounded border p-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="font-sans text-[10px]" style={{ color: 'var(--text-muted)' }}>Trade Count (Train / Val)</div>
+                                        <div className="font-bold">{tCount.training_trades ?? 'N/A'} / {tCount.validation_trades ?? 'N/A'} (min {tCount.minimum_required_validation_trades ?? 30})</div>
+                                    </div>
+                                    <div className="rounded border p-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="font-sans text-[10px]" style={{ color: 'var(--text-muted)' }}>Net Sim P&amp;L (Train / Val 1.0x)</div>
+                                        <div className="font-bold">{fmtOptMoney(netPnl.training_net_usd)} / {fmtOptMoney(baseCost.net_profit_usd_1_0x)}</div>
+                                    </div>
+                                    <div className="rounded border p-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="font-sans text-[10px]" style={{ color: 'var(--text-muted)' }}>Cost Stress (1.5x / 2.0x)</div>
+                                        <div className="font-bold">{fmtOptMoney(stress15.net_profit_usd)} / {fmtOptMoney(stress20.net_profit_usd)}</div>
+                                    </div>
+                                    <div className="rounded border p-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="font-sans text-[10px]" style={{ color: 'var(--text-muted)' }}>Max DD (Train / Val)</div>
+                                        <div className="font-bold">{fmtOptNum(dd.training_max_dd_pct, '%')} / {fmtOptNum(dd.validation_max_dd_pct, '%')}</div>
+                                    </div>
+                                    <div className="rounded border p-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="font-sans text-[10px]" style={{ color: 'var(--text-muted)' }}>Profit Factor (Train / Val)</div>
+                                        <div className="font-bold">{fmtOptNum(pf.training_profit_factor)} / {fmtOptNum(pf.validation_profit_factor)}</div>
+                                    </div>
+                                    <div className="rounded border p-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="font-sans text-[10px]" style={{ color: 'var(--text-muted)' }}>Win Rate (Train / Val)</div>
+                                        <div className="font-bold">{fmtOptNum(wr.training_win_rate_pct, '%', 1)} / {fmtOptNum(wr.validation_win_rate_pct, '%', 1)}</div>
+                                    </div>
+                                    <div className="rounded border p-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="font-sans text-[10px]" style={{ color: 'var(--text-muted)' }}>Expectancy (Train / Val)</div>
+                                        <div className="font-bold">{fmtOptMoney(exp.training_expectancy_usd)} / {fmtOptMoney(exp.validation_expectancy_usd)}</div>
+                                    </div>
+                                    <div className="rounded border p-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                        <div className="font-sans text-[10px]" style={{ color: 'var(--text-muted)' }}>Benchmark / Holm / DSR</div>
+                                        <div className="font-bold">
+                                            {bench?.benchmark_gate_passed ? 'PASS' : 'FAIL'} · p={fmtOptNum(statsQual.preliminary_holm?.p_value_holm, '', 3)} · DSR={fmtOptNum(statsQual.deflated_sharpe_ratio?.dsr_probability, '', 3)}
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Individual AI Agent Findings & Inter-Agent Handoffs (Sections 6 & 7) */}
+                            <div className="space-y-2">
+                                <div className="font-bold uppercase tracking-wide text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    Individual Validated Agent Findings ({hybridReport.agent_summaries.length}) — Zero Raw Chain-of-Thought
+                                </div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                    {hybridReport.agent_summaries.map((ag) => (
+                                        <div key={ag.role} className="cf-card-soft p-3 space-y-1.5">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <span className="font-bold">{ag.label}</span>
+                                                <div className="flex items-center gap-1.5">
+                                                    {ag.verdict && <StatusBadge label={ag.verdict.replace(/_/g, ' ')} tone="info" compact />}
+                                                    <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>{ag.total_tokens ?? 0} tok</span>
+                                                </div>
+                                            </div>
+                                            <ul className="list-disc pl-4 space-y-0.5 m-0 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                                {ag.findings.map((f, idx) => <li key={idx}>{f}</li>)}
+                                            </ul>
+                                            {ag.handoff_summary && (
+                                                <div className="text-[10px] pt-1 border-t" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                                                    <strong>Handoff → {ag.handoff_next_role}:</strong> {ag.handoff_summary}
+                                                </div>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                                {handoffs.length > 0 && (
+                                    <div className="cf-card-soft p-3 space-y-1">
+                                        <div className="font-bold text-[11px]">Traceable Inter-Agent Handoff Trail ({handoffs.length})</div>
+                                        {handoffs.map((h, i) => (
+                                            <div key={i} className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                                <span className="font-mono font-bold">{h.sender} → {h.recipient}</span>: {h.summary}
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Limitations, Lessons, Next Direction & Epistemic Separation (Sections 25–31) */}
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div className="cf-card-soft p-3.5 space-y-2">
+                                    <div className="font-bold">Lessons Learned &amp; Limitations</div>
+                                    <ul className="list-disc pl-4 space-y-1 m-0 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                        {lessons.map((l, i) => <li key={`l-${i}`}>{l}</li>)}
+                                        {lims.slice(0, 4).map((l, i) => <li key={`m-${i}`}>{l}</li>)}
+                                    </ul>
+                                </div>
+                                <div className="cf-card-soft p-3.5 space-y-2">
+                                    <div className="font-bold">Recommended Next Research Direction</div>
+                                    <p className="m-0 text-[11px]" style={{ color: 'var(--text-secondary)' }}>{nextDir}</p>
+                                    <div className="pt-2 border-t text-[11px] space-y-0.5" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                                        <div><strong>Research-only notice:</strong> {hybridReport.research_only_notice}</div>
+                                        <div><strong>Independent confirmation:</strong> {String(resStatus.epistemic_separation?.independent_confirmation ?? 'NOT_PERFORMED')}</div>
+                                        <div><strong>Approved trading strategies:</strong> {String(resStatus.epistemic_separation?.approved_trading_strategies ?? 'NONE')}</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    );
+                })()}
 
                 {!loading && !error && report && (
                     <div className="space-y-5 text-xs">

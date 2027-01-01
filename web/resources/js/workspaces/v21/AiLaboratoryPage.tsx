@@ -347,7 +347,11 @@ export default function AiLaboratoryPage({
                             <div className="cf-card-soft p-3">
                                 <div style={{ color: 'var(--text-muted)' }}>Provider &amp; Worker Health</div>
                                 <div className="mt-0.5 font-bold flex flex-wrap items-center gap-2">
-                                    <span>{resCtrl?.provider === 'nvidia_nim' ? 'NVIDIA NIM (Grant-bound)' : 'Local Deterministic (0 LLM calls)'}</span>
+                                    <span>
+                                        {resCtrl?.research_mode === 'nvidia_hybrid' || resCtrl?.provider === 'nvidia_nim'
+                                            ? `NVIDIA Hybrid (${resCtrl?.model ?? 'verified model'})`
+                                            : 'Local Deterministic (0 LLM calls)'}
+                                    </span>
                                     <StatusBadge
                                         label={resCtrl?.worker_alive ? `Engine B Active (PID ${resCtrl.worker_pid ?? '—'})` : 'Engine B Idle'}
                                         tone={resCtrl?.worker_alive ? 'success' : 'neutral'}
@@ -367,6 +371,98 @@ export default function AiLaboratoryPage({
                                 </div>
                             </div>
                         </div>
+
+                        {/* Section 20: Live 10-Stage Hybrid Research Progress & Validated Agent Summaries */}
+                        {(resCtrl?.research_mode === 'nvidia_hybrid' || (resCtrl?.stages?.length ?? 0) > 0) && (
+                            <div data-testid="hybrid-live-progress-panel" className="cf-card-soft p-4 space-y-3 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="font-extrabold">
+                                        Hybrid Five-Agent Workflow Progress (10 Live Stages)
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                                        <span>Requests: <strong>{resCtrl?.requests_consumed ?? 0}/{resCtrl?.max_requests || 5}</strong></span>
+                                        <span>Tokens: <strong>{(resCtrl?.confirmed_tokens ?? 0).toLocaleString()}/{(resCtrl?.max_tokens || 12000).toLocaleString()}</strong></span>
+                                        {(resCtrl?.unresolved_tokens ?? 0) > 0 && (
+                                            <span style={{ color: 'var(--warning)' }}>Unresolved: {(resCtrl?.unresolved_tokens ?? 0).toLocaleString()}</span>
+                                        )}
+                                        {resCtrl?.current_strategy_family && (
+                                            <span>Family: <strong>{resCtrl.current_strategy_family}</strong></span>
+                                        )}
+                                    </div>
+                                </div>
+                                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                                    {(resCtrl?.stages ?? []).map((st) => {
+                                        const stTone: 'success' | 'warning' | 'error' | 'info' | 'neutral' =
+                                            st.status === 'completed'
+                                                ? 'success'
+                                                : st.status === 'running'
+                                                ? 'info'
+                                                : st.status === 'rejected' || st.status === 'failed'
+                                                ? 'error'
+                                                : st.status === 'cancelled'
+                                                ? 'warning'
+                                                : 'neutral';
+                                        return (
+                                            <div
+                                                key={st.id}
+                                                className="rounded-lg border p-2 space-y-1"
+                                                style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+                                            >
+                                                <div className="flex items-center justify-between gap-1">
+                                                    <span className="font-bold text-[11px] truncate">{st.label}</span>
+                                                    <StatusBadge label={st.status} tone={stTone} compact />
+                                                </div>
+                                                {st.detail && (
+                                                    <div className="text-[10px] leading-snug line-clamp-2" style={{ color: 'var(--text-muted)' }}>
+                                                        {st.detail}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+
+                                {(resCtrl?.agent_summaries?.length ?? 0) > 0 && (
+                                    <div className="space-y-2 pt-1">
+                                        <div className="font-bold text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                            Validated Agent Summaries (Evidence-Supported Findings Only — Zero Raw Chain-of-Thought)
+                                        </div>
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                            {resCtrl!.agent_summaries!.map((ag) => (
+                                                <div
+                                                    key={ag.role}
+                                                    className="rounded-lg border p-2.5 space-y-1"
+                                                    style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+                                                >
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <span className="font-bold">{ag.label}</span>
+                                                        <div className="flex items-center gap-1.5">
+                                                            {ag.verdict && <StatusBadge label={ag.verdict.replace(/_/g, ' ')} tone="info" compact />}
+                                                            <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                                                {ag.total_tokens ?? 0} tok
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                    <ul className="list-disc pl-4 m-0 space-y-0.5 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                                        {ag.findings.slice(0, 2).map((f, idx) => <li key={idx}>{f}</li>)}
+                                                    </ul>
+                                                    {ag.uncertainty.length > 0 && (
+                                                        <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                                            <strong>Uncertainty:</strong> {ag.uncertainty[0]}
+                                                        </div>
+                                                    )}
+                                                    {uiMode === 'advanced' && (
+                                                        <div className="font-mono text-[10px] pt-1 border-t" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                                                            Req: {ag.request_id ?? '—'} · First: {ag.first_content_ms ?? '—'}ms · Total: {ag.total_ms ?? '—'}ms · {ag.normalization_classification ?? '—'}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
 
                         {(resState === 'FAILED' || resCtrl?.worker_error) && (
                             <div className="rounded-lg border px-3.5 py-2.5 text-xs" style={{ background: 'var(--error-bg)', borderColor: 'var(--error-border)', color: 'var(--error)' }}>
@@ -765,6 +861,7 @@ export default function AiLaboratoryPage({
             <StartResearchDialog
                 open={researchDialogOpen}
                 busy={controlBusy}
+                hybridReadiness={resCtrl?.hybrid_readiness}
                 onClose={() => setResearchDialogOpen(false)}
                 onStart={async (payload) => {
                     await onControl('ai_research', 'start', payload);

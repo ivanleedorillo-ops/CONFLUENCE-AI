@@ -270,11 +270,14 @@ final class Mt5LaboratoryController extends Controller
     {
         $validated = $request->validate([
             'control' => ['required', 'string', 'in:power_ai,data_gathering,ai_research,auto_trading,account,emergency_stop'],
-            'action' => ['required', 'string', 'in:start,stop,pause,resume,status,refresh,detect,verify,configure_allocation,clear'],
+            'action' => ['required', 'string', 'in:start,prepare_hybrid,stop,pause,resume,status,refresh,detect,verify,configure_allocation,clear'],
             'objective' => ['nullable', 'string', 'max:5000'],
             'preset' => ['sometimes', 'string', 'in:quick,standard,deep,extended,custom'],
             'custom_minutes' => ['nullable', 'integer', 'min:1', 'max:120'],
             'provider' => ['sometimes', 'string', 'in:local_deterministic,nvidia_nim'],
+            'model' => ['nullable', 'string', 'max:120'],
+            'confirm_token' => ['nullable', 'string', 'max:128'],
+            'confirmed_operator_authorization' => ['sometimes', 'boolean'],
             'historical_period' => ['nullable', 'string', 'max:120'],
             'strategy_scope' => ['nullable', 'string', 'max:120'],
             'allocated_budget_usd' => ['nullable', 'numeric', 'min:100', 'max:1000000'],
@@ -307,6 +310,9 @@ final class Mt5LaboratoryController extends Controller
             'preset' => $validated['preset'] ?? null,
             'custom_minutes' => $validated['custom_minutes'] ?? null,
             'provider' => $validated['provider'] ?? null,
+            'model' => $validated['model'] ?? null,
+            'confirm_token' => $validated['confirm_token'] ?? null,
+            'confirmed_operator_authorization' => (bool) ($validated['confirmed_operator_authorization'] ?? false),
             'historical_period' => $validated['historical_period'] ?? null,
             'strategy_scope' => $validated['strategy_scope'] ?? null,
             'allocated_budget_usd' => $validated['allocated_budget_usd'] ?? null,
@@ -338,7 +344,15 @@ final class Mt5LaboratoryController extends Controller
             severity: $ok ? AuditEvent::SEVERITY_INFO : AuditEvent::SEVERITY_WARNING,
         );
 
-        $statusCode = $ok ? 200 : (($res['code'] ?? '') === 'EXTERNAL_APPROVAL_REQUIRED' ? 403 : 409);
+        $forbiddenCodes = [
+            'EXTERNAL_APPROVAL_REQUIRED',
+            'OBJECTIVE_SCOPE_VIOLATION',
+            'CROSS_MODEL_AUTHORIZATION_MISMATCH',
+            'CONFIRMATION_REPLAY_REJECTED',
+            'CONFIRMATION_EXPIRED',
+            'CONFIGURATION_CHANGED_AFTER_AUTHORIZATION',
+        ];
+        $statusCode = $ok ? 200 : (in_array((string) ($res['code'] ?? ''), $forbiddenCodes, true) ? 403 : 409);
 
         return response()->json($res, $statusCode)->header('Cache-Control', 'no-store');
     }

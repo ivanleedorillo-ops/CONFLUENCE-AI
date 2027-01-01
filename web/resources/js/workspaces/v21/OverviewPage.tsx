@@ -817,6 +817,7 @@ export default function OverviewPage({
             <StartResearchDialog
                 open={researchDialogOpen}
                 busy={controlBusy}
+                hybridReadiness={resCtrl?.hybrid_readiness}
                 onClose={() => setResearchDialogOpen(false)}
                 onStart={async (payload) => {
                     await onControl('ai_research', 'start', payload);
