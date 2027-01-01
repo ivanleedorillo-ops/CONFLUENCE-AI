@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+import sysconfig
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,7 +36,7 @@ class EngineBIsolationViolationError(PermissionError):
     """Raised whenever isolated Engine B attempts to touch a forbidden path or authority."""
 
 
-# Minimal explicit cross-platform environment allowlist for Engine B subprocesses
+# Minimal explicit Windows environment allowlist for Engine B subprocesses
 ENGINE_B_ENV_ALLOWLIST: tuple[str, ...] = (
     "SYSTEMROOT",
     "WINDIR",
@@ -48,18 +50,38 @@ ENGINE_B_ENV_ALLOWLIST: tuple[str, ...] = (
     "USERPROFILE",
     "HOMEDRIVE",
     "HOMEPATH",
-    "HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "LD_LIBRARY_PATH",
-    "DYLD_LIBRARY_PATH",
-    "PYTHONHOME",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
     "PYTHONIOENCODING",
     "PYTHONUTF8",
     "VIRTUAL_ENV",
+)
+
+# Minimal explicit POSIX (Linux/macOS) base environment allowlist — excludes HOME, PYTHONHOME,
+# PYTHONPATH, PYTHONSTARTUP, PYTHONUSERBASE, LD_PRELOAD, LD_AUDIT, and arbitrary loader paths.
+ENGINE_B_POSIX_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "PYTHONIOENCODING",
+    "PYTHONUTF8",
+    "VIRTUAL_ENV",
+)
+
+_SAFE_LOCALE_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+_POSIX_TRUSTED_SYSTEM_LIB_ROOTS: tuple[str, ...] = (
+    "/usr/lib",
+    "/usr/lib64",
+    "/lib",
+    "/lib64",
+    "/usr/local/lib",
+    "/opt/hostedtoolcache/Python",
+)
+_POSIX_UNTRUSTED_PATH_ROOTS: tuple[str, ...] = (
+    "/tmp",
+    "/var/tmp",
+    "/dev/shm",
 )
 
 # Forbidden path fragments (case-insensitive, normalized with forward slashes)
@@ -112,19 +134,107 @@ ENGINE_B_ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
 )
 
 
+def _default_trusted_posix_lib_prefixes() -> tuple[str, ...]:
+    """Return trusted immutable Python interpreter & system library prefixes on POSIX."""
+    prefixes: list[str] = list(_POSIX_TRUSTED_SYSTEM_LIB_ROOTS)
+    for raw in (
+        sysconfig.get_config_var("LIBDIR"),
+        str(Path(sys.base_prefix) / "lib") if sys.base_prefix else None,
+        str(Path(sys.prefix) / "lib") if sys.prefix else None,
+    ):
+        if isinstance(raw, str) and raw.startswith("/"):
+            norm = raw.rstrip("/")
+            if norm and norm not in prefixes:
+                prefixes.append(norm)
+    return tuple(prefixes)
+
+
+def _sanitize_posix_library_path(
+    raw_value: str,
+    *,
+    trusted_prefixes: tuple[str, ...],
+    require_existing_dir: bool = False,
+) -> str | None:
+    """Keep ONLY trusted, absolute, non-traversal, non-temp shared-library directories.
+
+    Rejects empty segments (which POSIX ld.so interprets as CWD), relative paths,
+    `..` traversal, temp directories (`/tmp`, `/var/tmp`, `/dev/shm`), and any directory
+    outside trusted immutable Python/system library roots.
+    """
+    if not raw_value or "\x00" in raw_value:
+        return None
+    kept: list[str] = []
+    for raw_entry in raw_value.split(":"):
+        entry = raw_entry.strip()
+        if not entry or not entry.startswith("/"):
+            continue
+        parts = [p for p in entry.split("/") if p]
+        if any(p in (".", "..") for p in parts):
+            continue
+        norm = "/" + "/".join(parts)
+        if any(norm == bad or norm.startswith(bad + "/") for bad in _POSIX_UNTRUSTED_PATH_ROOTS):
+            continue
+        if not any(norm == root or norm.startswith(root + "/") for root in trusted_prefixes):
+            continue
+        if require_existing_dir and not Path(norm).is_dir():
+            continue
+        if norm not in kept:
+            kept.append(norm)
+    return ":".join(kept) if kept else None
+
+
 def build_isolated_engine_b_env(
     *,
     base_env: dict[str, str] | None = None,
     allow_nvidia_key: bool = False,
+    platform_name: str | None = None,
+    trusted_posix_lib_prefixes: tuple[str, ...] | None = None,
 ) -> dict[str, str]:
-    """Construct an explicit minimal environment allowlist for Engine B subprocesses."""
+    """Construct an explicit minimal, trust-validated environment allowlist for Engine B subprocesses.
+
+    - Windows (`nt`): strictly minimal Windows runtime vars only; zero POSIX loader vars.
+    - POSIX (`linux`/`darwin`): strictly minimal POSIX runtime vars + validated safe locale strings
+      + strictly trust-filtered shared library loader path (`LD_LIBRARY_PATH` on Linux,
+      `DYLD_LIBRARY_PATH` on macOS). Never inherits `PYTHONHOME`, `HOME`, `PYTHONPATH`,
+      `PYTHONSTARTUP`, `PYTHONUSERBASE`, `LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`,
+      or arbitrary/untrusted loader directories.
+    """
     src = base_env if base_env is not None else dict(os.environ)
+    plat = (platform_name or ("nt" if os.name == "nt" else sys.platform)).strip().lower()
+    is_windows = plat in ("nt", "win32", "windows")
+    allowlist = ENGINE_B_ENV_ALLOWLIST if is_windows else ENGINE_B_POSIX_ENV_ALLOWLIST
+
     clean: dict[str, str] = {}
-    for key in ENGINE_B_ENV_ALLOWLIST:
+    for key in allowlist:
         for k, v in src.items():
             if k.upper() == key:
                 clean[key] = v
                 break
+
+    if not is_windows:
+        for loc_key in ("LANG", "LC_ALL", "LC_CTYPE"):
+            val = src.get(loc_key)
+            if isinstance(val, str) and _SAFE_LOCALE_RE.match(val.strip()):
+                clean[loc_key] = val.strip()
+
+        loader_var = "DYLD_LIBRARY_PATH" if plat == "darwin" else "LD_LIBRARY_PATH"
+        raw_loader = src.get(loader_var)
+        if isinstance(raw_loader, str) and raw_loader.strip():
+            prefixes = (
+                trusted_posix_lib_prefixes
+                if trusted_posix_lib_prefixes is not None
+                else _default_trusted_posix_lib_prefixes()
+            )
+            # When running live on POSIX without synthetic test override, require actual existing directory
+            require_dir = (platform_name is None) and (os.name != "nt")
+            sanitized = _sanitize_posix_library_path(
+                raw_loader,
+                trusted_prefixes=prefixes,
+                require_existing_dir=require_dir,
+            )
+            if sanitized:
+                clean[loader_var] = sanitized
+
     # Explicitly tag restricted role & deny execution authority
     clean["CONFLUENCE_ENGINE_ROLE"] = "engine_b_isolated"
     clean["CONFLUENCE_EXECUTION_AUTHORITY"] = "DENIED"

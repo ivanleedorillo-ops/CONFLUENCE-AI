@@ -327,22 +327,76 @@ def test_v212_presets_nvidia_gate_and_cancel_after_partial_progress(tmp_path: Pa
     assert nv["code"] == "EXTERNAL_APPROVAL_REQUIRED"
 
 
-def test_v212_engine_b_isolated_env_preserves_linux_loader_paths_and_strips_secrets():
+def test_v212_engine_b_isolated_env_preserves_trusted_posix_loader_and_blocks_hijacks():
     from engine.execution.isolation import build_isolated_engine_b_env
 
-    clean = build_isolated_engine_b_env(
+    # 1. Linux POSIX: preserves ONLY trusted Python/system lib paths & safe locale; blocks untrusted loader/Python hijacks & secrets
+    linux_clean = build_isolated_engine_b_env(
         base_env={
-            "PATH": "/usr/bin",
-            "LD_LIBRARY_PATH": "/opt/hostedtoolcache/Python/3.12/lib",
+            "PATH": "/usr/bin:/bin",
+            "TMPDIR": "/tmp",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "en_US.UTF-8;rm -rf /",
+            "LD_LIBRARY_PATH": ":/tmp/evil:.:/opt/hostedtoolcache/Python/3.12.10/x64/lib:/home/runner/evil:/usr/lib:/var/tmp/x:/usr/lib/../tmp",
+            "DYLD_LIBRARY_PATH": "/usr/lib",
+            "LD_PRELOAD": "/tmp/evil.so",
+            "LD_AUDIT": "/tmp/audit.so",
             "HOME": "/home/runner",
+            "PYTHONHOME": "/tmp/fake-python",
+            "PYTHONPATH": "/tmp/evil-site",
+            "PYTHONSTARTUP": "/tmp/pwn.py",
+            "PYTHONUSERBASE": "/tmp/userbase",
             "NVIDIA_NIM_API_KEY": "secret-do-not-pass",
             "MT5_BRIDGE_SECRET": "bridge-secret-do-not-pass",
             "DB_PASSWORD": "db-secret-do-not-pass",
         },
         allow_nvidia_key=False,
+        platform_name="linux",
     )
-    assert clean["LD_LIBRARY_PATH"] == "/opt/hostedtoolcache/Python/3.12/lib"
-    assert clean["HOME"] == "/home/runner"
-    assert "NVIDIA_NIM_API_KEY" not in clean
-    assert "MT5_BRIDGE_SECRET" not in clean
-    assert "DB_PASSWORD" not in clean
+    assert linux_clean["LD_LIBRARY_PATH"] == "/opt/hostedtoolcache/Python/3.12.10/x64/lib:/usr/lib"
+    assert linux_clean["LANG"] == "C.UTF-8"
+    assert "LC_ALL" not in linux_clean
+    for forbidden in (
+        "DYLD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "HOME",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+        "NVIDIA_NIM_API_KEY",
+        "MT5_BRIDGE_SECRET",
+        "DB_PASSWORD",
+    ):
+        assert forbidden not in linux_clean
+
+    # 2. Linux POSIX: when ALL LD_LIBRARY_PATH entries are untrusted, omit LD_LIBRARY_PATH completely (never emit empty string!)
+    linux_all_untrusted = build_isolated_engine_b_env(
+        base_env={"PATH": "/usr/bin", "LD_LIBRARY_PATH": ".:/tmp/hijack:/home/user/lib:"},
+        allow_nvidia_key=False,
+        platform_name="linux",
+    )
+    assert "LD_LIBRARY_PATH" not in linux_all_untrusted
+
+    # 3. Windows: preserves minimal Windows runtime vars and NEVER inherits POSIX loader vars, PYTHONHOME, or secrets
+    win_clean = build_isolated_engine_b_env(
+        base_env={
+            "SYSTEMROOT": r"C:\Windows",
+            "PATH": r"C:\Windows\System32",
+            "TEMP": r"C:\Temp",
+            "LD_LIBRARY_PATH": "/opt/hostedtoolcache/Python/3.12/lib",
+            "DYLD_LIBRARY_PATH": "/usr/lib",
+            "HOME": "/home/runner",
+            "PYTHONHOME": r"C:\evil",
+            "PYTHONPATH": r"C:\evil",
+            "NVIDIA_NIM_API_KEY": "secret-do-not-pass",
+            "MT5_BRIDGE_SECRET": "bridge-secret-do-not-pass",
+        },
+        allow_nvidia_key=False,
+        platform_name="nt",
+    )
+    assert win_clean["SYSTEMROOT"] == r"C:\Windows"
+    assert win_clean["CONFLUENCE_EXECUTION_AUTHORITY"] == "DENIED"
+    for forbidden in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "HOME", "PYTHONHOME", "PYTHONPATH", "NVIDIA_NIM_API_KEY", "MT5_BRIDGE_SECRET"):
+        assert forbidden not in win_clean
