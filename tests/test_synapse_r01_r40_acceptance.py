@@ -1021,10 +1021,11 @@ def test_r32_r34_r35_r36_full_five_agent_mock_e2e_backtesting_trials_and_memory(
 def test_invalid_structured_json_surfaces_normalization_classification_and_schema_violation(
     tmp_path: Path,
 ) -> None:
-    """Regression for live Cycle 1 (req-f4dec3d274e2): HTTP 200 + prose/malformed JSON preserves
-    conservative unresolved accounting, records normalization_classification in trace & error message,
-    classifies as schema_violation (not transport_failure), and closes grant fail-closed with 0 retries."""
-    storage = ResearchStorage(tmp_path)
+    """Regression for live Cycle 1 (req-f4dec3d274e2): HTTP 200 + prose/malformed JSON + valid usage
+    reconciles authoritative provider tokens cleanly (Operation Synapse II Part 2), preserves legacy
+    unresolved behavior when separated accounting is disabled, classifies as schema_violation, and
+    closes grant fail-closed with 0 retries."""
+    storage = ResearchStorage(tmp_path / "separated")
     storage.ensure_structure()
     _write_synthetic_xauusd_parquets(storage)
 
@@ -1043,6 +1044,7 @@ def test_invalid_structured_json_surfaces_normalization_classification_and_schem
         is_mock=True,
         enforce_min_interval=False,
         pacing_seconds=0.0,
+        separate_validation_from_transport_accounting=True,
         http_client=httpx.Client(
             transport=httpx.MockTransport(
                 lambda req: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"".join(sse_parts))
@@ -1054,6 +1056,31 @@ def test_invalid_structured_json_surfaces_normalization_classification_and_schem
     assert rep["halted_error"]["http_status"] == 200
     assert "UNSUPPORTED_RESPONSE_FORMAT" in rep["halted_error"]["message"]
     assert rep["token_totals"]["retry_attempts"] == 0
-    assert rep["budget_reconciliation"]["unresolved_audit"]["total_unresolved_requests_now"] == 1
+    assert rep["token_totals"]["total_tokens"] == 906
+    assert rep["budget_reconciliation"]["confirmed_tokens_after"] == 906
+    assert rep["budget_reconciliation"]["unresolved_audit"]["total_unresolved_requests_now"] == 0
     assert rep["grant_closure"]["active_grants_after"] == 0
+
+    # Legacy mode (separate_validation_from_transport_accounting=False) retains conservative unresolved accounting
+    storage_leg = ResearchStorage(tmp_path / "legacy")
+    storage_leg.ensure_structure()
+    _write_synthetic_xauusd_parquets(storage_leg)
+    rep_leg = run_hybrid_five_agent_session(
+        storage=storage_leg,
+        model=NEMOTRON,
+        authorization_id="test-reg-f4dec3d274e2-legacy",
+        is_mock=True,
+        enforce_min_interval=False,
+        pacing_seconds=0.0,
+        separate_validation_from_transport_accounting=False,
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"".join(sse_parts))
+            )
+        ),
+    )
+    assert rep_leg["verdict"] == "FAILED"
+    assert rep_leg["failure_classification"] == "schema_violation"
+    assert rep_leg["budget_reconciliation"]["unresolved_audit"]["total_unresolved_requests_now"] == 1
+    assert rep_leg["grant_closure"]["active_grants_after"] == 0
 

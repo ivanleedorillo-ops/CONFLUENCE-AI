@@ -39,7 +39,22 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run full offline Python test suite
-        run: pytest -v
+        shell: bash
+        run: |
+          set +e
+          pytest -v --tb=short > /tmp/pytest_ci.log 2>&1
+          rc=$?
+          cat /tmp/pytest_ci.log
+          if [ "$rc" -ne 0 ]; then
+            python - <<'PY'
+          import pathlib
+          txt = pathlib.Path("/tmp/pytest_ci.log").read_text(encoding="utf-8", errors="replace")
+          for ln in txt.splitlines():
+              if ln.startswith(("FAILED ", "ERROR ", "E   ")):
+                  print("::error::" + ln[:300])
+          PY
+          fi
+          exit "$rc"
 
       - name: Verify zero-credential synthetic demonstration mode
         run: |
