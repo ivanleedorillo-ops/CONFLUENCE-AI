@@ -56,7 +56,7 @@ final class Mt5LaboratoryController extends Controller
             } catch (Throwable $e) {
                 $payload = [
                     'ok' => false,
-                    'version' => '2.1.2',
+                    'version' => '2.1.3',
                     'operating_mode' => 'HISTORICAL_RESEARCH',
                     'status_badge' => 'DISCONNECTED',
                     'real_money_execution_prohibited' => true,

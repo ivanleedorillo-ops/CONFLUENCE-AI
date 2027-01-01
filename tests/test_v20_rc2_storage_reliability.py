@@ -383,7 +383,7 @@ def test_concurrent_checkpoint_reading_and_writing_stress(tmp_path: Path) -> Non
     assert _list_tmp_files(tmp_path / "checkpoints") == []
 
     snap = build_v18_laboratory_snapshot(storage)
-    assert snap["version"] == "2.1.2"
+    assert snap["version"] == "2.1.3"
     assert snap["storage_reliability"]["engine_a_checkpoint"]["available"] is True
     assert snap["storage_reliability"]["engine_a_checkpoint"]["status"] == "ok"
     assert snap["storage_reliability"]["fail_closed_triggered"] is False
@@ -405,7 +405,7 @@ def test_corrupted_and_unreadable_checkpoints_fail_closed_without_fabricating_he
     (tmp_path / "checkpoints" / "engine_b_checkpoint.json").write_text("[]", encoding="utf-8")
 
     snap = build_v18_laboratory_snapshot(storage)
-    assert snap["version"] == "2.1.2"
+    assert snap["version"] == "2.1.3"
 
     # Engine A checkpoint availability MUST be honestly reported as unavailable & degraded
     ea_meta = snap["storage_reliability"]["engine_a_checkpoint"]

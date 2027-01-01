@@ -121,6 +121,91 @@ def _pid_is_alive(pid: int | None) -> bool:
         return False
 
 
+def _is_same_or_descendant_pid(candidate_pid: int | None, root_pid: int | None) -> bool:
+    """Return True if `candidate_pid` equals `root_pid` or is a direct/nested child of `root_pid`.
+
+    Handles Windows `.venv\\Scripts\\python.exe` launcher stubs where `Popen().pid` is the stub
+    launcher PID while the real Python interpreter holding `engine_b.lock` is its child process.
+    """
+    if not isinstance(candidate_pid, int) or not isinstance(root_pid, int):
+        return False
+    if candidate_pid <= 0 or root_pid <= 0:
+        return False
+    if candidate_pid == root_pid:
+        return True
+    if os.name != "nt":
+        # On Linux, check /proc/<pid>/stat ppid chain (up to 4 hops)
+        cur = candidate_pid
+        for _ in range(4):
+            stat_path = Path(f"/proc/{cur}/stat")
+            if not stat_path.is_file():
+                break
+            try:
+                txt = stat_path.read_text(encoding="utf-8", errors="ignore")
+                rparen = txt.rfind(")")
+                if rparen == -1:
+                    break
+                fields = txt[rparen + 2 :].split()
+                if len(fields) < 2:
+                    break
+                ppid = int(fields[1])
+                if ppid == root_pid:
+                    return True
+                if ppid <= 1 or ppid == cur:
+                    break
+                cur = ppid
+            except Exception:
+                break
+        return False
+
+    try:
+        import ctypes
+        import ctypes.wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.wintypes.DWORD),
+                ("cntUsage", ctypes.wintypes.DWORD),
+                ("th32ProcessID", ctypes.wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", ctypes.wintypes.DWORD),
+                ("cntThreads", ctypes.wintypes.DWORD),
+                ("th32ParentProcessID", ctypes.wintypes.DWORD),
+                ("pcPriClassBase", ctypes.wintypes.LONG),
+                ("dwFlags", ctypes.wintypes.DWORD),
+                ("szExeFile", ctypes.wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == ctypes.wintypes.HANDLE(-1).value:
+            return False
+        parent_map: dict[int, int] = {}
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                parent_map[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+
+        cur = candidate_pid
+        for _ in range(5):
+            ppid = parent_map.get(cur)
+            if ppid is None or ppid <= 0 or ppid == cur:
+                break
+            if ppid == root_pid:
+                return True
+            cur = ppid
+    except Exception:
+        return False
+    return False
+
+
 def _terminate_pid_tree(pid: int | None) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -274,24 +359,39 @@ class LabControlManager:
             fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
 
     def _inspect_engine_b_worker(self) -> dict[str, Any]:
-        """Inspect actual live Engine B worker lock, PID liveness, and latest checkpoint heartbeat."""
+        """Inspect actual live Engine B worker lock, PID liveness, and latest checkpoint heartbeat.
+
+        Reads `pid` and `heartbeat_utc` from `lock_info["details"]` (where `WorkerLockManager.inspect()`
+        stores lock owner metadata) so Windows `.venv` child interpreter PIDs are resolved accurately.
+        """
         from engine.execution.runtime_workers import EngineBRuntimeLock
 
         lock_info = EngineBRuntimeLock(self.storage).inspect(stale_after_seconds=90.0)
-        lock_pid = lock_info.get("pid")
-        lock_alive = bool(lock_info.get("locked") and _pid_is_alive(lock_pid))
+        lock_details = lock_info.get("details") if isinstance(lock_info.get("details"), dict) else {}
+        raw_lock_pid = lock_details.get("pid")
+        lock_pid = int(raw_lock_pid) if isinstance(raw_lock_pid, int) and raw_lock_pid > 0 else None
+        lock_proc_state = lock_info.get("process_state")
+        lock_alive = bool(
+            lock_info.get("locked")
+            and lock_pid is not None
+            and lock_proc_state != "dead"
+            and lock_proc_state != "pid_reused"
+            and _pid_is_alive(lock_pid)
+        )
 
         chk_res = self.storage.read_json_safe(Path("checkpoints/engine_b_checkpoint.json"))
         chk = chk_res["data"] if (chk_res["ok"] and isinstance(chk_res["data"], dict)) else {}
-        chk_pid = chk.get("pid")
-        chk_alive = _pid_is_alive(chk_pid) if isinstance(chk_pid, int) else False
-        hb_utc = lock_info.get("heartbeat_utc") or chk.get("last_tick_utc")
+        raw_chk_pid = chk.get("pid")
+        chk_pid = int(raw_chk_pid) if isinstance(raw_chk_pid, int) and raw_chk_pid > 0 else None
+        chk_alive = _pid_is_alive(chk_pid) if chk_pid is not None else False
+        hb_utc = lock_details.get("heartbeat_utc") or lock_details.get("acquired_at_utc") or chk.get("last_tick_utc")
 
         effective_pid = lock_pid if lock_alive else (chk_pid if chk_alive else None)
         return {
             "alive": bool(lock_alive or chk_alive),
             "pid": effective_pid,
-            "lock_held": bool(lock_info.get("locked")),
+            "lock_held": bool(lock_info.get("locked") and lock_alive),
+            "lock_acquired_at_utc": lock_details.get("acquired_at_utc"),
             "stale_lock": bool(lock_info.get("stale_heartbeat")),
             "heartbeat_utc": hb_utc,
             "workload_state": chk.get("workload_state"),
@@ -305,12 +405,22 @@ class LabControlManager:
         worker_spawn_fn: Callable[[list[str], dict[str, str], Path], Any] | None = None,
         startup_wait_seconds: float = 15.0,
     ) -> dict[str, Any]:
-        """Reuse an existing healthy Engine B worker or spawn & verify exactly one isolated Engine B process."""
+        """Reuse an existing healthy Engine B worker or spawn & verify exactly one isolated Engine B process.
+
+        Resolves Windows `.venv\\Scripts\\python.exe` launcher stub PIDs to the actual child interpreter PID
+        holding `checkpoints/engine_b.lock`, eliminating the 15-second false PID mismatch spin.
+        """
         from engine.execution.runtime_workers import EngineBRuntimeLock
 
         existing = self._inspect_engine_b_worker()
         if existing["alive"] and existing["pid"]:
-            return {"ok": True, "reused": True, "pid": int(existing["pid"]), "heartbeat_utc": existing["heartbeat_utc"]}
+            return {
+                "ok": True,
+                "reused": True,
+                "pid": int(existing["pid"]),
+                "launcher_pid": int(existing["pid"]),
+                "heartbeat_utc": existing["heartbeat_utc"],
+            }
 
         # Reclaim any dead stale lock cleanly before launching
         EngineBRuntimeLock(self.storage).try_reclaim_dead_lock()
@@ -340,6 +450,7 @@ class LabControlManager:
             "1.0",
         ]
 
+        spawn_started_utc = datetime.now(timezone.utc) - timedelta(seconds=1.5)
         try:
             if worker_spawn_fn is not None:
                 proc = worker_spawn_fn(eb_cmd, eb_env, stderr_path)
@@ -357,53 +468,87 @@ class LabControlManager:
         except Exception as exc:
             return {"ok": False, "error": f"Failed to launch Engine B process: {exc}", "pid": None}
 
-        pid = getattr(proc, "pid", None)
+        launcher_pid = getattr(proc, "pid", None)
         deadline = time.monotonic() + max(0.5, float(startup_wait_seconds))
-        verified_hb = None
+        verified_pid: int | None = None
+        verified_hb: str | None = None
+
+        def _lock_acquired_since_spawn(info_dict: dict[str, Any]) -> bool:
+            raw_acq = info_dict.get("lock_acquired_at_utc") or info_dict.get("heartbeat_utc")
+            if not isinstance(raw_acq, str) or not raw_acq.strip():
+                return False
+            try:
+                acq_dt = datetime.fromisoformat(raw_acq.replace("Z", "+00:00")).astimezone(timezone.utc)
+                return acq_dt >= spawn_started_utc
+            except Exception:
+                return False
+
         while time.monotonic() < deadline:
+            info = self._inspect_engine_b_worker()
+            cand_pid = info.get("pid")
+            if info["alive"] and isinstance(cand_pid, int) and (info["lock_held"] or info["heartbeat_utc"]):
+                if _is_same_or_descendant_pid(cand_pid, launcher_pid) or (
+                    info["lock_held"] and _lock_acquired_since_spawn(info)
+                ):
+                    verified_pid = int(cand_pid)
+                    verified_hb = info["heartbeat_utc"]
+                    break
             rc = proc.poll() if hasattr(proc, "poll") else None
             if rc is not None:
+                # Re-inspect once in case a thin launcher wrapper exited cleanly after handing off to child
+                info_post = self._inspect_engine_b_worker()
+                post_pid = info_post.get("pid")
+                if (
+                    rc == 0
+                    and info_post["alive"]
+                    and isinstance(post_pid, int)
+                    and info_post["lock_held"]
+                    and _lock_acquired_since_spawn(info_post)
+                ):
+                    verified_pid = int(post_pid)
+                    verified_hb = info_post["heartbeat_utc"]
+                    break
                 err_tail = ""
                 if stderr_path.is_file():
                     err_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
                 return {
                     "ok": False,
                     "error": f"Engine B worker exited immediately (code={rc}). {err_tail}".strip(),
-                    "pid": pid,
+                    "pid": launcher_pid,
                 }
-            info = self._inspect_engine_b_worker()
-            if info["alive"] and info["pid"] == pid and (info["lock_held"] or info["heartbeat_utc"]):
-                verified_hb = info["heartbeat_utc"]
-                break
-            time.sleep(0.2)
+            time.sleep(0.15)
 
-        if not _pid_is_alive(pid):
+        if verified_pid is None:
+            info_final = self._inspect_engine_b_worker()
+            final_pid = info_final.get("pid")
+            if (
+                info_final["alive"]
+                and isinstance(final_pid, int)
+                and (
+                    _is_same_or_descendant_pid(final_pid, launcher_pid)
+                    or (info_final["lock_held"] and _lock_acquired_since_spawn(info_final))
+                )
+            ):
+                verified_pid = int(final_pid)
+                verified_hb = info_final["heartbeat_utc"]
+
+        if verified_pid is None or not _pid_is_alive(verified_pid):
             err_tail = ""
             if stderr_path.is_file():
                 err_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
-            return {
-                "ok": False,
-                "error": f"Engine B worker failed liveness verification after startup. {err_tail}".strip(),
-                "pid": pid,
-            }
-
-        info_final = self._inspect_engine_b_worker()
-        if not info_final["alive"]:
-            err_tail = ""
-            if stderr_path.is_file():
-                err_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
-            _terminate_pid_tree(pid)
+            _terminate_pid_tree(launcher_pid)
             return {
                 "ok": False,
                 "error": f"Engine B worker did not establish a healthy lock or checkpoint within startup window. {err_tail}".strip(),
-                "pid": pid,
+                "pid": launcher_pid,
             }
 
         return {
             "ok": True,
             "reused": False,
-            "pid": int(pid),
-            "heartbeat_utc": verified_hb or info_final["heartbeat_utc"],
+            "pid": int(verified_pid),
+            "launcher_pid": int(launcher_pid) if isinstance(launcher_pid, int) else int(verified_pid),
+            "heartbeat_utc": verified_hb,
         }
 
     def _reconcile_live_state(self, state: dict[str, Any], *, now_utc: datetime | None = None) -> dict[str, Any]:
@@ -764,9 +909,15 @@ class LabControlManager:
         stop_flag.parent.mkdir(parents=True, exist_ok=True)
         stop_flag.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
 
+        live_eb = self._inspect_engine_b_worker()
+        eb_target_pid = live_eb.get("pid") if live_eb.get("alive") else workers.get("engine_b_pid")
+        eb_stopped = _terminate_pid_tree(eb_target_pid)
+        if workers.get("engine_b_pid") and workers.get("engine_b_pid") != eb_target_pid:
+            eb_stopped = _terminate_pid_tree(workers.get("engine_b_pid")) or eb_stopped
+
         stopped_pids: dict[str, bool] = {
             "engine_a_stopped": _terminate_pid_tree(workers.get("engine_a_pid")),
-            "engine_b_stopped": _terminate_pid_tree(workers.get("engine_b_pid")),
+            "engine_b_stopped": eb_stopped,
         }
         shut = dual.graceful_shutdown(reason="operator_power_ai_stop")
         eb_store = EngineBControlStore(self.storage)
@@ -1026,16 +1177,30 @@ class LabControlManager:
                 strategy_scope=strategy_scope,
             )
             if not candidates:
+                dup_prev = int((prior_ctx.get("duplicates_prevented") or {}).get("count") or 0)
+                avoided_n = len(prior_ctx.get("avoided_patterns") or [])
+                self._audit(
+                    "ai_research",
+                    "start",
+                    "no_new_hypotheses_remaining",
+                    {"duplicates_prevented": dup_prev, "avoided_patterns": avoided_n},
+                )
                 return {
                     "ok": False,
-                    "code": "no_eligible_candidates",
-                    "state": "FAILED",
-                    "message": "No approved XAUUSD strategy configurations matched the available datasets and scope.",
+                    "code": "no_new_hypotheses_remaining",
+                    "state": "COMPLETED",
+                    "duplicates_prevented": dup_prev,
+                    "prior_evidence_context": prior_ctx,
+                    "message": (
+                        f"No scientifically justified unseen XAUUSD hypotheses remain within the current bounded exploration space "
+                        f"({dup_prev} previously evaluated identical configuration(s) prevented from repeating; "
+                        f"{avoided_n} persistently negative pattern(s) avoided). Refusing to repeat identical experiments."
+                    ),
                 }
 
             # 7. Freeze immutable experiment manifest before dispatching any job
             manifest = {
-                "schema_version": "v2.1.2-research-manifest-v1",
+                "schema_version": "v2.1.3-research-manifest-v1",
                 "session_id": sid,
                 "objective": clean_obj,
                 "instrument": "XAUUSD",
@@ -1109,7 +1274,7 @@ class LabControlManager:
 
             # 9. Persist durable session record BEFORE starting worker
             session_record = {
-                "schema_version": "v2.1.2-research-session-v1",
+                "schema_version": "v2.1.3-research-session-v1",
                 "session_id": sid,
                 "manifest_fingerprint": manifest_fp,
                 "manifest_path": sess_store.manifest_file_rel(sid).as_posix(),
@@ -1143,9 +1308,10 @@ class LabControlManager:
                 "enqueued_job_ids": enqueued_job_ids,
                 "candidates": candidates,
                 "worker_pid": None,
+                "launcher_pid": None,
                 "worker_heartbeat_utc": None,
                 "spawned_worker": bool(spawn_worker),
-                "latest_activity": f"Manifest frozen ({len(candidates)} XAUUSD candidates enqueued); starting verified Engine B worker.",
+                "latest_activity": f"Manifest frozen ({len(candidates)} adaptive XAUUSD candidates enqueued); starting verified Engine B worker.",
                 "latest_discovery": None,
                 "failure_reason": None,
                 "current_blocker": None,
@@ -1157,7 +1323,7 @@ class LabControlManager:
                 "qualification_thresholds": dict(FROZEN_RC3_QUALIFICATION_THRESHOLDS),
             }
             sess_store.save_session(session_record)
-            eb_store.resume(reason=f"v212_research_start:{sid}")
+            eb_store.resume(reason=f"v213_research_start:{sid}")
             eb_store.set_state(
                 EngineBWorkloadState.QUEUED,
                 task_id=sid,
@@ -1166,20 +1332,23 @@ class LabControlManager:
             )
 
             # 10. Start or reuse exactly ONE verified Engine B worker (fail-closed if startup fails!)
+            # V2.1.3 CRITICAL FIX: NEVER overwrite session.json with stale in-memory `session_record`
+            # after Engine B launches! Always patch ONLY worker metadata atomically on the latest on-disk state.
             worker_pid = None
             worker_hb = None
             if spawn_worker:
                 w_launch = self._ensure_engine_b_worker(session_id=sid, worker_spawn_fn=worker_spawn_fn)
                 if not w_launch["ok"]:
                     err_msg = str(w_launch.get("error") or "Engine B worker failed to start.")
-                    session_record["state"] = "FAILED"
-                    session_record["current_stage"] = "FAILED"
-                    session_record["ended_at_utc"] = datetime.now(timezone.utc).isoformat()
-                    session_record["failure_reason"] = err_msg
-                    session_record["current_blocker"] = err_msg
-                    session_record["latest_activity"] = f"Worker startup failed: {err_msg}"
-                    session_record["outcome_summary"] = f"FAILED: {err_msg}"
-                    sess_store.save_session(session_record)
+                    fresh_fail = sess_store.load_session(sid) or session_record
+                    fresh_fail["state"] = "FAILED"
+                    fresh_fail["current_stage"] = "FAILED"
+                    fresh_fail["ended_at_utc"] = datetime.now(timezone.utc).isoformat()
+                    fresh_fail["failure_reason"] = err_msg
+                    fresh_fail["current_blocker"] = err_msg
+                    fresh_fail["latest_activity"] = f"Worker startup failed: {err_msg}"
+                    fresh_fail["outcome_summary"] = f"FAILED: {err_msg}"
+                    sess_store.save_session(fresh_fail)
                     self._cancel_session_queue_jobs(sid, reason="worker_startup_failed")
                     eb_store.set_state(EngineBWorkloadState.FAILED, task_id=sid, failure_reason=err_msg)
                     state = self._reconcile_live_state(state, now_utc=now)
@@ -1196,15 +1365,23 @@ class LabControlManager:
                     }
                 worker_pid = w_launch["pid"]
                 worker_hb = w_launch["heartbeat_utc"]
-                session_record["worker_pid"] = worker_pid
-                session_record["worker_heartbeat_utc"] = worker_hb
-                session_record["latest_activity"] = (
-                    f"Verified Engine B worker (PID {worker_pid}) active; executing {len(candidates)} queued XAUUSD evaluations."
+                launcher_pid = w_launch.get("launcher_pid")
+                session_record = (
+                    sess_store.patch_session_worker_metadata(
+                        sid,
+                        worker_pid=worker_pid,
+                        launcher_pid=launcher_pid,
+                        worker_heartbeat_utc=worker_hb,
+                        latest_activity_if_queued=(
+                            f"Verified Engine B worker (PID {worker_pid}) active; executing {len(candidates)} queued XAUUSD evaluations."
+                        ),
+                    )
+                    or sess_store.load_session(sid)
+                    or session_record
                 )
-                sess_store.save_session(session_record)
                 state["power_ai"]["managed_workers"]["engine_b_pid"] = worker_pid
 
-            # Sync control view immediately from authoritative session record
+            # Sync control view immediately from authoritative latest session record (never stale!)
             res.update(
                 {
                     "state": session_record["state"],
@@ -1218,28 +1395,28 @@ class LabControlManager:
                     "strategy_scope": session_record["strategy_scope"],
                     "permitted_evidence": session_record["permitted_evidence"],
                     "started_at_utc": now_iso,
-                    "paused_at_utc": None,
-                    "accumulated_paused_seconds": 0.0,
+                    "paused_at_utc": session_record.get("paused_at_utc"),
+                    "accumulated_paused_seconds": float(session_record.get("accumulated_paused_seconds") or 0.0),
                     "deadline_utc": session_record["deadline_utc"],
                     "current_stage": session_record["current_stage"],
-                    "current_strategy": None,
-                    "completed_evaluations": 0,
+                    "current_strategy": session_record.get("current_strategy"),
+                    "completed_evaluations": int(session_record.get("completed_evaluations") or 0),
                     "planned_evaluations": len(candidates),
-                    "completed_backtests": 0,
-                    "qualified_count": 0,
-                    "rejected_count": 0,
-                    "inconclusive_count": 0,
+                    "completed_backtests": int(session_record.get("completed_backtests") or 0),
+                    "qualified_count": int(session_record.get("qualified_count") or 0),
+                    "rejected_count": int(session_record.get("rejected_count") or 0),
+                    "inconclusive_count": int(session_record.get("inconclusive_count") or 0),
                     "worker_pid": worker_pid,
                     "worker_alive": bool(worker_pid and _pid_is_alive(worker_pid)),
                     "worker_heartbeat_utc": worker_hb,
                     "worker_error": None,
                     "spawned_worker": bool(spawn_worker),
                     "latest_activity": session_record["latest_activity"],
-                    "latest_discovery": None,
-                    "current_blocker": None,
-                    "report_available": False,
-                    "report_path": None,
-                    "outcome_summary": None,
+                    "latest_discovery": session_record.get("latest_discovery"),
+                    "current_blocker": session_record.get("current_blocker"),
+                    "report_available": bool(session_record.get("report_available")),
+                    "report_path": session_record.get("report_path"),
+                    "outcome_summary": session_record.get("outcome_summary"),
                     "scientific_thresholds_preserved": True,
                     "qualification_thresholds": dict(FROZEN_RC3_QUALIFICATION_THRESHOLDS),
                 }
@@ -1312,18 +1489,23 @@ class LabControlManager:
             sess["state"] = "RUNNING"
             sess["current_stage"] = "RESUMING"
             sess["latest_activity"] = "Resumed by operator; continuing queued XAUUSD evaluations."
+            sess_store.save_session(sess)
             if spawn_worker and bool(sess.get("spawned_worker")):
                 w_launch = self._ensure_engine_b_worker(session_id=str(sess["session_id"]), worker_spawn_fn=worker_spawn_fn)
                 if not w_launch["ok"]:
                     err_msg = str(w_launch.get("error") or "Engine B worker failed to restart on resume.")
-                    sess["state"] = "FAILED"
-                    sess["failure_reason"] = err_msg
-                    sess_store.save_session(sess)
+                    fresh_fail = sess_store.load_session(str(sess["session_id"])) or sess
+                    fresh_fail["state"] = "FAILED"
+                    fresh_fail["failure_reason"] = err_msg
+                    sess_store.save_session(fresh_fail)
                     state = self._reconcile_live_state(state, now_utc=now)
                     return {"ok": False, "code": "worker_startup_failed", "state": "FAILED", "message": err_msg}
-                sess["worker_pid"] = w_launch["pid"]
-                sess["worker_heartbeat_utc"] = w_launch["heartbeat_utc"]
-            sess_store.save_session(sess)
+                sess_store.patch_session_worker_metadata(
+                    str(sess["session_id"]),
+                    worker_pid=w_launch["pid"],
+                    launcher_pid=w_launch.get("launcher_pid"),
+                    worker_heartbeat_utc=w_launch["heartbeat_utc"],
+                )
             eb_store.resume("operator_research_resume")
             eb_store.set_state(EngineBWorkloadState.QUEUED, task_id=str(sess["session_id"]))
             state = self._reconcile_live_state(state, now_utc=now)

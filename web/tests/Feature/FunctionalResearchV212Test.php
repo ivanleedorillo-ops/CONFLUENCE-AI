@@ -125,7 +125,7 @@ PY;
         $statusRes = $this->withServerVariables(['REMOTE_ADDR' => '127.0.0.1'])
             ->getJson('/api/v18/status?fresh=1');
         $statusRes->assertOk()
-            ->assertJsonPath('version', '2.1.2')
+            ->assertJsonPath('version', '2.1.3')
             ->assertJsonPath('v21_trader_workspace.controls.ai_research.state', 'COMPLETED')
             ->assertJsonPath('v21_trader_workspace.controls.ai_research.report_available', true);
     }

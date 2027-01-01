@@ -687,9 +687,10 @@ export default function AiLaboratoryPage({
                     {reconciliation && (
                         <div className="cf-card p-4 space-y-3 text-xs">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                <h3 className="text-sm font-extrabold m-0">Reconciled Operation 06–08 &amp; Genesis III Evidence</h3>
+                                <h3 className="text-sm font-extrabold m-0">Reconciled Operation 05–08 &amp; Research Trial Accounting</h3>
                                 <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                    Cumulative trials: {reconciliation.cumulative_trial_denominator_binding} binding / {reconciliation.cumulative_trial_denominator_inclusive} inclusive
+                                    Live reconciled N_trials: {reconciliation.live_reconciled_n_trials ?? reconciliation.cumulative_trial_denominator_binding} unique configs
+                                    {reconciliation.live_reconciled_xauusd_n_trials !== undefined ? ` (XAUUSD: ${reconciliation.live_reconciled_xauusd_n_trials})` : ''}
                                 </span>
                             </div>
 

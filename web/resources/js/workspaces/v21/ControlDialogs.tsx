@@ -625,7 +625,7 @@ export function ResearchSessionReportModal({
                         </div>
 
                         {/* KPI Summary Grid */}
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 tabular-nums">
                             <div className="cf-card-soft p-3">
                                 <div style={{ color: 'var(--text-muted)' }}>Evaluations / Backtests</div>
                                 <div className="mt-0.5 text-base font-extrabold">
@@ -636,6 +636,12 @@ export function ResearchSessionReportModal({
                                 <div style={{ color: 'var(--text-muted)' }}>Qualification Outcome</div>
                                 <div className="mt-0.5 text-sm font-extrabold">
                                     {report.counts.qualified_candidates} Cand · {report.counts.rejected_candidates} Rej · {report.counts.inconclusive_candidates} Inc
+                                </div>
+                            </div>
+                            <div className="cf-card-soft p-3">
+                                <div style={{ color: 'var(--text-muted)' }}>Duplicates Prevented</div>
+                                <div className="mt-0.5 text-sm font-extrabold">
+                                    {report.duplicates_prevented?.count ?? report.counts.duplicates_prevented ?? 0} skipped
                                 </div>
                             </div>
                             <div className="cf-card-soft p-3">
@@ -651,6 +657,110 @@ export function ResearchSessionReportModal({
                                 </div>
                             </div>
                         </div>
+
+                        {/* V2.1.3 Adaptive Research: Previous Findings Utilized & Duplicates Prevented */}
+                        {report.previous_findings_utilized && (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div className="cf-card-soft p-3.5 space-y-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                            Previous Research Findings Utilized
+                                        </span>
+                                        <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                            {report.previous_findings_utilized.eligible_memory_records_analyzed} eligible records analyzed
+                                        </span>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                                        <StatusBadge label={`${report.previous_findings_utilized.promising_patterns_count ?? 0} promising`} tone="success" compact />
+                                        <StatusBadge label={`${report.previous_findings_utilized.drawdown_problems_count ?? 0} DD >5%`} tone="warning" compact />
+                                        <StatusBadge label={`${report.previous_findings_utilized.cost_sensitivity_issues_count ?? 0} cost issues`} tone="warning" compact />
+                                        <StatusBadge label={`${report.previous_findings_utilized.rejected_patterns_count ?? 0} rejected`} tone="error" compact />
+                                    </div>
+                                    {(report.previous_findings_utilized.avoided_patterns?.length ?? 0) > 0 && (
+                                        <div className="space-y-1 text-[11px]">
+                                            <div className="font-bold" style={{ color: 'var(--warning)' }}>Patterns avoided from memory:</div>
+                                            {report.previous_findings_utilized.avoided_patterns!.map((ap, i) => (
+                                                <div key={i} className="rounded border px-2 py-1" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                                    <span className="font-mono font-bold">{ap.strategy_name} ({ap.timeframe})</span>: {ap.reason}
+                                                    {ap.memory_entry_ids && ap.memory_entry_ids.length > 0 && (
+                                                        <span className="font-mono text-[10px] ml-1" style={{ color: 'var(--text-muted)' }}>
+                                                            [{ap.memory_entry_ids.join(', ')}]
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                    {(report.previous_findings_utilized.findings?.length ?? 0) > 0 ? (
+                                        <ul className="list-disc pl-4 space-y-1 m-0 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                            {report.previous_findings_utilized.findings!.slice(0, 6).map((f) => (
+                                                <li key={f.memory_entry_id}>
+                                                    <span className="font-mono font-bold">{f.memory_entry_id}</span> ({f.strategy_name} {f.timeframe} · {f.classification.replace(/_/g, ' ')}): {f.summary}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    ) : (
+                                        <p className="m-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                            No prior eligible XAUUSD memory records existed before this session; ran baseline diversification.
+                                        </p>
+                                    )}
+                                </div>
+
+                                <div className="cf-card-soft p-3.5 space-y-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                            Duplicate Configurations Prevented ({report.duplicates_prevented?.count ?? 0})
+                                        </span>
+                                        <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                            {report.counts.memory_guided_hypotheses ?? 0} memory-guided new hypotheses
+                                        </span>
+                                    </div>
+                                    {(report.duplicates_prevented?.prevented?.length ?? 0) > 0 ? (
+                                        <div className="space-y-1 max-h-40 overflow-y-auto text-[11px]">
+                                            {report.duplicates_prevented!.prevented.slice(0, 12).map((d, idx) => (
+                                                <div key={idx} className="rounded border px-2 py-1 flex items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                                    <span className="font-mono truncate">{d.strategy_name} ({d.timeframe}) · {d.blueprint_id}</span>
+                                                    <span className="text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>Skipped</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    ) : (
+                                        <p className="m-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                            All selected hypotheses were brand-new configurations with zero prior evaluations in this namespace.
+                                        </p>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        {/* V2.1.3 Newly Generated Hypotheses & Evidence Traceability */}
+                        {(report.newly_generated_hypotheses?.length ?? 0) > 0 && (
+                            <div className="cf-card-soft p-3.5 space-y-2">
+                                <div className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                    Newly Generated Hypotheses &amp; Rationale ({report.newly_generated_hypotheses!.length})
+                                </div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                                    {report.newly_generated_hypotheses!.map((h) => (
+                                        <div key={h.candidate_id} className="rounded border p-2.5 space-y-1" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                                <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                                    {h.strategy_name} <span className="font-mono text-[10px]">({h.timeframe})</span>
+                                                </span>
+                                                <StatusBadge
+                                                    label={h.hypothesis_origin.replace(/_/g, ' ')}
+                                                    tone={h.hypothesis_origin.startsWith('memory_guided') ? 'info' : 'neutral'}
+                                                    compact
+                                                />
+                                            </div>
+                                            <p className="m-0 leading-snug" style={{ color: 'var(--text-secondary)' }}>{h.rationale}</p>
+                                            <div className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                                Target: {h.target_weakness} · Parents: {h.parent_memory_ids.length > 0 ? h.parent_memory_ids.join(', ') : 'baseline_exploration'}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
 
                         {/* Datasets Verified */}
                         <div>
@@ -765,21 +875,51 @@ export function ResearchSessionReportModal({
                             )}
                         </div>
 
-                        {/* Findings & Next Research Direction */}
+                        {/* Lessons Learned, Findings & Next Research Direction */}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                            <div className="cf-card-soft p-3.5 space-y-1.5">
-                                <div className="font-bold" style={{ color: 'var(--text-primary)' }}>Evidence-Supported Findings</div>
-                                <ul className="list-disc pl-4 space-y-1 m-0" style={{ color: 'var(--text-secondary)' }}>
-                                    {report.evidence_supported_findings.map((f, i) => (
-                                        <li key={i}>{f}</li>
-                                    ))}
-                                </ul>
-                            </div>
                             <div className="cf-card-soft p-3.5 space-y-2">
-                                <div className="font-bold" style={{ color: 'var(--text-primary)' }}>Proposed Next Research Direction</div>
-                                <p className="m-0 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                                    {report.proposed_next_research_direction}
-                                </p>
+                                {(report.lessons_learned?.length ?? 0) > 0 && (
+                                    <div className="space-y-1">
+                                        <div className="font-bold" style={{ color: 'var(--text-primary)' }}>Lessons Learned</div>
+                                        <ul className="list-disc pl-4 space-y-1 m-0" style={{ color: 'var(--text-secondary)' }}>
+                                            {report.lessons_learned!.map((l, i) => (
+                                                <li key={i}>{l}</li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                )}
+                                <div className="space-y-1 pt-1">
+                                    <div className="font-bold" style={{ color: 'var(--text-primary)' }}>Evidence-Supported Findings</div>
+                                    <ul className="list-disc pl-4 space-y-1 m-0" style={{ color: 'var(--text-secondary)' }}>
+                                        {report.evidence_supported_findings.map((f, i) => (
+                                            <li key={i}>{f}</li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            </div>
+                            <div className="cf-card-soft p-3.5 space-y-2.5">
+                                <div className="space-y-1">
+                                    <div className="font-bold" style={{ color: 'var(--text-primary)' }}>Recommended Next Research Direction</div>
+                                    <p className="m-0 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                                        {report.proposed_next_research_direction}
+                                    </p>
+                                </div>
+                                {(report.multiple_testing.campaign_breakdown?.length ?? 0) > 0 && (
+                                    <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                                        <div className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                            Cumulative Trial Accounting (N_trials = {report.multiple_testing.cumulative_n_trials}
+                                            {report.multiple_testing.xauusd_n_trials !== undefined ? ` · XAUUSD: ${report.multiple_testing.xauusd_n_trials}` : ''})
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-1 font-mono text-[10px]">
+                                            {report.multiple_testing.campaign_breakdown!.map((cb) => (
+                                                <div key={cb.campaign} className="rounded border px-2 py-1 flex items-center justify-between gap-1" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}>
+                                                    <span className="truncate font-bold">{cb.campaign}</span>
+                                                    <span>{cb.unique_configurations}</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
                                 <div className="pt-2 border-t text-[11px]" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
                                     <strong>Production gate:</strong> {report.production_strategy_gate} · Auto-promotion: Disabled
                                 </div>

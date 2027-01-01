@@ -314,6 +314,10 @@ export interface V212ResearchCandidateReport {
     symbol: string;
     timeframe: string;
     strategy_name: string;
+    hypothesis_origin?: string;
+    target_weakness?: string;
+    parent_memory_ids?: string[];
+    rationale?: string;
     params: Record<string, unknown>;
     risk_config: Record<string, unknown>;
     dataset: {
@@ -429,8 +433,19 @@ export interface V212ResearchSessionReport {
     qualification_thresholds: Record<string, unknown>;
     multiple_testing: {
         cumulative_n_trials: number;
+        xauusd_n_trials?: number;
         cross_trial_sharpe_std: number | null;
         session_tested_candidates: number;
+        duplicate_evaluation_rows_collapsed?: number;
+        repeated_regression_checks_excluded?: number;
+        campaign_breakdown?: Array<{
+            campaign: string;
+            raw_evaluation_rows: number;
+            unique_configurations: number;
+            duplicate_rows_collapsed: number;
+            symbols: string[];
+        }>;
+        accounting_note?: string;
     };
     counts: {
         planned_evaluations: number;
@@ -441,10 +456,62 @@ export interface V212ResearchSessionReport {
         inconclusive_candidates: number;
         memory_admitted: number;
         memory_rejected: number;
+        duplicates_prevented?: number;
+        memory_guided_hypotheses?: number;
+    };
+    previous_findings_utilized?: {
+        eligible_memory_records_analyzed: number;
+        promising_patterns_count?: number;
+        drawdown_problems_count?: number;
+        cost_sensitivity_issues_count?: number;
+        statistical_weaknesses_count?: number;
+        rejected_patterns_count?: number;
+        memory_ids_referenced?: string[];
+        findings?: Array<{
+            memory_entry_id: string;
+            strategy_name: string;
+            timeframe: string;
+            classification: string;
+            val_net_usd?: number | null;
+            val_1_5x_net_usd?: number | null;
+            val_max_dd_pct?: number | null;
+            val_trades?: number | null;
+            failed_gates?: string[];
+            summary: string;
+        }>;
+        avoided_patterns?: Array<{
+            strategy_name: string;
+            timeframe: string;
+            reason: string;
+            memory_entry_ids?: string[];
+        }>;
+    };
+    newly_generated_hypotheses?: Array<{
+        candidate_id: string;
+        blueprint_id: string;
+        strategy_name: string;
+        timeframe: string;
+        hypothesis_origin: string;
+        target_weakness: string;
+        rationale: string;
+        parent_memory_ids: string[];
+        params: Record<string, unknown>;
+        risk_config: Record<string, unknown>;
+    }>;
+    duplicates_prevented?: {
+        count: number;
+        prevented: Array<{
+            blueprint_id: string;
+            strategy_name: string;
+            timeframe: string;
+            canonical_fingerprint: string;
+            reason: string;
+        }>;
     };
     production_strategy_gate: string;
     auto_promotion_permitted: boolean;
     candidates: V212ResearchCandidateReport[];
+    lessons_learned?: string[];
     evidence_supported_findings: string[];
     proposed_next_research_direction: string;
     memory_governance_outcomes: Array<{
@@ -455,6 +522,7 @@ export interface V212ResearchSessionReport {
         memory_entry_id?: string;
         category?: string;
         epistemic_label?: string;
+        parent_memory_ids?: string[];
         reasons?: string[];
     }>;
     generated_at_utc: string;
@@ -637,6 +705,16 @@ export interface V21TraderWorkspacePayload {
         non_destructive: boolean;
         cumulative_trial_denominator_binding: number;
         cumulative_trial_denominator_inclusive: number;
+        live_reconciled_n_trials?: number;
+        live_reconciled_xauusd_n_trials?: number;
+        live_duplicate_evaluation_rows_collapsed?: number;
+        live_campaign_breakdown?: Array<{
+            campaign: string;
+            raw_evaluation_rows: number;
+            unique_configurations: number;
+            duplicate_rows_collapsed: number;
+            symbols: string[];
+        }>;
         op08_t04_dual_finding: {
             trial_id: string;
             statistical_classification: string;

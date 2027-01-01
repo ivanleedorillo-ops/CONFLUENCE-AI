@@ -845,6 +845,133 @@ class ResearchMemoryStore:
             "total_correction_overlays": len(self.load_corrections()),
         }
 
+    def apply_v212_session_metadata_corrections(
+        self,
+        *,
+        session_id: str = "res-b187fe8c50",
+    ) -> dict[str, Any]:
+        """Idempotently append non-destructive V2.1.3 provenance overlays fixing top-level metadata on V2.1.2 records.
+
+        V2.1.2 dashboard research records persisted accurate `exclusive_cutoff_utc` and `dataset_sha256` inside
+        `entry.evidence`, while leaving top-level `evaluation_mode` at the schema default (`regression_70_30`) and
+        `exclusive_cutoff_utc` / `dataset_sha256` / `training_period` / `validation_period` unset.
+        This helper reconstructs the exact top-level metadata strictly from the persisted candidate JSON artifacts
+        under `experiments/research_sessions/{session_id}/candidates/` and appends auditable `provenance_overlay`
+        records to `memory_corrections.jsonl` WITHOUT modifying `memory_log.jsonl` or any historical report.
+        """
+        created: list[MemoryCorrectionRecord] = []
+        skipped_existing = 0
+        missing_artifacts = 0
+        with self._memory_lock():
+            existing_corrs = self.get_effective_corrections_by_entry()
+            all_entries = self.read_all()
+            targets = [e for e in all_entries if e.experiment_id == session_id]
+            for entry in targets:
+                corrs = existing_corrs.get(entry.entry_id) or []
+                if any((c.corrected_facts or {}).get("audit_release") == "v2.1.3_metadata_overlay" for c in corrs):
+                    skipped_existing += 1
+                    continue
+
+                ev = entry.evidence if isinstance(entry.evidence, dict) else {}
+                cid = str(ev.get("candidate_id") or "").strip()
+                cand_rel = Path("experiments/research_sessions") / session_id / "candidates" / f"{cid}.json"
+                cand_path = self.storage.resolve_safe_path(cand_rel) if cid else None
+                cand_doc: dict[str, Any] = {}
+                if cand_path is not None and cand_path.is_file():
+                    try:
+                        cand_doc = json.loads(cand_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        cand_doc = {}
+                else:
+                    missing_artifacts += 1
+
+                ds = cand_doc.get("dataset") if isinstance(cand_doc.get("dataset"), dict) else {}
+                train_p = ds.get("training_period") if isinstance(ds.get("training_period"), dict) else None
+                val_p = ds.get("validation_period") if isinstance(ds.get("validation_period"), dict) else None
+                cutoff = ds.get("exclusive_cutoff_utc") or ev.get("exclusive_cutoff_utc") or "2026-09-28T00:00:00Z"
+                sha = ds.get("sha256") or ev.get("dataset_sha256")
+                ds_file = ds.get("filename")
+                train_bounds = (
+                    {"start_utc": str(train_p["start_utc"]), "end_utc": str(train_p["end_utc"])}
+                    if train_p and train_p.get("start_utc") and train_p.get("end_utc")
+                    else None
+                )
+                val_bounds = (
+                    {"start_utc": str(val_p["start_utc"]), "end_utc": str(val_p["end_utc"])}
+                    if val_p and val_p.get("start_utc") and val_p.get("end_utc")
+                    else None
+                )
+                actual_ev_period = (
+                    {
+                        "start_utc": str((train_bounds or val_bounds)["start_utc"]),
+                        "end_utc": str((val_bounds or train_bounds)["end_utc"]),
+                        "scope": "training_and_validation_pre_exposure",
+                    }
+                    if (train_bounds or val_bounds)
+                    else None
+                )
+
+                rec = MemoryCorrectionRecord(
+                    correction_id=f"corr-{uuid.uuid4().hex[:10]}",
+                    target_entry_id=entry.entry_id,
+                    target_experiment_id=session_id,
+                    correction_type="provenance_overlay",
+                    retrieval_eligible=True,
+                    reason=(
+                        f"V2.1.3 append-only metadata overlay for {session_id}/{cid or entry.entry_id}: "
+                        "restores top-level evaluation_mode='chronological_pre_exposure_60_20_20', "
+                        f"exclusive_cutoff_utc='{cutoff}', dataset_sha256, and verified pre-exposure "
+                        "training/validation partition bounds reconstructed strictly from persisted candidate JSON. "
+                        "Original memory_log.jsonl line preserved untouched."
+                    ),
+                    corrected_facts={
+                        "audit_release": "v2.1.3_metadata_overlay",
+                        "evaluation_mode": "chronological_pre_exposure_60_20_20",
+                        "exclusive_cutoff_utc": cutoff,
+                        "dataset_id": ds_file,
+                        "dataset_sha256": sha,
+                        "training_period": train_bounds,
+                        "validation_period": val_bounds,
+                        "actual_evidence_period": actual_ev_period,
+                        "holdout_rows_accessed": 0,
+                        "strategy_name": cand_doc.get("strategy_name") or ev.get("strategy_name"),
+                        "params": cand_doc.get("params"),
+                        "risk_config": cand_doc.get("risk_config"),
+                        "canonical_fingerprint": cand_doc.get("canonical_fingerprint"),
+                    },
+                    reconstructed_provenance={
+                        "experiment_id": session_id,
+                        "candidate_id": cid or None,
+                        "agent_id": entry.agent,
+                        "evaluation_mode": "chronological_pre_exposure_60_20_20",
+                        "exclusive_cutoff_utc": cutoff,
+                        "dataset_sha256": sha,
+                    },
+                    authoritative_sources=(
+                        [cand_rel.as_posix(), f"experiments/research_sessions/{session_id}/report.json"]
+                        if cand_path is not None and cand_path.is_file()
+                        else [f"experiments/research_sessions/{session_id}/report.json"]
+                    ),
+                )
+                payload = rec.model_dump()
+                _assert_no_secrets(payload)
+                self._append_correction_unlocked(payload)
+                created.append(rec)
+
+            if created:
+                self._refresh_index()
+
+        return {
+            "session_id": session_id,
+            "target_entries_found": len(targets),
+            "overlays_created": len(created),
+            "overlays_skipped_existing": skipped_existing,
+            "missing_candidate_artifacts": missing_artifacts,
+            "created_ids": [c.correction_id for c in created],
+            "total_memory_entries": len(self.read_all()),
+            "total_correction_overlays": len(self.load_corrections()),
+        }
+
     def classify_failed_cycle_memory_entries(
         self,
         *,

@@ -26,7 +26,7 @@ class TraderFirstV21Test extends TestCase
             ->getJson('/api/v18/status');
 
         $response->assertOk()
-            ->assertJsonPath('version', '2.1.2')
+            ->assertJsonPath('version', '2.1.3')
             ->assertJsonPath('v21_trader_workspace.primary_instrument', 'XAUUSD')
             ->assertJsonPath('v21_trader_workspace.experiment_7_removed_from_active_roadmap', true)
             ->assertJsonPath('v21_trader_workspace.historical_eurusd_archives_preserved', true)

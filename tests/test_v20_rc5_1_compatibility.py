@@ -155,7 +155,7 @@ def test_rc5_1_verify_minimal_integration_with_fenced_and_raw_mock(tmp_path: Pat
 def test_rc5_1_dashboard_snapshot_projects_operation07a_and_genesis_honestly(tmp_path: Path) -> None:
     storage = ResearchStorage(tmp_path)
     snap = build_v18_laboratory_snapshot(storage, run_live_clock_query=False, probe_mt5_readonly=False)
-    assert snap["version"] == "2.1.2"
+    assert snap["version"] == "2.1.3"
     rc4 = snap["rc4_live_ai_activation"]
     assert rc4["operation_07a_status"]["present"] is False
     assert rc4["operation_07a_status"]["status"] == "NOT_STARTED"

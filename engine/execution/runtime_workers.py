@@ -705,6 +705,72 @@ def run_engine_b_process(
                             target_s = float(active_sess.get("target_duration_seconds") or 900.0)
                             remaining_s = max(0.0, target_s - elapsed_s)
 
+                            # V2.1.3 Crash/Restart Recovery & Idempotency Guard:
+                            # 1) Reconcile any candidate whose persisted `candidates/{cid}.json` ALREADY exists on disk
+                            #    (so startup/restart/recovery NEVER re-runs backtests or duplicates trial_registry rows!).
+                            # 2) Recover any candidate left in `status == "running"` by a previously crashed worker PID.
+                            reconciled_any = False
+                            for sc in active_sess.get("candidates") or []:
+                                sc_cid = str(sc.get("candidate_id") or "")
+                                if not sc_cid:
+                                    continue
+                                cand_rel_chk = session_store.candidate_file_rel(sid, sc_cid)
+                                if sc.get("status") in ("queued", "running"):
+                                    existing_cand = storage.read_json_safe(cand_rel_chk)
+                                    if existing_cand["ok"] and isinstance(existing_cand["data"], dict):
+                                        cr_prev = existing_cand["data"]
+                                        sc["status"] = "completed"
+                                        sc["result_path"] = cand_rel_chk.as_posix()
+                                        sc["qualification_status"] = (cr_prev.get("qualification") or {}).get("status")
+                                        sc["validation_net_usd"] = (cr_prev.get("validation_metrics") or {}).get("net_profit_usd")
+                                        sc["validation_trades"] = (cr_prev.get("validation_metrics") or {}).get("trade_count")
+                                        sc["backtests_executed"] = int(cr_prev.get("backtests_executed") or 4)
+                                        reconciled_any = True
+                                        if sc.get("job_id"):
+                                            def _mark_recovered_done(j: QueuedResearchJob) -> None:
+                                                if j.status in ("queued", "validating", "running"):
+                                                    if j.status == "queued":
+                                                        assert_valid_job_transition(j.status, "validating")
+                                                        j.status = "validating"
+                                                    if j.status == "validating":
+                                                        assert_valid_job_transition(j.status, "running")
+                                                        j.status = "running"
+                                                    assert_valid_job_transition(j.status, "completed")
+                                                    j.status = "completed"
+                                                    j.result_persisted = True
+                                                    j.finished_at_utc = datetime.now(timezone.utc).isoformat()
+                                            try:
+                                                worker.mutate_job_atomic(str(sc["job_id"]), _mark_recovered_done)
+                                            except Exception:
+                                                pass
+                                    elif sc.get("status") == "running" and active_sess.get("worker_pid") != os.getpid():
+                                        # Previous worker crashed mid-candidate before persisting result -> reset to queued once
+                                        sc["status"] = "queued"
+                                        reconciled_any = True
+
+                            if reconciled_any:
+                                done_list = [
+                                    sc for sc in (active_sess.get("candidates") or []) if sc.get("status") == "completed"
+                                ]
+                                active_sess["completed_evaluations"] = len(done_list)
+                                active_sess["completed_backtests"] = sum(
+                                    int(sc.get("backtests_executed") or 4) for sc in done_list
+                                )
+                                active_sess["qualified_count"] = sum(
+                                    1 for sc in done_list if sc.get("qualification_status") == "VALIDATION_CANDIDATE"
+                                )
+                                active_sess["inconclusive_count"] = sum(
+                                    1 for sc in done_list if sc.get("qualification_status") == "INCONCLUSIVE"
+                                )
+                                active_sess["rejected_count"] = sum(
+                                    1
+                                    for sc in done_list
+                                    if sc.get("qualification_status") not in ("VALIDATION_CANDIDATE", "INCONCLUSIVE")
+                                )
+                                active_sess["worker_pid"] = os.getpid()
+                                active_sess["worker_heartbeat_utc"] = now_iso
+                                session_store.save_session(active_sess)
+
                             queued_cands = [
                                 c for c in (active_sess.get("candidates") or []) if c.get("status") == "queued"
                             ]
@@ -867,12 +933,13 @@ def run_engine_b_process(
                                             sc["qualification_status"] = cand_result["qualification"]["status"]
                                             sc["validation_net_usd"] = cand_result["validation_metrics"]["net_profit_usd"]
                                             sc["validation_trades"] = cand_result["validation_metrics"]["trade_count"]
+                                            sc["backtests_executed"] = int(cand_result.get("backtests_executed") or 4)
                                     completed_list = [
                                         sc for sc in (fresh_sess.get("candidates") or []) if sc.get("status") == "completed"
                                     ]
                                     fresh_sess["completed_evaluations"] = len(completed_list)
-                                    fresh_sess["completed_backtests"] = int(fresh_sess.get("completed_backtests") or 0) + int(
-                                        cand_result.get("backtests_executed") or 4
+                                    fresh_sess["completed_backtests"] = sum(
+                                        int(sc.get("backtests_executed") or 4) for sc in completed_list
                                     )
                                     fresh_sess["qualified_count"] = sum(
                                         1 for sc in completed_list if sc.get("qualification_status") == "VALIDATION_CANDIDATE"

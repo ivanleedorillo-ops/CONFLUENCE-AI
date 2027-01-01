@@ -470,6 +470,67 @@ class TrialRegistryStore:
                 handle.flush()
         return ev
 
+    def record_evaluation_idempotent(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        evaluation_protocol: str,
+        exclusive_cutoff_utc: str | None = None,
+        strategy_spec_id: str | None = None,
+        canonical_experiment_fingerprint: str | None = None,
+        experiment_id: str | None = None,
+        dataset_sha256: str | None = None,
+        touches_validation: bool = False,
+        touches_protected_holdout: bool = False,
+        notes: str | None = None,
+    ) -> tuple[TrialRegistryEvent, bool]:
+        """Atomically record an `actual_strategy_evaluation` once per `(experiment_id, fingerprint/spec)`.
+
+        Returns `(event, created)` where `created=False` when an identical evaluation for the same
+        `experiment_id` already exists (preventing duplicate rows during crash/restart recovery).
+        """
+        if touches_protected_holdout:
+            raise PermissionError("Refusing parameter-tuning trial event claiming protected holdout access.")
+        with self._lock():
+            existing: list[TrialRegistryEvent] = []
+            if self.registry_path.is_file():
+                with self.registry_path.open("r", encoding="utf-8") as handle:
+                    for line in handle:
+                        s = line.strip()
+                        if s:
+                            existing.append(TrialRegistryEvent(**json.loads(s)))
+            for prev in existing:
+                if prev.event_type != "actual_strategy_evaluation":
+                    continue
+                if experiment_id and prev.experiment_id == experiment_id:
+                    same_fp = bool(
+                        canonical_experiment_fingerprint
+                        and prev.canonical_experiment_fingerprint == canonical_experiment_fingerprint
+                    )
+                    same_spec = bool(strategy_spec_id and prev.strategy_spec_id == strategy_spec_id)
+                    if same_fp or same_spec:
+                        return prev, False
+            ev = TrialRegistryEvent(
+                event_type="actual_strategy_evaluation",
+                symbol=symbol.upper(),
+                timeframe=timeframe.upper(),
+                evaluation_protocol=evaluation_protocol,
+                exclusive_cutoff_utc=exclusive_cutoff_utc,
+                strategy_spec_id=strategy_spec_id,
+                canonical_experiment_fingerprint=canonical_experiment_fingerprint,
+                experiment_id=experiment_id,
+                dataset_sha256=dataset_sha256,
+                touches_validation=bool(touches_validation),
+                touches_protected_holdout=False,
+                notes=notes[:300] if notes else None,
+            )
+            self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.registry_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(ev.model_dump(), sort_keys=True, default=str) + "\n")
+                handle.flush()
+            return ev, True
+
     def read_all(self) -> list[TrialRegistryEvent]:
         with self._lock():
             if not self.registry_path.is_file():
@@ -481,6 +542,26 @@ class TrialRegistryStore:
                     if s:
                         out.append(TrialRegistryEvent(**json.loads(s)))
             return out
+
+    @staticmethod
+    def _classify_campaign(experiment_id: str | None) -> str:
+        eid = (experiment_id or "").strip()
+        low = eid.lower()
+        if not eid:
+            return "unattributed"
+        if low.startswith("v161-"):
+            return "V1.6.1"
+        if low.startswith("b605e38b"):
+            return "V1.7.2"
+        if low.startswith("operation05"):
+            return "Operation 05"
+        if low.startswith("operation06"):
+            return "Operation 06"
+        if low.startswith("operation07"):
+            return "Operation 07"
+        if low.startswith("operation08"):
+            return "Operation 08"
+        return eid
 
     def summarize_counts(
         self,
@@ -497,13 +578,92 @@ class TrialRegistryStore:
         if evaluation_protocol:
             events = [e for e in events if e.evaluation_protocol == evaluation_protocol]
 
+        eval_events = [e for e in events if e.event_type == "actual_strategy_evaluation"]
+
+        # Deduplicate unique evaluated strategy configurations across BOTH `strategy_spec_id`
+        # AND non-empty `canonical_experiment_fingerprint` (union-find prevents double-counting
+        # identical configs whether from PID-race duplicates, cost-stress reruns, or renamed specs).
+        parent: dict[str, str] = {}
+
+        def _find(x: str) -> str:
+            while parent.get(x, x) != x:
+                parent[x] = parent.get(parent[x], parent[x])
+                x = parent[x]
+            return x
+
+        def _union(a: str, b: str) -> None:
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        event_keys: list[tuple[TrialRegistryEvent, str]] = []
+        for idx, ev in enumerate(eval_events):
+            spec_k = f"spec:{ev.strategy_spec_id}" if ev.strategy_spec_id else None
+            fp_k = f"fp:{ev.canonical_experiment_fingerprint}" if ev.canonical_experiment_fingerprint else None
+            if spec_k and fp_k:
+                parent.setdefault(spec_k, spec_k)
+                parent.setdefault(fp_k, fp_k)
+                _union(spec_k, fp_k)
+                anchor = spec_k
+            elif spec_k:
+                parent.setdefault(spec_k, spec_k)
+                anchor = spec_k
+            elif fp_k:
+                parent.setdefault(fp_k, fp_k)
+                anchor = fp_k
+            else:
+                anchor = f"row:{idx}"
+                parent.setdefault(anchor, anchor)
+            event_keys.append((ev, anchor))
+
+        unique_roots: set[str] = set()
+        campaign_breakdown: dict[str, dict[str, Any]] = {}
+        seen_global_roots: set[str] = set()
+        for ev, anchor in event_keys:
+            root = _find(anchor)
+            unique_roots.add(root)
+            camp = self._classify_campaign(ev.experiment_id)
+            bucket = campaign_breakdown.setdefault(
+                camp,
+                {
+                    "campaign": camp,
+                    "raw_evaluation_rows": 0,
+                    "unique_configurations": 0,
+                    "duplicate_rows_collapsed": 0,
+                    "symbols": set(),
+                    "_roots": set(),
+                },
+            )
+            bucket["raw_evaluation_rows"] += 1
+            bucket["symbols"].add(ev.symbol)
+            if root not in seen_global_roots:
+                seen_global_roots.add(root)
+                bucket["_roots"].add(root)
+                bucket["unique_configurations"] += 1
+            else:
+                bucket["duplicate_rows_collapsed"] += 1
+
+        campaign_list: list[dict[str, Any]] = []
+        for camp, b in campaign_breakdown.items():
+            campaign_list.append(
+                {
+                    "campaign": camp,
+                    "raw_evaluation_rows": b["raw_evaluation_rows"],
+                    "unique_configurations": b["unique_configurations"],
+                    "duplicate_rows_collapsed": b["duplicate_rows_collapsed"],
+                    "symbols": sorted(b["symbols"]),
+                }
+            )
+
+        unique_config_count = len(unique_roots)
+        duplicate_eval_rows = max(0, len(eval_events) - unique_config_count)
+
         counts = {
             "proposed_candidates": sum(1 for e in events if e.event_type == "proposed_candidate"),
             "attempted_experiments": sum(1 for e in events if e.event_type == "attempted_experiment"),
-            "actual_strategy_evaluations": sum(1 for e in events if e.event_type == "actual_strategy_evaluation"),
-            "unique_parameter_configurations": len(
-                {e.strategy_spec_id for e in events if e.event_type == "actual_strategy_evaluation" and e.strategy_spec_id}
-            ),
+            "actual_strategy_evaluations": len(eval_events),
+            "unique_parameter_configurations": unique_config_count,
+            "duplicate_evaluation_rows_collapsed": duplicate_eval_rows,
             "repeated_regression_checks": sum(1 for e in events if e.event_type == "repeated_regression_check"),
             "validation_queries": sum(
                 1 for e in events if e.event_type == "validation_query" or (e.event_type == "actual_strategy_evaluation" and e.touches_validation)
@@ -514,9 +674,279 @@ class TrialRegistryStore:
         return {
             "scope": {"symbol": symbol, "timeframe": timeframe, "evaluation_protocol": evaluation_protocol},
             "counts": counts,
-            "statistical_n_trials": counts["unique_parameter_configurations"],
+            "statistical_n_trials": unique_config_count,
+            "campaign_breakdown": campaign_list,
             "inflation_guard_note": (
-                "Infrastructure failures without deterministic strategy evaluation and repeated regression checks "
-                "are tracked separately and do NOT inflate statistical N_trials."
+                "Computed dynamically from deduplicated unique strategy configurations across all persisted "
+                "actual_strategy_evaluation records. Duplicate retries, cost-stress reruns, exact diagnostic "
+                "reproductions, metadata events, and infrastructure failures NEVER inflate statistical N_trials."
             ),
         }
+
+
+def reconcile_historical_campaigns_into_trial_registry(
+    storage: ResearchStorage,
+    *,
+    archives_root: Path | None = None,
+) -> dict[str, Any]:
+    """Idempotently reconcile persisted historical Operation 05–08 campaign trials into `trial_registry.jsonl`.
+
+    NON-NEGOTIABLE SCIENTIFIC INTEGRITY INVARIANTS:
+      - Reads ONLY actual persisted campaign archives (NEVER fabricates or hardcodes a target N_trials).
+      - Append-only: NEVER edits or removes existing lines in `trial_registry.jsonl` or historical archives.
+      - Strict anti-double-counting:
+          * Operation 05: primary V173 arms (`arm_fingerprint` deduplicated).
+          * Operation 06: `1.0x_baseline` primary arms ONLY (9 cost-stress reruns excluded from N_trials).
+          * Operation 07: primary trials with `stress is None` ONLY (3 cost-stress reruns excluded from N_trials).
+          * Operation 08: NEW trials (`trial_kind != DIAGNOSTIC_EXACT_REPRODUCTION`) as evaluations;
+            exact diagnostic reproductions (`OP08-T01`, `OP08-T03`) recorded separately as `repeated_regression_check`.
+      - Completely idempotent: repeated invocations append zero duplicate events.
+    """
+    store = TrialRegistryStore(storage)
+    before_summary = store.summarize_counts()
+    arch_root = Path(archives_root) if archives_root is not None else (storage.root / "archives")
+    if not arch_root.is_dir():
+        return {
+            "ok": True,
+            "archives_root_found": False,
+            "appended_evaluations": 0,
+            "appended_regression_checks": 0,
+            "skipped_already_present": 0,
+            "excluded_cost_stress_reruns": 0,
+            "before_n_trials": before_summary["statistical_n_trials"],
+            "after_n_trials": before_summary["statistical_n_trials"],
+            "campaigns_processed": [],
+            "after_summary": before_summary,
+        }
+
+    existing_events = store.read_all()
+    existing_eval_specs = {
+        e.strategy_spec_id for e in existing_events if e.event_type == "actual_strategy_evaluation" and e.strategy_spec_id
+    }
+    existing_eval_fps = {
+        e.canonical_experiment_fingerprint
+        for e in existing_events
+        if e.event_type == "actual_strategy_evaluation" and e.canonical_experiment_fingerprint
+    }
+    existing_repro_keys = {
+        (e.experiment_id, e.strategy_spec_id)
+        for e in existing_events
+        if e.event_type == "repeated_regression_check"
+    }
+
+    appended_evals = 0
+    appended_repros = 0
+    skipped_existing = 0
+    excluded_stress = 0
+    campaigns_processed: list[dict[str, Any]] = []
+
+    def _maybe_append_eval(
+        *,
+        campaign: str,
+        experiment_id: str,
+        spec_id: str,
+        fingerprint: str | None,
+        symbol: str,
+        timeframe: str,
+        dataset_sha256: str | None,
+        notes: str,
+    ) -> bool:
+        nonlocal appended_evals, skipped_existing
+        if spec_id in existing_eval_specs or (fingerprint and fingerprint in existing_eval_fps):
+            skipped_existing += 1
+            return False
+        store.record_event(
+            event_type="actual_strategy_evaluation",
+            symbol=symbol,
+            timeframe=timeframe,
+            evaluation_protocol="chronological_pre_exposure_60_20_20",
+            exclusive_cutoff_utc="2026-09-28T00:00:00Z",
+            strategy_spec_id=spec_id,
+            canonical_experiment_fingerprint=fingerprint,
+            experiment_id=experiment_id,
+            dataset_sha256=dataset_sha256,
+            touches_validation=True,
+            touches_protected_holdout=False,
+            notes=f"historical_campaign_reconciliation:{campaign} | {notes}",
+        )
+        existing_eval_specs.add(spec_id)
+        if fingerprint:
+            existing_eval_fps.add(fingerprint)
+        appended_evals += 1
+        return True
+
+    # 1. Operation 05 — V173 21-arm historical validation
+    for inv_path in sorted(arch_root.glob("operation05_*/operation05_manifest_inventory.json")):
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        arms = inv.get("arms") or []
+        c_added = 0
+        for arm in arms:
+            spec_id = str(arm.get("experiment_id") or "").strip()
+            fp = str(arm.get("arm_fingerprint") or "").strip() or None
+            sym = str(arm.get("instrument") or "XAUUSD").upper()
+            tf = str(arm.get("timeframe") or "M15").upper()
+            if not spec_id:
+                continue
+            if _maybe_append_eval(
+                campaign="Operation 05",
+                experiment_id=str(inv.get("operation_id") or "operation05_historical_validation"),
+                spec_id=spec_id,
+                fingerprint=fp,
+                symbol=sym,
+                timeframe=tf,
+                dataset_sha256=arm.get("dataset_sha256"),
+                notes=f"OP05 arm {arm.get('arm_name', spec_id)}",
+            ):
+                c_added += 1
+        campaigns_processed.append({"campaign": "Operation 05", "source": inv_path.name, "primary_arms_found": len(arms), "added": c_added})
+
+    # 2. Operation 06 — Diversified AI Research (1.0x_baseline primary arms ONLY; exclude cost-stress reruns)
+    for op6_path in sorted(arch_root.glob("operation06_*/operation06_trial_registry.jsonl")):
+        rows = [json.loads(line) for line in op6_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        c_primary = 0
+        c_added = 0
+        c_stress = 0
+        for row in rows:
+            if row.get("cost_scenario") != "1.0x_baseline":
+                excluded_stress += 1
+                c_stress += 1
+                continue
+            c_primary += 1
+            spec_id = str(row.get("trial_id") or "").strip()
+            fp = str(row.get("strategy_config_hash") or "").strip() or None
+            sym = str(row.get("instrument") or "XAUUSD").upper()
+            tf = str(row.get("timeframe") or "H1").upper()
+            if not spec_id:
+                continue
+            if _maybe_append_eval(
+                campaign="Operation 06",
+                experiment_id=op6_path.parent.name,
+                spec_id=spec_id,
+                fingerprint=fp,
+                symbol=sym,
+                timeframe=tf,
+                dataset_sha256=row.get("dataset_sha256"),
+                notes=f"OP06 {row.get('strategy_name', '')} ({row.get('family', '')})",
+            ):
+                c_added += 1
+        campaigns_processed.append(
+            {
+                "campaign": "Operation 06",
+                "source": op6_path.name,
+                "primary_arms_found": c_primary,
+                "cost_stress_reruns_excluded": c_stress,
+                "added": c_added,
+            }
+        )
+
+    # 3. Operation 07 — Targeted Research (primary trials with stress=None ONLY; exclude CS01..CS03)
+    for op7_path in sorted(arch_root.glob("operation07_live_ai_targeted_research_*/operation07_trial_registry.jsonl")):
+        rows = [json.loads(line) for line in op7_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        c_primary = 0
+        c_added = 0
+        c_stress = 0
+        for row in rows:
+            if row.get("stress") is not None:
+                excluded_stress += 1
+                c_stress += 1
+                continue
+            c_primary += 1
+            spec_id = str(row.get("trial_id") or "").strip()
+            fp = str(row.get("config_sha256") or "").strip() or None
+            sym = str(row.get("instrument") or "XAUUSD").upper()
+            tf = str(row.get("timeframe") or "H1").upper()
+            if not spec_id:
+                continue
+            if _maybe_append_eval(
+                campaign="Operation 07",
+                experiment_id=op7_path.parent.name,
+                spec_id=spec_id,
+                fingerprint=fp,
+                symbol=sym,
+                timeframe=tf,
+                dataset_sha256=None,
+                notes=f"OP07 {row.get('strategy', '')} ({row.get('hypothesis', '')})",
+            ):
+                c_added += 1
+        campaigns_processed.append(
+            {
+                "campaign": "Operation 07",
+                "source": op7_path.name,
+                "primary_arms_found": c_primary,
+                "cost_stress_reruns_excluded": c_stress,
+                "added": c_added,
+            }
+        )
+
+    # 4. Operation 08 (Genesis III) — NEW trials as evaluations; exact diagnostic reproductions as repeated_regression_check
+    for op8_path in sorted(arch_root.glob("genesis_iii_*/operation08_trial_registry.json")):
+        doc = json.loads(op8_path.read_text(encoding="utf-8"))
+        trials = doc.get("trials") or []
+        c_new = 0
+        c_added = 0
+        c_repro = 0
+        for row in trials:
+            spec_id = str(row.get("trial_id") or "").strip()
+            fp = str(row.get("full_config_fingerprint") or "").strip() or None
+            sym = str(row.get("instrument") or "XAUUSD").upper()
+            tf = str(row.get("timeframe") or "H1").upper()
+            exp_id = "operation08_genesis_iii_deterministic"
+            if not spec_id:
+                continue
+            if row.get("trial_kind") == "DIAGNOSTIC_EXACT_REPRODUCTION":
+                c_repro += 1
+                if (exp_id, spec_id) not in existing_repro_keys:
+                    store.record_event(
+                        event_type="repeated_regression_check",
+                        symbol=sym,
+                        timeframe=tf,
+                        evaluation_protocol="chronological_pre_exposure_60_20_20",
+                        exclusive_cutoff_utc="2026-09-28T00:00:00Z",
+                        strategy_spec_id=spec_id,
+                        canonical_experiment_fingerprint=fp,
+                        experiment_id=exp_id,
+                        dataset_sha256=row.get("dataset_sha256"),
+                        touches_validation=True,
+                        touches_protected_holdout=False,
+                        notes=f"historical_campaign_reconciliation:Operation 08 exact diagnostic reproduction (excluded from N_trials)",
+                    )
+                    existing_repro_keys.add((exp_id, spec_id))
+                    appended_repros += 1
+                else:
+                    skipped_existing += 1
+                continue
+            c_new += 1
+            if _maybe_append_eval(
+                campaign="Operation 08",
+                experiment_id=exp_id,
+                spec_id=spec_id,
+                fingerprint=fp,
+                symbol=sym,
+                timeframe=tf,
+                dataset_sha256=row.get("dataset_sha256"),
+                notes=f"OP08 {row.get('strategy_name', '')} ({row.get('trial_kind', '')})",
+            ):
+                c_added += 1
+        campaigns_processed.append(
+            {
+                "campaign": "Operation 08",
+                "source": op8_path.name,
+                "new_primary_trials_found": c_new,
+                "exact_reproductions_excluded_from_n_trials": c_repro,
+                "added": c_added,
+            }
+        )
+
+    after_summary = store.summarize_counts()
+    return {
+        "ok": True,
+        "archives_root_found": True,
+        "appended_evaluations": appended_evals,
+        "appended_regression_checks": appended_repros,
+        "skipped_already_present": skipped_existing,
+        "excluded_cost_stress_reruns": excluded_stress,
+        "before_n_trials": before_summary["statistical_n_trials"],
+        "after_n_trials": after_summary["statistical_n_trials"],
+        "campaigns_processed": campaigns_processed,
+        "after_summary": after_summary,
+    }

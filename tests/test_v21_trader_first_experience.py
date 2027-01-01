@@ -492,7 +492,7 @@ def test_v21_small_demo_balances_never_round_volume_upward():
 def test_v21_status_snapshot_six_experiments_and_genesis_iii_reconciliation(tmp_path: Path):
     storage = ResearchStorage(tmp_path / "snap_lab")
     snap = build_v18_laboratory_snapshot(storage, probe_mt5_readonly=False)
-    assert snap["version"] == "2.1.2"
+    assert snap["version"] == "2.1.3"
 
     v21 = snap["v21_trader_workspace"]
     assert v21["primary_instrument"] == "XAUUSD"

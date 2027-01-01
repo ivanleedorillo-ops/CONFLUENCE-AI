@@ -1153,11 +1153,24 @@ def build_v18_laboratory_snapshot(
         },
     ]
 
-    # Section 24 — Non-destructive Genesis III Evidence Reconciliations (10 exact items)
+    # Live reconciled cumulative multiple-testing accounting (computed dynamically, never hardcoded!)
+    from agents.multiple_testing import TrialRegistryStore
+
+    live_trial_store = TrialRegistryStore(storage)
+    live_trial_summary = live_trial_store.summarize_counts()
+    live_xau_trial_summary = live_trial_store.summarize_counts(symbol="XAUUSD")
+
+    # Section 24 — Non-destructive Genesis III Evidence Reconciliations (10 exact items + V2.1.3 dynamic trial summary)
     genesis_iii_reconciliation = {
         "non_destructive": True,
         "cumulative_trial_denominator_binding": 146,
         "cumulative_trial_denominator_inclusive": 148,
+        "live_reconciled_n_trials": int(live_trial_summary.get("statistical_n_trials") or 0),
+        "live_reconciled_xauusd_n_trials": int(live_xau_trial_summary.get("statistical_n_trials") or 0),
+        "live_duplicate_evaluation_rows_collapsed": int(
+            (live_trial_summary.get("counts") or {}).get("duplicate_evaluation_rows_collapsed") or 0
+        ),
+        "live_campaign_breakdown": live_trial_summary.get("campaign_breakdown") or [],
         "op08_t04_dual_finding": {
             "trial_id": "OP08-T04",
             "statistical_classification": "INCONCLUSIVE_STATISTICAL_POWER",
@@ -1203,7 +1216,7 @@ def build_v18_laboratory_snapshot(
     }
 
     return {
-        "version": "2.1.2",
+        "version": "2.1.3",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "operating_mode": op_mode.value,
         "status_badge": badge.value,
