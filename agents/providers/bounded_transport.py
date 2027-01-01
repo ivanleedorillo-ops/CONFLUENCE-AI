@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,6 +30,99 @@ from typing import Any, Callable
 import httpx
 
 from agents.response_normalizer import normalize_json_response
+
+MAX_PROVIDER_ERROR_MESSAGE_CHARS = 240
+_MAX_PROVIDER_ERROR_TOKEN_CHARS = 80
+_SSE_SECRET_RE = re.compile(
+    r"(nvapi-[A-Za-z0-9_\-]{6,}"
+    r"|sk-[A-Za-z0-9_\-]{8,}"
+    r"|ghp_[A-Za-z0-9_\-]{8,}"
+    r"|Bearer\s+[A-Za-z0-9._\-]{6,}"
+    r"|Authorization\s*:\s*[^\s,;\"']{4,}"
+    r"|api[_\-]?key\s*[=:]\s*[^\s,;\"']{4,}"
+    r"|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----)",
+    re.IGNORECASE,
+)
+_SSE_PATH_RE = re.compile(
+    r"([A-Za-z]:\\[^\s\"',;}\]]+|/(?:home|Users|etc|var|opt|root|mnt|tmp)/[^\s\"',;}\]]+)"
+)
+_SSE_ACCOUNT_RE = re.compile(
+    r"((?:account[_\-]?(?:id|num(?:ber)?|login)?|login|terminal[_\-]?id|broker[_\-]?account)\s*[=:]\s*[A-Za-z0-9._\-]{3,}"
+    r"|MetaQuotes-[A-Za-z0-9_\-]+"
+    r"|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
+)
+_SSE_PROMPT_ECHO_RE = re.compile(
+    r"(\"(?:messages|prompt|system_prompt|user_prompt)\"\s*:\s*[\[\{\"'][^}\]]{0,400})",
+    re.IGNORECASE,
+)
+
+
+def _redact_sse_error_text(raw: Any, *, max_chars: int = MAX_PROVIDER_ERROR_MESSAGE_CHARS) -> str:
+    text = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
+    text = _SSE_SECRET_RE.sub("[REDACTED_SECRET]", text)
+    text = _SSE_PATH_RE.sub("[REDACTED_PATH]", text)
+    text = _SSE_ACCOUNT_RE.sub("[REDACTED_ACCOUNT]", text)
+    text = _SSE_PROMPT_ECHO_RE.sub("[REDACTED_REQUEST_CONTENT]", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    if len(text) > max_chars:
+        return text[: max(1, max_chars - 3)].rstrip() + "..."
+    return text
+
+
+def sanitize_sse_provider_error(raw_error: Any, *, source: str = "sse_data_error") -> dict[str, Any]:
+    """Extract ONLY allowlisted, redacted, <=240-char diagnostic fields from an SSE provider error."""
+    out: dict[str, Any] = {"source": source, "malformed": False}
+    if raw_error is None:
+        out["malformed"] = True
+        out["message"] = "Provider emitted SSE error event without error details."
+        return out
+
+    if isinstance(raw_error, dict):
+        # Unwrap one nested {"error": {...}} layer if present (e.g. event: error\ndata: {"error": {...}})
+        inner = raw_error.get("error")
+        target = inner if isinstance(inner, dict) else raw_error
+
+        for key in ("code", "status"):
+            val = target.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                out[key] = val
+            elif isinstance(val, str) and val.strip():
+                out[key] = _redact_sse_error_text(val, max_chars=_MAX_PROVIDER_ERROR_TOKEN_CHARS)
+        for key in ("type", "param"):
+            val = target.get(key)
+            if isinstance(val, str) and val.strip():
+                out[key] = _redact_sse_error_text(val, max_chars=_MAX_PROVIDER_ERROR_TOKEN_CHARS)
+
+        msg_val = None
+        for mkey in ("message", "detail", "title"):
+            cand = target.get(mkey)
+            if isinstance(cand, str) and cand.strip():
+                msg_val = cand
+                break
+        if msg_val is None and isinstance(inner, str) and inner.strip():
+            msg_val = inner
+        if msg_val is not None:
+            out["message"] = _redact_sse_error_text(msg_val, max_chars=MAX_PROVIDER_ERROR_MESSAGE_CHARS)
+        elif not any(k in out for k in ("code", "type", "status")):
+            out["malformed"] = True
+            out["message"] = "Provider emitted malformed SSE error object without allowlisted fields."
+        else:
+            out["message"] = "Provider emitted SSE error event without message text."
+        return out
+
+    if isinstance(raw_error, str) and raw_error.strip():
+        out["message"] = _redact_sse_error_text(raw_error, max_chars=MAX_PROVIDER_ERROR_MESSAGE_CHARS)
+        return out
+
+    if isinstance(raw_error, int) and not isinstance(raw_error, bool):
+        out["code"] = raw_error
+        out["message"] = f"Provider emitted numeric SSE error code ({raw_error})."
+        return out
+
+    out["malformed"] = True
+    out["message"] = f"Provider emitted malformed SSE error payload ({type(raw_error).__name__})."
+    return out
 
 
 @dataclass(frozen=True)
@@ -189,6 +283,7 @@ class BoundedResponse:
             last_content_event_ms=None,
             terminal_finish_reason=None,
             usage_metadata=None,
+            provider_error_event=None,
             sse_events_received=0,
             keepalive_events_received=0,
             empty_delta_events_received=0,
@@ -209,6 +304,7 @@ class BoundedResponse:
         self.usage: dict[str, Any] | None = None
         self.model: str | None = None
         self._last_sse_event_type: str | None = None
+        self._pending_error_event: bool = False
 
     def check(self) -> float:
         if self.cancel and self.cancel.is_set():
@@ -283,6 +379,12 @@ class BoundedResponse:
 
     def _line(self, line: bytes) -> None:
         if not line:
+            if self._pending_error_event:
+                self._pending_error_event = False
+                self.trace["provider_error_event"] = sanitize_sse_provider_error(
+                    None, source="sse_event_error_empty"
+                )
+                raise Incomplete("provider_error_event")
             self._last_sse_event_type = None
             return
         if line.startswith(b":"):
@@ -293,15 +395,36 @@ class BoundedResponse:
                 ev_type = line[6:].strip().decode("utf-8", errors="replace").lower()
                 self._last_sse_event_type = ev_type
                 if ev_type == "error":
-                    raise Incomplete("provider_error_event")
+                    self._pending_error_event = True
             return
         if not line.startswith(b"data:") or self.done:
+            if self._pending_error_event:
+                self._pending_error_event = False
+                self.trace["provider_error_event"] = sanitize_sse_provider_error(
+                    None, source="sse_event_error_malformed"
+                )
+                raise Incomplete("provider_error_event")
             raise Incomplete("malformed_sse")
         now = time.monotonic()
         self.trace["sse_events_received"] += 1
         if self.trace["first_sse_event_ms"] is None:
             self.trace["first_sse_event_ms"] = round((now - self.start) * 1000, 2)
         data = line[5:].strip()
+        if self._pending_error_event:
+            self._pending_error_event = False
+            try:
+                decoded_err = data[:2048].decode("utf-8", errors="replace")
+                parsed_err = json.loads(decoded_err)
+                self.trace["provider_error_event"] = sanitize_sse_provider_error(
+                    parsed_err, source="sse_event_error"
+                )
+            except Exception:
+                sanitized_non_json = sanitize_sse_provider_error(
+                    data[:512].decode("utf-8", errors="replace"), source="sse_event_error_non_json"
+                )
+                sanitized_non_json["malformed"] = True
+                self.trace["provider_error_event"] = sanitized_non_json
+            raise Incomplete("provider_error_event")
         if data == b"[DONE]":
             self.done = True
             return
@@ -314,6 +437,9 @@ class BoundedResponse:
         if not isinstance(event, dict):
             raise Incomplete("invalid_sse_json")
         if event.get("error") is not None:
+            self.trace["provider_error_event"] = sanitize_sse_provider_error(
+                event.get("error"), source="sse_data_error"
+            )
             raise Incomplete("provider_error_event")
 
         if event.get("model"):
@@ -414,6 +540,12 @@ class BoundedResponse:
 
     def finish(self, status: int) -> bytes:
         self.check()
+        if self._pending_error_event:
+            self._pending_error_event = False
+            self.trace["provider_error_event"] = sanitize_sse_provider_error(
+                None, source="sse_event_error_eof"
+            )
+            raise Incomplete("provider_error_event")
         raw = bytes(self.buffer)
         if self.streaming and status == 200:
             if raw.strip():
@@ -531,3 +663,59 @@ class BoundedResponse:
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+DEFAULT_INTER_AGENT_PACING_SECONDS = 3.0
+
+
+def pace_between_sequential_requests(
+    *,
+    last_request_end_monotonic: float | None,
+    expiry_utc: str | datetime,
+    min_pacing_seconds: float = DEFAULT_INTER_AGENT_PACING_SECONDS,
+    cancel_event: Any = None,
+    grant_check: Callable[[], None] | None = None,
+    max_slice_seconds: float = 0.25,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    utc_now_fn: Callable[[], datetime] | None = None,
+) -> float:
+    """Cancellation-aware and grant-expiry-aware pacing between sequential live agent requests.
+
+    Sleeps in bounded slices (<= 0.25s) so cancellation, grant expiration, or mid-cycle grant
+    revocation halts immediately rather than blocking. Note: operational pacing hygiene only —
+    not a substitute for upstream provider capacity availability.
+    """
+    if not math.isfinite(min_pacing_seconds) or min_pacing_seconds < 0.0:
+        raise ValueError("min_pacing_seconds must be a finite non-negative number.")
+    if not math.isfinite(max_slice_seconds) or max_slice_seconds <= 0.0:
+        raise ValueError("max_slice_seconds must be a finite positive number.")
+
+    expiry_dt = (
+        expiry_utc.astimezone(timezone.utc)
+        if isinstance(expiry_utc, datetime)
+        else datetime.fromisoformat(str(expiry_utc).replace("Z", "+00:00")).astimezone(timezone.utc)
+    )
+    now_utc_call = utc_now_fn or (lambda: datetime.now(timezone.utc))
+
+    def _guard() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise Incomplete("cancelled")
+        if now_utc_call().astimezone(timezone.utc) >= expiry_dt:
+            raise Incomplete("grant_expired")
+        if grant_check is not None:
+            grant_check()
+
+    _guard()
+    if last_request_end_monotonic is None or min_pacing_seconds == 0.0:
+        return 0.0
+
+    target_mono = float(last_request_end_monotonic) + float(min_pacing_seconds)
+    wait_start = monotonic_fn()
+    while True:
+        _guard()
+        remaining = target_mono - monotonic_fn()
+        if remaining <= 0.0:
+            break
+        sleep_fn(min(float(max_slice_seconds), remaining))
+    return round(max(0.0, monotonic_fn() - wait_start), 4)

@@ -126,3 +126,44 @@ def compact_prompt(
     ):
         raise ValueError("Unsafe research payload")
     return raw
+
+
+MT5_SPREAD_UNIT_DISCLOSURE = (
+    "MT5 bar spread_pts is measured in broker MT5 points (NOT pips). "
+    "On standard 2-decimal XAUUSD, 1 MT5 point = $0.01/oz and 10 MT5 points = 1 pip = $0.10/oz. "
+    "On standard 5-decimal FX (e.g. EURUSD), 1 MT5 point = 0.00001 and 10 MT5 points = 1 pip = 0.0001."
+)
+
+
+def format_mt5_spread_points_summary(
+    spread_pts: float,
+    *,
+    symbol: str = "XAUUSD",
+    point_size: float | None = None,
+    points_per_pip: float = 10.0,
+) -> dict[str, object]:
+    """Return an unambiguous spread summary separating MT5 points, pips, and price units."""
+    val = float(spread_pts)
+    if not isfinite(val) or val < 0.0:
+        raise ValueError("spread_pts must be a finite non-negative number.")
+    sym = str(symbol or "XAUUSD").strip().upper()
+    if point_size is None:
+        eff_point = 0.01 if sym in ("XAUUSD", "XAGUSD") else (0.001 if sym.endswith("JPY") else 0.00001)
+    else:
+        eff_point = float(point_size)
+        if not isfinite(eff_point) or eff_point <= 0.0:
+            raise ValueError("point_size must be a finite positive number.")
+    if not isfinite(points_per_pip) or points_per_pip <= 0.0:
+        raise ValueError("points_per_pip must be a finite positive number.")
+
+    price_unit = "USD" if sym in ("XAUUSD", "XAGUSD") else "quote_price_units"
+    return {
+        "symbol": sym,
+        "spread_pts": round(val, 2),
+        "spread_pips": round(val / float(points_per_pip), 3),
+        "spread_price_units": round(val * eff_point, 6),
+        "price_unit_label": price_unit,
+        "point_size": eff_point,
+        "points_per_pip": float(points_per_pip),
+        "unit_disclosure": MT5_SPREAD_UNIT_DISCLOSURE,
+    }

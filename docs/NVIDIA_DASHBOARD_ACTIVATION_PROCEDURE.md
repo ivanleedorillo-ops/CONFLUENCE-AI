@@ -1,68 +1,51 @@
-# CONFLUENCE AI — NVIDIA NIM Dashboard Activation Procedure (V2.1.3 Preparation)
+# CONFLUENCE AI — NVIDIA NIM Dashboard Activation Procedure
 
-**Status:** Prepared Offline — Live Activation Pending Separate Explicit Operator Authorization  
+**Status:** Phase A Complete · Phase B Confirmed (`6/6` Gates) · **Phase C Incomplete (Upstream NVIDIA `HTTP 529 Overloaded`)** · **Phase D Blocked**  
 **Configured Provider / Model:** NVIDIA NIM · `qwen/qwen4-35b-a3b`  
-**External Calls Consumed During V2.1.3 Preparation:** `0` requests · `0` tokens  
+**Default Research Mode:** Local Deterministic (`0` external requests, `0` tokens — fully operational)  
 **Broker Execution Authority:** PERMANENTLY DENIED for all AI research paths  
 
 ---
 
-## 1. Current Verified Readiness Audit (As of V2.1.3)
+## 1. Current Verified Activation Status (As of 2027-01-01 Stabilization)
 
-| Component | Current Verified State | Ready for Dashboard Live NVIDIA? |
+| Component / Phase | Current Verified State | Status |
 | :--- | :--- | :---: |
-| `web/.env` credentials & model | `NVIDIA_NIM_ENABLED=true`, API key configured server-side (never exposed to browser), `NVIDIA_NIM_MODEL=qwen/qwen4-35b-a3b`, `NVIDIA_NIM_REASONING_MODE=auto` | Partially — align `.env` ceilings to pilot caps |
-| Bounded SSE Streaming Transport (`V2.0.0-rc5.3`) | Implemented & offline-verified (35-scenario fault injection: `connect=15s`, `write=15s`, `pool=5s`, `first_content=90s`, `read_idle=45s`, `absolute=180s`, `0` automatic retries) | Offline-verified; **1 live bounded probe still required** |
-| External Grant Store V2 (`checkpoints/external_grants.json`) | Healthy; `active_grant = null`; enforces category-aware caps (`1` catalog + `5` inference = `6` max HTTP, `12,000` tokens/cycle, `0` retries, `900s` TTL) | Ready (`ExternalGrantStore` V2 enforced) |
-| Shared Budget Ledger V2 (`checkpoints/shared_budget_ledger.json`) | Healthy; `0/50` daily HTTP requests & `0/60,000` daily tokens used today; `7,805` historical unresolved reservation tokens preserved untouched across 3 prior requests (`req-91a85419926a`, `req-72f2dcde21ec`, `req-3b653e611ded`) | Ready |
-| Dashboard Request Handler (`engine/execution/lab_controls.py`) | Hard-blocks `provider="nvidia_nim"` unless an active V2 grant exists AND currently keeps the Genesis III live-streaming gate active (`EXTERNAL_APPROVAL_REQUIRED` / HTTP `403`) | **Requires controlled wiring after Step 1 live probe** |
-| Laravel Bridge (`web/app/Services/Research/PythonEngineBridge.php`) | `v21Control()` sets `forwardNimEnv: false` so NVIDIA credentials are NEVER leaked into Local Deterministic control calls | Ready (must only forward NVIDIA env strictly when a valid V2 grant is verified for the exact session) |
-| Engine B Worker (`engine/execution/runtime_workers.py`) | `build_isolated_engine_b_env(allow_nvidia_key=False)` strips `NVIDIA_NIM_API_KEY` by default; `run_engine_b_process()` currently executes only `provider == "local_deterministic"` sessions | **Requires grant-bound `nvidia_nim` session executor wiring** |
-| Dedicated Windows OS Account Isolation | Process env allowlist & `EngineBStorageGuard` active; dedicated least-privilege Windows OS account still pending operator admin setup | Disclosed honestly as `PROCESS_ENV_ALLOWLIST_AND_STORAGE_GUARD_ONLY` |
+| **Phase A — Configuration & Ledger Alignment** | `web/.env` and `SharedBudgetLedger` V2 aligned to **`25` HTTP/inference requests/day**, **`50,000` tokens/day**, **`0` automatic retries**, `NVIDIA_NIM_REASONING_MODE=auto`. API key configured server-side only (never exposed to browser or Engine B local workers). | **COMPLETE** |
+| **Phase B — Bounded Live Streaming Diagnostic** | Passed **`6/6` gates** under `STREAMING_DIAGNOSTIC` (`synth-stream-diag-v53-001`): HTTP `200`, `finish_reason="stop"`, `0` retries, `828 ms` first content (`< 90s`), `34.56s` total (`< 180s`), authoritative usage (`502` prompt + `679` completion = `1,181` tokens, `0` reasoning tokens via `chat_template_kwargs.enable_thinking=false` and `stream_options.include_usage=true`), `RAW_JSON_ACCEPTED` under `confluence-agent-contract-v5.3`, Evidence Guard clean, grant closed `consumed_completed`, marker persisted at `checkpoints/nvidia_streaming_verified.json`. *Note: Reassess marker compatibility with the updated sanitized SSE error transport before future live execution.* | **PASSED (Reassess After Micro-Patch)** |
+| **Phase C — Bounded Live Five-Agent Collaboration** | **Attempt 1:** Agent 1 (`market_analyst`) passed 100% live (`34.92s`, `1,475` tokens, `RAW_JSON_ACCEPTED`, `4/4` numeric checks); halted fail-closed at Agent 2 on a 117-byte SSE `provider_error_event` (`0` retries, `0` fallback, grant revoked). **Attempt 2 (after observability micro-patch):** Halted fail-closed at Agent 1 in `734 ms` on explicitly reported NVIDIA **`HTTP 529 Overloaded ("Service temporarily overloaded")`** (`0` retries, `0` fallback, grant revoked). Full 5/5 live cycle has not yet completed. | **INCOMPLETE (Upstream Capacity Blocker)** |
+| **Phase D — Dashboard Grant-Gated NVIDIA Wiring** | Intentionally **BLOCKED** until Phase C completes `5/5` cleanly and receives separate operator authorization. `LabControlManager.ai_research_control()` continues to reject `provider="nvidia_nim"` (`EXTERNAL_APPROVAL_REQUIRED`), `PythonEngineBridge.v21Control()` keeps `forwardNimEnv: false`, and `build_isolated_engine_b_env(allow_nvidia_key=False)` strips `NVIDIA_NIM_API_KEY`. | **BLOCKED** |
+| **Sanitized SSE Error Observability & Pacing** | `agents/providers/bounded_transport.py` captures allowlisted, redacted (`<= 240`-char) SSE provider error details into `NimRequestDiagnosticsError.provider_error` and ledger `transport.provider_error_event`, and provides cancellation-aware & grant-expiry-aware `pace_between_sequential_requests()` (`>= 3.0s` inter-agent pacing; worst-case 5-agent workflow + pacing + replay = `857s <= 900s` TTL). `agents/research_context.py` provides explicit `spread_pts` vs. pips vs. price-unit disclosure (`MT5_SPREAD_UNIT_DISCLOSURE`). | **VERIFIED OFFLINE** |
+| **Shared Budget Ledger V2 & Unresolved Accounting** | Healthy (`shared-external-budget-ledger-v2`); `emergency_stop=false`; `0` active external grants, `0` active reservations, `0` in-flight requests, `0` budget violations; `consecutive_failures = 2/3` (not manually reset; `max_consecutive_failures = 3` preserved). All **`12,805` unresolved reservation tokens across 5 requests** remain conservatively preserved on their originating UTC dates (`2026-12-26`: `4,162`; `2026-12-30`: `1,665` + `1,978`; `2027-01-01`: `3,000` + `2,000`). | **HEALTHY & RECONCILED** |
+| **V2.1.3 Local Deterministic Research & Isolation** | Fully operational as default mode (`160` reconciled cumulative unique trials, `93` research memory records, `0` sealed holdout rows accessed, `0` active MT5 execution grants, Auto Trading disabled). Dedicated least-privilege Windows OS account separation remains honestly disclosed as `PROCESS_ENV_ALLOWLIST_AND_STORAGE_GUARD_ONLY`. | **OPERATIONAL (DEFAULT)** |
 
 ---
 
-## 2. Mandatory Pre-Activation Code & Configuration Gates (No Live Tokens Yet)
+## 2. Requirements Before Next Separately Authorized Phase C Attempt
 
-Before enabling the **NVIDIA NIM** option inside the AI Laboratory's *Start Research* modal, complete these four bounded engineering steps under a dedicated V2.1.4 authorization:
+Do not attempt to work around upstream NVIDIA `HTTP 529 Overloaded` congestion via local retries, silent deterministic fallbacks, or architectural redesign. Before requesting operator authorization for **Phase C Attempt 3**:
 
-1. **Align `web/.env` Pilot Ceilings:**
-   - Reduce `NVIDIA_NIM_MAX_RETRIES=3` -> `0` (strict zero automatic retries).
-   - Reduce `NVIDIA_NIM_DAILY_REQUEST_BUDGET=200` -> `25` and `NVIDIA_NIM_DAILY_TOKEN_BUDGET=250000` -> `50000` to match the RC4/Genesis III pilot budget policy.
-2. **Add Explicit Scoped V2 Grant Issuance Step in UI & Controller:**
+1. **Wait for Upstream NVIDIA NIM Capacity Recovery:** Confirm operator timing window away from `HTTP 529 Overloaded` load spikes.
+2. **Reassess Phase B Marker Compatibility:** Verify `checkpoints/nvidia_streaming_verified.json` provenance against the updated `bounded_transport.py` observability micro-patch (re-run a bounded Phase B probe only if operator requests fresh transport confirmation).
+3. **Account for Circuit-Breaker Headroom (`2/3`):** `consecutive_failures` is preserved at `2/3` without manual reset. One further consecutive failure will automatically trip the `3/3` circuit breaker (requiring explicit operator review before any subsequent external attempt). A passing `5/5` cycle organically resets `consecutive_failures` to `0`.
+4. **Preserve All Scientific & Safety Invariants:**
+   - Keep `12,805` unresolved token reservations preserved on their originating UTC dates.
+   - Keep `160` existing trials and `93` memory records intact.
+   - Keep `0` automatic retries, `0` silent fallback, `>= 3.0s` cancellation/expiry-aware inter-agent pacing, `<= 5` inference requests / `<= 12,000` tokens / `900s` TTL (`857s` worst-case bound), and strict `confluence-agent-contract-v5.3` + deterministic proposal firewall enforcement.
+
+---
+
+## 3. Mandatory Pre-Activation Gates for Future Phase D (Blocked Until Phase C Passes)
+
+Only after Phase C completes `5/5` live agents + deterministic backtesting + memory governance cleanly and separate operator authorization is granted:
+
+1. **Add Explicit Two-Step Scoped V2 Grant Confirmation in UI & Controller:**
    - Never allow a single click on *Start Research* to mint an external grant silently.
-   - Require an explicit two-step operator confirmation modal displaying:
-     - Model (`qwen/qwen4-35b-a3b`),
-     - Exact ceiling (`1` catalog + `5` inference = `6` max HTTP requests, `<= 12,000` tokens, `0` retries, `<= 900s` TTL),
-     - Current remaining daily budget from `SharedBudgetLedger`,
-     - Permanent non-execution & holdout-locked attestation (`< 2026-09-28T00:00:00Z`).
-   - Issue a single-session V2 grant bound to `session_id` in `ExternalGrantStore` only upon explicit confirmation.
-3. **Wire Grant-Verified `nvidia_nim` Execution in `lab_controls.py` & `runtime_workers.py`:**
-   - Replace the unconditional Genesis III block in `LabControlManager.ai_research_control()` ONLY after Step 3 below passes, checking:
-     - Valid, unexpired, unrevoked V2 `ExternalGrant` matching `session_id` & `qwen/qwen4-35b-a3b`,
-     - Verified live streaming capability marker recorded in `checkpoints/nvidia_streaming_verified.json`,
-     - Sufficient remaining daily allowance in `SharedBudgetLedger`.
-   - Pass `allow_nvidia_key=True` to `build_isolated_engine_b_env()` ONLY for the scoped grant-verified worker invocation, and revoke/close the grant automatically upon session completion, error, cancellation, or expiration.
-   - In `run_engine_b_process()`, route grant-verified `nvidia_nim` sessions through the existing five-agent `CollaborativeResearchCycle` + deterministic `DeterministicBacktester` + Evidence Guard + `ProposalFirewall`, while preserving `local_deterministic` as the zero-cost default.
-4. **Preserve Historical Unresolved Reservations & Strict Epistemic Tagging:**
-   - Keep the `7,805` historical unresolved reservation tokens intact and separate from new usage.
-   - Tag every AI-assisted proposal as `ai_hypothesis` (distinct from deterministic `backtest_result`) and NEVER auto-promote strategies or bypass frozen statistical thresholds.
-
----
-
-## 3. Authorized Live Activation Sequence (When Operator Approves Spend)
-
-Execute strictly in order, halting immediately if any gate fails:
-
-1. **Step 1 — Bounded Live Streaming Diagnostic Probe (`<= 2` HTTP requests, `<= 2,500` tokens):**
-   - Operator authorizes one single-grant streaming diagnostic probe against `qwen/qwen4-35b-a3b` via the V2.0.0-rc5.3 SSE transport.
-   - Verify: HTTP 200, valid structured JSON under `v5.3` contracts, first-content latency `< 90s`, total latency `< 180s`, `0` retries, exact token reconciliation in `SharedBudgetLedger`, and automatic grant closure.
-2. **Step 2 — Single Live Five-Agent Research Cycle (`<= 6` HTTP requests, `<= 12,000` tokens):**
-   - Operator authorizes one complete five-agent cycle (`Market Analyst -> Strategy Researcher -> Risk Analyst -> Deterministic Backtester -> Backtest Reviewer -> Research Coordinator`) using pre-exposure XAUUSD data (`< 2026-09-28T00:00:00Z`) and V2.1.3 adaptive memory retrieval.
-   - Verify: `5/5` schema-valid responses, `0` Evidence Guard contradictions, `0` unauthorized retries, `0` holdout rows accessed, accurate `SharedBudgetLedger` reconciliation, and clean grant closure.
-3. **Step 3 — Enable Dashboard NVIDIA Mode Behind Explicit Per-Session Grant Confirmation:**
-   - Record verified streaming status and enable the dashboard's two-step grant-gated NVIDIA option while keeping **Local Deterministic** as the default mode.
-   - Keep continuous unattended NVIDIA polling permanently disabled (`external_inference_enabled_by_default = false`).
+   - Display model (`qwen/qwen4-35b-a3b`), exact per-session cap (`<= 5` inference requests, `<= 12,000` tokens, `0` retries, `<= 900s` TTL), live remaining daily ledger allowance (`X / 25` requests, `Y / 50,000` tokens), and non-execution / holdout-locked attestation (`< 2026-09-28T00:00:00Z`).
+2. **Wire Grant-Verified `nvidia_nim` Execution in `lab_controls.py` & `runtime_workers.py`:**
+   - Require BOTH a valid unexpired V2 `ExternalGrant` matching `session_id` & model AND verified `checkpoints/nvidia_streaming_verified.json`.
+   - Forward `NVIDIA_NIM_API_KEY` via `build_isolated_engine_b_env(allow_nvidia_key=True)` ONLY for the grant-verified Engine B research invocation; revoke/close the grant automatically on completion, cancellation, timeout, or error without ever silently falling back to Local Deterministic output.
+   - Keep **Local Deterministic** as the zero-cost default and keep continuous unattended NVIDIA polling permanently disabled (`external_inference_enabled_by_default = false`).
 
 ---
 

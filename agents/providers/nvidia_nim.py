@@ -1794,11 +1794,21 @@ class NvidiaNimProvider:
                         bounded.trace["states"].append("CANCELLED")
                     self.budget.requests_unresolved += 1
                     _mark_dispatched_unresolved(exc.reason)
+                    sse_provider_err = bounded.trace.get("provider_error_event") if bounded else None
+                    err_suffix = ""
+                    if isinstance(sse_provider_err, dict):
+                        e_code = sse_provider_err.get("code")
+                        e_msg = sse_provider_err.get("message")
+                        if e_code is not None and e_msg:
+                            err_suffix = f" (code={e_code}: {e_msg})"
+                        elif e_msg:
+                            err_suffix = f" ({e_msg})"
                     raise NimRequestDiagnosticsError(
-                        "Incomplete inference: " + exc.reason, hostname=parsed.hostname,
+                        "Incomplete inference: " + exc.reason + err_suffix, hostname=parsed.hostname,
                         request_stage="response_stream" if bounded.trace["bytes"] else "http_request",
                         error_category="timeout" if "deadline" in exc.reason or "timeout" in exc.reason else "incomplete_response",
                         transport_failure_type=exc.reason, latency_ms=bounded.audit()["total_ms"],
+                        provider_error=sse_provider_err,
                         request_id=request_id, reserved_tokens=reserved_total,
                     ) from exc
                 except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError) as exc:

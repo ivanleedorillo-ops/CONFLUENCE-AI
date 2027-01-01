@@ -995,3 +995,269 @@ def test_genesis_iii_dashboard_projection_sanitized(tmp_path: Path):
     assert "nvapi-" not in json.dumps(proj)
 
 
+# ---------------------------------------------------------------------------
+# Phase C Recovery Micro-Patch: Sanitized SSE Provider Error Observability
+# ---------------------------------------------------------------------------
+
+
+def test_sse_provider_error_event_sanitized_in_exception_and_ledger_trace(tmp_path: Path):
+    """Structured SSE `data: {\"error\": ...}` and `event: error` attach sanitized details to exception & ledger."""
+    def handler_data_err(request: httpx.Request) -> httpx.Response:
+        body = _sse({"error": {"code": 503, "type": "server_error", "message": "upstream streaming worker busy"}})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamChunks([body]))
+
+    storage, gs, ledger, worker, provider, grant, job, cfg_fp = _setup_streaming_provider(tmp_path, handler_data_err)
+    with pytest.raises(NimRequestDiagnosticsError) as ei:
+        _dispatch_stream(provider)
+
+    err = ei.value
+    assert err.transport_failure_type == "provider_error_event"
+    assert err.request_id is not None
+    assert isinstance(err.provider_error, dict)
+    assert err.provider_error["code"] == 503
+    assert err.provider_error["type"] == "server_error"
+    assert err.provider_error["message"] == "upstream streaming worker busy"
+    assert err.provider_error["malformed"] is False
+    assert provider.budget.retry_attempts == 0
+    assert gs.get_grant(grant.grant_id).status == "revoked"
+
+    led_doc = ledger._read_doc_unlocked()
+    unresolved = [u for u in led_doc["unresolved_requests"] if u["request_id"] == err.request_id]
+    assert len(unresolved) == 1
+    tr = unresolved[0]["transport"]
+    assert tr["response_sha256"] and len(tr["response_sha256"]) == 64
+    assert tr["provider_error_event"]["code"] == 503
+    assert tr["provider_error_event"]["message"] == "upstream streaming worker busy"
+
+
+def test_sse_event_error_line_captures_following_data_payload_and_empty_eof(tmp_path: Path):
+    """`event: error` followed by JSON data captures sanitized details; bare `event: error` fails closed cleanly."""
+    sub1 = tmp_path / "case_with_data"
+    sub1.mkdir()
+
+    def handler_ev(request: httpx.Request) -> httpx.Response:
+        chunks = [b'event: error\ndata: {"code":"rate_limit_exceeded","type":"rate_limit","message":"burst limit hit"}\n\n']
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamChunks(chunks))
+
+    storage, gs, ledger, worker, provider, grant, job, cfg_fp = _setup_streaming_provider(sub1, handler_ev)
+    with pytest.raises(NimRequestDiagnosticsError) as ei:
+        _dispatch_stream(provider)
+    assert ei.value.transport_failure_type == "provider_error_event"
+    assert ei.value.provider_error["code"] == "rate_limit_exceeded"
+    assert ei.value.provider_error["message"] == "burst limit hit"
+    assert gs.get_grant(grant.grant_id).status == "revoked"
+
+    sub2 = tmp_path / "case_bare_eof"
+    sub2.mkdir()
+
+    def handler_bare(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamChunks([b"event: error\n"]))
+
+    storage2, gs2, ledger2, worker2, provider2, grant2, job2, cfg_fp2 = _setup_streaming_provider(sub2, handler_bare)
+    with pytest.raises(NimRequestDiagnosticsError) as ei2:
+        _dispatch_stream(provider2)
+    assert ei2.value.transport_failure_type == "provider_error_event"
+    assert ei2.value.provider_error["malformed"] is True
+    assert gs2.get_grant(grant2.grant_id).status == "revoked"
+
+
+@pytest.mark.parametrize(
+    "raw_frame",
+    [
+        _sse({"error": [1, 2, 3]}),
+        _sse({"error": True}),
+        b"event: error\ndata: <<<not-valid-json>>>\n\n",
+    ],
+)
+def test_sse_malformed_provider_error_fails_closed_safely(tmp_path: Path, raw_frame: bytes):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamChunks([raw_frame]))
+
+    storage, gs, ledger, worker, provider, grant, job, cfg_fp = _setup_streaming_provider(tmp_path, handler)
+    with pytest.raises(NimRequestDiagnosticsError) as ei:
+        _dispatch_stream(provider)
+    assert ei.value.transport_failure_type == "provider_error_event"
+    assert isinstance(ei.value.provider_error, dict)
+    assert ei.value.provider_error["malformed"] is True
+    assert len(ei.value.provider_error["message"]) <= 240
+    assert gs.get_grant(grant.grant_id).status == "revoked"
+
+
+def test_sse_provider_error_redacts_secrets_paths_accounts_and_truncates_240_chars(tmp_path: Path):
+    """Oversized SSE error messages containing keys, headers, paths, accounts, and prompt echoes are redacted & <=240 chars."""
+    leaky_msg = (
+        "Failed auth " + "nvapi-" + "TESTFIXTURE999999 Bearer tok_abcdef123456 Authorization: rawsecret999 "
+        "path D:\\PRIVATE-LAB\\private.json /home/trader/.env account_id=99988877 MetaQuotes-TestSrv "
+        "owner@example.com \"messages\":[{\"role\":\"system\",\"content\":\"sensitive\"}] "
+        + ("X" * 500)
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = _sse({"error": {"code": "auth_leak_test", "type": "nvapi-" + "TESTCODE12345", "message": leaky_msg}})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamChunks([body]))
+
+    storage, gs, ledger, worker, provider, grant, job, cfg_fp = _setup_streaming_provider(tmp_path, handler)
+    with pytest.raises(NimRequestDiagnosticsError) as ei:
+        _dispatch_stream(provider)
+
+    err = ei.value
+    assert isinstance(err.provider_error, dict)
+    assert len(err.provider_error["message"]) <= 240
+    assert len(err.provider_error["type"]) <= 80
+
+    # Check exception string, provider_error dict, AND persisted ledger JSON on disk for ZERO leaks!
+    ledger_raw = (tmp_path / "checkpoints" / "shared_budget_ledger.json").read_text(encoding="utf-8")
+    combined_audit = str(err) + "\n" + json.dumps(err.provider_error) + "\n" + ledger_raw
+    for forbidden in (
+        "TESTFIXTURE999999",
+        "TESTCODE12345",
+        "tok_abcdef123456",
+        "rawsecret999",
+        "PRIVATE-LAB",
+        "/home/trader/.env",
+        "99988877",
+        "MetaQuotes-TestSrv",
+        "owner@example.com",
+        "XXXX" * 60,  # proves raw oversized payload was NOT persisted anywhere
+    ):
+        assert forbidden not in combined_audit, f"Sensitive or oversized string leaked: {forbidden}"
+    assert gs.get_grant(grant.grant_id).status == "revoked"
+
+
+def test_sse_missing_usage_still_fails_closed_and_preserves_unresolved(tmp_path: Path):
+    """Ensure micro-patch preserves strict missing_usage rejection and unresolved reservation accounting."""
+    valid_json = json.dumps(_valid_market_analyst_payload())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        chunks = [
+            _sse({"model": MODEL, "choices": [{"index": 0, "delta": {"content": valid_json}}]}),
+            _sse({"model": MODEL, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            b"data: [DONE]\n\n",
+        ]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamChunks(chunks))
+
+    storage, gs, ledger, worker, provider, grant, job, cfg_fp = _setup_streaming_provider(tmp_path, handler)
+    with pytest.raises(NimRequestDiagnosticsError) as ei:
+        _dispatch_stream(provider)
+    assert ei.value.transport_failure_type == "missing_usage"
+    assert ei.value.provider_error is None
+    assert gs.get_grant(grant.grant_id).status == "revoked"
+    led_doc = ledger._read_doc_unlocked()
+    assert any(u["request_id"] == ei.value.request_id and u["reserved_tokens"] > 0 for u in led_doc["unresolved_requests"])
+
+
+def test_inter_agent_pacing_respects_3s_floor_cancellation_expiry_and_revocation():
+    """Cancellation-aware and grant-expiry-aware pacing interrupts immediately and enforces >=3s spacing."""
+    import threading
+    from datetime import timedelta
+    from agents.providers.bounded_transport import (
+        DEFAULT_INTER_AGENT_PACING_SECONDS,
+        pace_between_sequential_requests,
+    )
+
+    assert DEFAULT_INTER_AGENT_PACING_SECONDS == 3.0
+    now_dt = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=timezone.utc)]
+    exp_dt = now_dt[0] + timedelta(seconds=60)
+    mono = [100.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        mono[0] += dt
+        now_dt[0] = now_dt[0] + timedelta(seconds=dt)
+
+    # 1. Normal 3.0s pacing wait in <=0.25s slices
+    waited = pace_between_sequential_requests(
+        last_request_end_monotonic=100.0,
+        expiry_utc=exp_dt,
+        min_pacing_seconds=3.0,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: mono[0],
+        utc_now_fn=lambda: now_dt[0],
+    )
+    assert waited == pytest.approx(3.0, abs=1e-3)
+    assert len(sleeps) == 12 and all(s <= 0.25 + 1e-9 for s in sleeps)
+
+    # 2. Already elapsed -> zero sleep
+    sleeps.clear()
+    waited0 = pace_between_sequential_requests(
+        last_request_end_monotonic=90.0,
+        expiry_utc=exp_dt,
+        min_pacing_seconds=3.0,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: mono[0],
+        utc_now_fn=lambda: now_dt[0],
+    )
+    assert waited0 == 0.0 and sleeps == []
+
+    # 3. Cancellation mid-pace raises Incomplete("cancelled") immediately
+    cancel = threading.Event()
+    calls = [0]
+
+    def sleep_then_cancel(dt: float) -> None:
+        calls[0] += 1
+        mono[0] += dt
+        if calls[0] >= 2:
+            cancel.set()
+
+    with pytest.raises(Incomplete, match="cancelled"):
+        pace_between_sequential_requests(
+            last_request_end_monotonic=mono[0],
+            expiry_utc=exp_dt,
+            min_pacing_seconds=3.0,
+            cancel_event=cancel,
+            sleep_fn=sleep_then_cancel,
+            monotonic_fn=lambda: mono[0],
+            utc_now_fn=lambda: now_dt[0],
+        )
+    assert calls[0] == 2
+
+    # 4. Grant expiry mid-pace raises Incomplete("grant_expired")
+    near_exp = now_dt[0] + timedelta(seconds=0.4)
+    with pytest.raises(Incomplete, match="grant_expired"):
+        pace_between_sequential_requests(
+            last_request_end_monotonic=mono[0],
+            expiry_utc=near_exp,
+            min_pacing_seconds=3.0,
+            sleep_fn=fake_sleep,
+            monotonic_fn=lambda: mono[0],
+            utc_now_fn=lambda: now_dt[0],
+        )
+
+    # 5. Grant revocation callback raises immediately
+    def revoked_check() -> None:
+        raise Incomplete("grant_revoked_mid_stream")
+
+    with pytest.raises(Incomplete, match="grant_revoked_mid_stream"):
+        pace_between_sequential_requests(
+            last_request_end_monotonic=mono[0],
+            expiry_utc=now_dt[0] + timedelta(seconds=60),
+            min_pacing_seconds=3.0,
+            grant_check=revoked_check,
+            sleep_fn=fake_sleep,
+            monotonic_fn=lambda: mono[0],
+            utc_now_fn=lambda: now_dt[0],
+        )
+
+
+def test_mt5_spread_points_summary_explicitly_distinguishes_points_pips_and_price_units():
+    from agents.research_context import MT5_SPREAD_UNIT_DISCLOSURE, format_mt5_spread_points_summary
+
+    xau = format_mt5_spread_points_summary(6.9, symbol="XAUUSD")
+    assert xau["spread_pts"] == 6.9
+    assert xau["spread_pips"] == 0.69
+    assert xau["spread_price_units"] == 0.069
+    assert xau["price_unit_label"] == "USD"
+    assert "NOT pips" in MT5_SPREAD_UNIT_DISCLOSURE
+
+    eur = format_mt5_spread_points_summary(12.0, symbol="EURUSD")
+    assert eur["spread_pts"] == 12.0
+    assert eur["spread_pips"] == 1.2
+    assert eur["spread_price_units"] == 0.00012
+
+    with pytest.raises(ValueError):
+        format_mt5_spread_points_summary(-1.0, symbol="XAUUSD")
+
+
+
+
