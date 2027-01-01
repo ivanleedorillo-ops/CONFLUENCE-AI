@@ -320,6 +320,29 @@ def main(argv: list[str] | None = None) -> int:
     eb_run.add_argument("--poll-interval", type=float, default=0.5)
     eb_run.add_argument("--max-ticks", type=int, default=0)
 
+    eb_hyb = sub.add_parser(
+        "engine-b-hybrid-run",
+        help="Run ONE authorized, grant-bound NVIDIA Hybrid five-agent research session inside an isolated Engine B process.",
+    )
+    eb_hyb.add_argument("--session-id", required=True)
+    eb_hyb.add_argument("--grant-id", required=True)
+    eb_hyb.add_argument("--model", required=True)
+    eb_hyb.add_argument("--authorization-id", required=True)
+    eb_hyb.add_argument("--pacing-seconds", type=float, default=3.0)
+
+    pc_run = sub.add_parser(
+        "phase-c-run",
+        help="Execute one bounded production five-agent hybrid research cycle (Phase C live verification).",
+    )
+    pc_run.add_argument("--authorization-id", required=True)
+    pc_run.add_argument("--model", default="nvidia/nemotron-3.5-lightning-30b-a3b")
+    pc_run.add_argument("--session-id", default=None)
+    pc_run.add_argument("--job-id", default=None)
+    pc_run.add_argument("--objective", default="Identify and deterministically evaluate one unseen pre-exposure XAUUSD strategy hypothesis.")
+    pc_run.add_argument("--pacing-seconds", type=float, default=3.0)
+    pc_run.add_argument("--require-workflow-marker", action="store_true")
+    pc_run.add_argument("--no-write-workflow-marker", action="store_true")
+
     eb_ctrl = sub.add_parser("engine-b-control", help="Control Engine B durable workload state (pause|resume|status).")
     eb_ctrl.add_argument("--action", required=True, choices=["pause", "resume", "status"])
     eb_ctrl.add_argument("--reason", default="operator_command")
@@ -332,13 +355,16 @@ def main(argv: list[str] | None = None) -> int:
 
     v21c = sub.add_parser("v21-control", help="Allow-listed V2.1 operational control handler (never enables broker execution).")
     v21c.add_argument("--control", required=True, choices=["power_ai", "data_gathering", "ai_research", "auto_trading", "account", "emergency_stop"])
-    v21c.add_argument("--action", required=True, choices=["start", "stop", "pause", "resume", "status", "refresh", "detect", "verify", "configure_allocation", "clear"])
+    v21c.add_argument("--action", required=True, choices=["start", "prepare_hybrid", "stop", "pause", "resume", "status", "refresh", "detect", "verify", "configure_allocation", "clear"])
     v21c.add_argument("--spawn-workers", action="store_true")
     v21c.add_argument("--objective", default=None)
     v21c.add_argument("--objective-b64", default=None)
     v21c.add_argument("--preset", default="standard", choices=["quick", "standard", "deep", "extended", "custom"])
     v21c.add_argument("--custom-minutes", type=int, default=None)
     v21c.add_argument("--provider", default="local_deterministic", choices=["local_deterministic", "nvidia_nim"])
+    v21c.add_argument("--model", default=None)
+    v21c.add_argument("--confirm-token", default=None)
+    v21c.add_argument("--confirmed-operator-authorization", action="store_true")
     v21c.add_argument("--historical-period", default=None)
     v21c.add_argument("--strategy-scope", default=None)
     v21c.add_argument("--allocated-budget-usd", type=float, default=None)
@@ -1423,6 +1449,78 @@ def main(argv: list[str] | None = None) -> int:
         )
         return _emit(res)
 
+    if args.command == "engine-b-hybrid-run":
+        import os as _os
+        from agents.hybrid_orchestrator import run_hybrid_five_agent_session
+        from engine.execution.research_sessions import ResearchSessionStore
+        from engine.execution.runtime_workers import EngineBRuntimeLock
+
+        lock = EngineBRuntimeLock(storage)
+        acq = lock.acquire(role="engine_b_hybrid")
+        if not acq.get("acquired"):
+            return _emit(
+                {"ok": False, "error": f"Unable to acquire Engine B lock for hybrid session: {acq}"},
+                exit_code=1,
+            )
+        try:
+            sess_store = ResearchSessionStore(storage)
+            sess_rec = sess_store.load_session(args.session_id) or {}
+            # Optional isolated acceptance namespace (server-side env var only; protects production memory & trials
+            # while STILL reconciling live NVIDIA API spend accurately into production ledger & grant store!).
+            iso_results_raw = _os.environ.get("CONFLUENCE_HYBRID_ACCEPTANCE_RESULTS_DIR", "").strip()
+            results_storage = ResearchStorage(Path(iso_results_raw)) if iso_results_raw else storage
+            allow_mem = _os.environ.get("CONFLUENCE_HYBRID_ACCEPTANCE_ALLOW_MEMORY", "true").strip().lower() != "false"
+
+            report = run_hybrid_five_agent_session(
+                storage=results_storage,
+                ledger_storage=storage,
+                dataset_storage=storage,
+                session_store_root=storage,
+                model=args.model,
+                authorization_id=args.authorization_id,
+                session_id=args.session_id,
+                job_id=str(sess_rec.get("job_id") or f"job-{args.session_id}"),
+                objective=str(sess_rec.get("objective") or ""),
+                existing_grant_id=args.grant_id,
+                is_mock=False,
+                require_workflow_marker=True,
+                write_workflow_marker=False,
+                enforce_min_interval=True,
+                pacing_seconds=max(3.0, float(args.pacing_seconds)),
+                allow_memory_mutation=allow_mem,
+            )
+            return _emit(
+                {
+                    "ok": report.get("verdict") == "PASSED",
+                    "session_id": report.get("session_id"),
+                    "verdict": report.get("verdict"),
+                    "state": report.get("state"),
+                    "requests_dispatched": (report.get("token_totals") or {}).get("requests_dispatched"),
+                    "total_tokens": (report.get("token_totals") or {}).get("total_tokens"),
+                },
+                exit_code=0 if report.get("verdict") == "PASSED" else 1,
+            )
+        finally:
+            lock.release()
+
+    if args.command == "phase-c-run":
+        from agents.hybrid_orchestrator import run_hybrid_five_agent_session
+
+        report = run_hybrid_five_agent_session(
+            storage=storage,
+            model=args.model,
+            authorization_id=args.authorization_id,
+            session_id=args.session_id,
+            job_id=args.job_id,
+            objective=args.objective,
+            is_mock=False,
+            require_workflow_marker=bool(args.require_workflow_marker),
+            write_workflow_marker=not bool(args.no_write_workflow_marker),
+            enforce_min_interval=True,
+            pacing_seconds=max(3.0, float(args.pacing_seconds)),
+        )
+        return _emit(report, exit_code=0 if report.get("verdict") == "PASSED" else 1)
+
     if args.command == "engine-b-control":
         from engine.execution.engine_b_runtime import EngineBControlStore
 
@@ -1505,6 +1603,9 @@ def main(argv: list[str] | None = None) -> int:
                 preset=args.preset,
                 custom_minutes=args.custom_minutes,
                 provider=args.provider,
+                model=args.model,
+                confirm_token=args.confirm_token,
+                confirmed_operator_authorization=bool(args.confirmed_operator_authorization),
                 historical_period=args.historical_period,
                 strategy_scope=args.strategy_scope,
                 spawn_worker=bool(args.spawn_workers),
