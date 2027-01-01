@@ -113,8 +113,9 @@ class PythonEngineBridge
             $args[] = '--spawn-workers';
         }
         if (isset($options['objective']) && trim((string) $options['objective']) !== '') {
-            $args[] = '--objective';
-            $args[] = substr(trim((string) $options['objective']), 0, 200);
+            $normalizedObjective = str_replace(["\r\n", "\r"], "\n", trim((string) $options['objective']));
+            $args[] = '--objective-b64';
+            $args[] = base64_encode($normalizedObjective);
         }
         if (isset($options['preset']) && trim((string) $options['preset']) !== '') {
             $args[] = '--preset';

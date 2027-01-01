@@ -349,13 +349,17 @@ export default function OverviewPage({
                             </div>
                             <StatusBadge label={resBadgeLabel} tone={resBadgeTone} compact />
                         </div>
-                        <p className="text-xs leading-snug m-0 truncate" style={{ color: resFailed ? 'var(--error)' : 'var(--text-secondary)' }} title={resCtrl?.worker_error ?? resCtrl?.latest_activity ?? resCtrl?.objective ?? undefined}>
+                        <p
+                            className="text-xs leading-snug m-0 truncate"
+                            style={{ color: resFailed ? 'var(--error)' : 'var(--text-secondary)' }}
+                            title={resCtrl?.worker_error ?? resCtrl?.latest_activity ?? resCtrl?.objective?.split(/\r?\n/)[0] ?? undefined}
+                        >
                             {resFailed
                                 ? resCtrl?.worker_error ?? 'Research session failed — open AI Laboratory for details.'
                                 : resRunning || resPaused
                                 ? resCtrl?.current_strategy
                                     ? `Evaluating ${resCtrl.current_strategy}…`
-                                    : resCtrl?.latest_activity ?? resCtrl?.objective ?? 'Evaluating XAUUSD candidate rules.'
+                                    : resCtrl?.latest_activity ?? resCtrl?.objective?.split(/\r?\n/)[0] ?? 'Evaluating XAUUSD candidate rules.'
                                 : resCtrl?.outcome_summary ?? 'Run timed research (5m–60m) with strict validation rules.'}
                         </p>
                         <div className="flex items-center gap-1.5">

@@ -148,4 +148,67 @@ class AdaptiveResearchV213Test extends TestCase
             ->assertJsonPath('real_money_execution_prohibited', true)
             ->assertJsonPath('v21_trader_workspace.genesis_iii_reconciliation.live_reconciled_n_trials', 0);
     }
+
+    public function test_v213_research_control_accepts_5000_char_multiline_objective_without_truncation_and_rejects_5001(): void
+    {
+        // Seed a minimal valid pre-exposure XAUUSD Parquet dataset inside isolated tempDataRoot
+        $procDir = $this->tempDataRoot.DIRECTORY_SEPARATOR.'market_data'.DIRECTORY_SEPARATOR.'processed';
+        @mkdir($procDir, 0777, true);
+        $parquetPath = $procDir.DIRECTORY_SEPARATOR.'XAUUSD_H1_20250101_20260920_v213obj.parquet';
+        $pyBin = (string) config('confluence.python_bin');
+        $genCmd = sprintf(
+            '%s -c "import pandas as pd, numpy as np; ts=pd.date_range(\'2026-08-01\', periods=220, freq=\'1h\', tz=\'UTC\'); c=2800+np.cumsum(np.random.default_rng(7).normal(0.2,3.0,len(ts))); pd.DataFrame({\'timestamp_utc\':ts,\'open\':c,\'high\':c+2,\'low\':c-2,\'close\':c,\'tick_volume\':100,\'spread\':20.0}).to_parquet(r\'%s\', index=False)"',
+            escapeshellarg($pyBin),
+            $parquetPath
+        );
+        exec($genCmd, $out, $rc);
+        $this->assertSame(0, $rc, 'Failed to create synthetic pre-exposure Parquet fixture.');
+
+        // 1) 5,001 chars MUST fail Laravel validation with HTTP 422 (never silently truncated!)
+        $this->postJson('/research/v21/control', [
+            'control' => 'ai_research',
+            'action' => 'start',
+            'preset' => 'quick',
+            'provider' => 'local_deterministic',
+            'objective' => str_repeat('B', 5001),
+        ])->assertStatus(422)->assertJsonValidationErrors(['objective']);
+
+        // 2) Long multiline objective (~4,600 chars with blank lines, quotes, and Unicode) preserved verbatim
+        $para = "Paragraph A — XAUUSD H1/H4 adaptive validation.\n- Verify 1.5x/2.0x stress & \"quoted\" notes under \$10,000 capital.\n\n";
+        $longObj = trim(str_repeat($para, 38));
+        $this->assertGreaterThan(4000, mb_strlen($longObj));
+        $this->assertLessThanOrEqual(5000, mb_strlen($longObj));
+
+        $startRes = $this->postJson('/research/v21/control', [
+            'control' => 'ai_research',
+            'action' => 'start',
+            'preset' => 'quick',
+            'provider' => 'local_deterministic',
+            'objective' => $longObj,
+        ])->assertOk()->assertJsonPath('ok', true);
+
+        $sid = (string) $startRes->json('session_id');
+        $this->assertSame($longObj, (string) $startRes->json('objective'));
+
+        // Verify persisted session & API endpoint return the exact complete multiline objective
+        $this->getJson("/api/v21/research/sessions/{$sid}")
+            ->assertOk()
+            ->assertJsonPath('session.objective', $longObj);
+
+        // Cleanly cancel so next boundary check can run
+        $this->postJson('/research/v21/control', [
+            'control' => 'ai_research',
+            'action' => 'stop',
+        ])->assertOk();
+
+        // 3) Exact 5,000-character boundary succeeds without truncation
+        $exact5000 = str_repeat('C', 5000);
+        $this->postJson('/research/v21/control', [
+            'control' => 'ai_research',
+            'action' => 'start',
+            'preset' => 'quick',
+            'provider' => 'local_deterministic',
+            'objective' => $exact5000,
+        ])->assertOk()->assertJsonPath('objective', $exact5000);
+    }
 }

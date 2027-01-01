@@ -271,7 +271,7 @@ final class Mt5LaboratoryController extends Controller
         $validated = $request->validate([
             'control' => ['required', 'string', 'in:power_ai,data_gathering,ai_research,auto_trading,account,emergency_stop'],
             'action' => ['required', 'string', 'in:start,stop,pause,resume,status,refresh,detect,verify,configure_allocation,clear'],
-            'objective' => ['nullable', 'string', 'max:200'],
+            'objective' => ['nullable', 'string', 'max:5000'],
             'preset' => ['sometimes', 'string', 'in:quick,standard,deep,extended,custom'],
             'custom_minutes' => ['nullable', 'integer', 'min:1', 'max:120'],
             'provider' => ['sometimes', 'string', 'in:local_deterministic,nvidia_nim'],

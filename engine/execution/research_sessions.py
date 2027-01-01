@@ -1239,6 +1239,7 @@ def build_prioritized_candidate_plan(
     available_datasets: dict[str, dict[str, Any]],
     planned_count: int,
     strategy_scope: str | None = None,
+    objective: str | None = None,
     allow_explicit_replication: bool = False,
     replication_reason: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1532,8 +1533,16 @@ def build_prioritized_candidate_plan(
         | {mid for ap in mem_analysis["avoided_patterns"] for mid in (ap.get("memory_entry_ids") or [])}
     )
 
+    clean_objective_in = (objective or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     prior_context = {
         "adaptive_planner_version": "v2.1.3-memory-guided-v1",
+        "objective_passed_to_planner": bool(clean_objective_in),
+        "objective_char_count": len(clean_objective_in),
+        "objective_interpretation_note": (
+            "Research objective is recorded verbatim in manifest, session state, and report. "
+            "Local Deterministic mode plans candidates via structured scope filters and eligible historical "
+            "research memory (it does not interpret unrestricted natural-language prose like an LLM)."
+        ),
         "prior_trial_events_total": len(prior_events),
         "prior_unique_eval_fingerprints": len(seen_fingerprints),
         "prior_eligible_xauusd_memory_records": mem_analysis["eligible_memory_records_analyzed"],
@@ -2681,10 +2690,15 @@ def finalize_research_session(
     storage.atomic_write_json(report_json_rel, report, overwrite=True)
 
     # Readable Markdown report alongside JSON covering ALL Objective 4 items
+    raw_rep_obj = str(report.get("objective") or "")
+    is_multiline_obj = "\n" in raw_rep_obj or len(raw_rep_obj) > 140
     md_lines = [
         f"# CONFLUENCE AI Research Session Report — `{sid}`",
         "",
-        f"- **Objective:** {report['objective']}",
+    ]
+    if not is_multiline_obj:
+        md_lines.append(f"- **Objective:** {raw_rep_obj}")
+    md_lines.extend([
         f"- **Final Status:** `{effective_terminal}`",
         f"- **Actual Provider:** `{report['provider_actual']}` *(zero external LLM requests)*",
         f"- **Preset / Max Duration:** `{report['preset']}` (`{report['target_duration_minutes']} min`)",
@@ -2696,11 +2710,15 @@ def finalize_research_session(
         f"- **Cumulative Multiple-Testing (`N_trials`):** `{cumulative_n_trials}` unique configurations across all reconciled campaigns (`{xauusd_n_trials}` XAUUSD)",
         f"- **Memory Governance:** `{admitted_count}` admitted · `{rejected_mem_count}` rejected",
         "",
+    ])
+    if is_multiline_obj:
+        md_lines.extend(["## Research Objective", "", raw_rep_obj, ""])
+    md_lines.extend([
         "## Previous Research Findings Utilized",
         "",
         f"- Eligible prior XAUUSD memory records analyzed: `{prev_utilized.get('eligible_memory_records_analyzed', 0)}` "
         f"(holdout excluded: `{prior_ctx.get('holdout_memory_records_excluded', 0)}`, quarantined excluded: `{prior_ctx.get('quarantined_memory_records_excluded', 0)}`)",
-    ]
+    ])
     if avoided_patterns:
         md_lines.append(f"- Avoided negative patterns (`{len(avoided_patterns)}`):")
         for ap in avoided_patterns:

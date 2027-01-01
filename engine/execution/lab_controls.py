@@ -62,6 +62,7 @@ RESEARCH_DURATION_PRESETS_MINUTES: dict[str, int] = {
 }
 MIN_CUSTOM_RESEARCH_MINUTES = 1
 MAX_CUSTOM_RESEARCH_MINUTES = 120
+MAX_RESEARCH_OBJECTIVE_CHARS = 5000
 
 VALID_DATA_GATHERING_STATES = (
     "OFF",
@@ -1168,13 +1169,30 @@ class LabControlManager:
 
             dur_sec = minutes * 60
             sid = f"res-{uuid.uuid4().hex[:10]}"
-            clean_obj = (objective or "Evaluate deterministic XAUUSD strategies under execution-aware cost stress").strip()[:200]
+            raw_obj = (
+                "Evaluate deterministic XAUUSD strategies under execution-aware cost stress"
+                if objective is None or not str(objective).strip()
+                else str(objective)
+            )
+            clean_obj = raw_obj.replace("\r\n", "\n").replace("\r", "\n").strip()
+            if len(clean_obj) > MAX_RESEARCH_OBJECTIVE_CHARS:
+                return {
+                    "ok": False,
+                    "code": "objective_too_long",
+                    "max_length": MAX_RESEARCH_OBJECTIVE_CHARS,
+                    "provided_length": len(clean_obj),
+                    "message": (
+                        f"Research objective exceeds the {MAX_RESEARCH_OBJECTIVE_CHARS:,}-character limit "
+                        f"({len(clean_obj):,} characters provided). Shorten it before starting the session."
+                    ),
+                }
             desired_evals = planned_evaluations_for_preset(preset_key, minutes)
             candidates, prior_ctx = build_prioritized_candidate_plan(
                 storage=self.storage,
                 available_datasets=datasets,
                 planned_count=desired_evals,
                 strategy_scope=strategy_scope,
+                objective=clean_obj,
             )
             if not candidates:
                 dup_prev = int((prior_ctx.get("duplicates_prevented") or {}).get("count") or 0)
@@ -1324,10 +1342,11 @@ class LabControlManager:
             }
             sess_store.save_session(session_record)
             eb_store.resume(reason=f"v213_research_start:{sid}")
+            first_obj_line = next((ln.strip() for ln in clean_obj.splitlines() if ln.strip()), clean_obj)[:180]
             eb_store.set_state(
                 EngineBWorkloadState.QUEUED,
                 task_id=sid,
-                summary=clean_obj,
+                summary=first_obj_line,
                 research_phase=ResearchOrchestrationPhase.MANIFEST_REGISTRATION,
             )
 

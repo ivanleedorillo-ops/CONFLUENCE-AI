@@ -640,3 +640,89 @@ def test_v213_non_destructive_memory_metadata_correction_preserves_original_log(
     assert len(analysis["promising_patterns"]) == 1
     assert analysis["promising_patterns"][0]["memory_entry_id"] == "mem-legacy-01"
     assert analysis["promising_patterns"][0]["strategy_name"] == "breakout"
+
+
+# ---------------------------------------------------------------------------
+# 7. Multiline Long Research Objective Preservation & 5,000-Char Boundary
+# ---------------------------------------------------------------------------
+def test_v213_multiline_long_research_objective_preservation_cli_b64_and_boundaries(tmp_path: Path):
+    import base64
+    import subprocess
+    import sys
+
+    storage = ResearchStorage(tmp_path / "long_objective_lab")
+    _write_xauusd_parquet(storage, timeframe="H1", bars_pre=420, bars_post_holdout=20, seed=77)
+    ctrl = LabControlManager(storage)
+    sess_store = ResearchSessionStore(storage)
+
+    # 1) Boundary > 5,000 characters MUST be explicitly rejected (zero silent truncation!)
+    too_long = "A" * 5001
+    rej = ctrl.ai_research_control("start", objective=too_long, preset="quick", spawn_worker=False)
+    assert rej["ok"] is False
+    assert rej["code"] == "objective_too_long"
+    assert rej["provided_length"] == 5001
+    assert rej["max_length"] == 5000
+
+    # 2) Exact 5,000-character multiline objective MUST be accepted cleanly
+    exact_5000 = ("Paragraph 1: Investigate XAUUSD H1 breakout & volatility-filtered trend.\n\n" + ("X" * 4930))[:5000]
+    assert len(exact_5000) == 5000
+    ok_5000 = ctrl.ai_research_control("start", objective=exact_5000, preset="quick", spawn_worker=False)
+    assert ok_5000["ok"] is True
+    assert ok_5000["objective"] == exact_5000
+    assert ctrl.ai_research_control("stop", spawn_worker=False)["ok"] is True
+
+    # 3) Realistic 4,700+ char multi-paragraph objective via CLI `--objective-b64` preserves paragraphs,
+    #    quotes, symbols, and Unicode losslessly through manifest, session, planner, report.json & report.md!
+    paragraph_block = (
+        "Phase 1 — Adaptive Hypothesis Focus (XAUUSD H1/H4)\n"
+        "- Evaluate volatility-filtered trend & breakout refinements under 1.5x–2.0x spread/slippage stress.\n"
+        "- Keep drawdown strictly below 5.0% demo ceiling and verify trades ≥ 30 per split.\n"
+        "- Notes: preserve \"quoted parameters\", $10,000 virtual capital, and zero sealed holdout access.\n\n"
+    )
+    long_multiline = (paragraph_block * 14).strip()
+    assert 4000 <= len(long_multiline) <= 5000
+    assert "\n\n" in long_multiline
+
+    b64_payload = base64.b64encode(long_multiline.encode("utf-8")).decode("ascii")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "engine.cli",
+            "--data-root",
+            str(storage.root),
+            "v21-control",
+            "--control",
+            "ai_research",
+            "--action",
+            "start",
+            "--preset",
+            "quick",
+            "--objective-b64",
+            b64_payload,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cli_res = json.loads(proc.stdout)
+    assert cli_res["ok"] is True, cli_res
+    sid = str(cli_res["session_id"])
+    assert cli_res["objective"] == long_multiline
+
+    # Verify manifest & planner received the complete objective verbatim
+    manifest = json.loads(storage.resolve_safe_path(sess_store.manifest_file_rel(sid)).read_text(encoding="utf-8"))
+    assert manifest["objective"] == long_multiline
+    assert manifest["prior_evidence_context"]["objective_passed_to_planner"] is True
+    assert manifest["prior_evidence_context"]["objective_char_count"] == len(long_multiline)
+    assert "does not interpret unrestricted natural-language" in manifest["prior_evidence_context"]["objective_interpretation_note"]
+
+    # Execute session through Engine B and verify complete objective in report.json & report.md
+    assert run_engine_b_process(storage=storage, poll_interval_seconds=0.05, max_ticks=6)["ok"] is True
+    report = sess_store.load_report(sid)
+    assert report is not None and report["status"] == "COMPLETED"
+    assert report["objective"] == long_multiline
+    md_text = storage.resolve_safe_path(sess_store.report_md_rel(sid)).read_text(encoding="utf-8")
+    assert "## Research Objective" in md_text
+    assert long_multiline in md_text
+

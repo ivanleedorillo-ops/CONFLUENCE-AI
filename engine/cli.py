@@ -335,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     v21c.add_argument("--action", required=True, choices=["start", "stop", "pause", "resume", "status", "refresh", "detect", "verify", "configure_allocation", "clear"])
     v21c.add_argument("--spawn-workers", action="store_true")
     v21c.add_argument("--objective", default=None)
+    v21c.add_argument("--objective-b64", default=None)
     v21c.add_argument("--preset", default="standard", choices=["quick", "standard", "deep", "extended", "custom"])
     v21c.add_argument("--custom-minutes", type=int, default=None)
     v21c.add_argument("--provider", default="local_deterministic", choices=["local_deterministic", "nvidia_nim"])
@@ -1490,9 +1491,17 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(res, exit_code=0 if res.get("ok") else 1)
 
         if args.control == "ai_research":
+            resolved_objective = args.objective
+            if args.objective_b64 is not None:
+                import base64 as _b64
+
+                try:
+                    resolved_objective = _b64.b64decode(str(args.objective_b64).encode("ascii"), validate=True).decode("utf-8")
+                except Exception as exc:
+                    return _emit({"ok": False, "code": "invalid_objective_encoding", "message": f"Invalid base64 objective payload: {exc}"}, exit_code=1)
             res = ctrl.ai_research_control(
                 args.action,
-                objective=args.objective,
+                objective=resolved_objective,
                 preset=args.preset,
                 custom_minutes=args.custom_minutes,
                 provider=args.provider,

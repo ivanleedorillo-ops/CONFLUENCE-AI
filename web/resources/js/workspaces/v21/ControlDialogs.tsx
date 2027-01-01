@@ -9,6 +9,8 @@ import {
     type V21TraderWorkspacePayload,
 } from '../../design-system/types';
 
+const MAX_RESEARCH_OBJECTIVE_CHARS = 5000;
+
 export function StartResearchDialog({
     open,
     busy,
@@ -76,17 +78,40 @@ export function StartResearchDialog({
 
                 <div className="mt-4 space-y-4 text-xs">
                     <div>
-                        <label htmlFor="res-objective" className="block font-bold mb-1" style={{ color: 'var(--text-primary)' }}>
-                            Research objective
-                        </label>
-                        <input
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                            <label htmlFor="res-objective" className="block font-bold" style={{ color: 'var(--text-primary)' }}>
+                                Research objective
+                            </label>
+                            <span
+                                id="res-objective-counter"
+                                aria-live="polite"
+                                className="font-mono text-[11px] tabular-nums"
+                                style={{
+                                    color:
+                                        objective.length >= MAX_RESEARCH_OBJECTIVE_CHARS
+                                            ? 'var(--warning)'
+                                            : objective.length >= MAX_RESEARCH_OBJECTIVE_CHARS * 0.9
+                                            ? 'var(--warning)'
+                                            : 'var(--text-muted)',
+                                }}
+                            >
+                                {objective.length.toLocaleString()} / {MAX_RESEARCH_OBJECTIVE_CHARS.toLocaleString()}
+                            </span>
+                        </div>
+                        <textarea
                             id="res-objective"
+                            rows={6}
                             value={objective}
                             onChange={(e) => setObjective(e.target.value)}
-                            maxLength={200}
-                            className="w-full rounded-lg border px-3 py-2 text-sm"
+                            maxLength={MAX_RESEARCH_OBJECTIVE_CHARS}
+                            aria-describedby="res-objective-counter res-objective-help"
+                            placeholder="Describe the research objective, hypotheses to test, cost-stress focus, or failure modes to investigate…"
+                            className="w-full rounded-lg border px-3 py-2 text-sm leading-relaxed resize-y overflow-y-auto whitespace-pre-wrap break-words min-h-[8.5rem] max-h-72"
                             style={{ background: 'var(--bg-surface-2)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
                         />
+                        <p id="res-objective-help" className="mt-1 mb-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            Paragraphs and line breaks are preserved verbatim in the session manifest and report. Local Deterministic mode plans evaluations using structured scope filters and eligible historical memory (it does not interpret unrestricted prose like an LLM).
+                        </p>
                     </div>
 
                     <div>
@@ -562,24 +587,59 @@ export function ResearchSessionReportModal({
                 className="cf-card w-full max-w-5xl max-h-[92vh] overflow-y-auto p-5 sm:p-6 space-y-5"
                 style={{ boxShadow: 'var(--shadow-elevated)' }}
             >
-                <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                        <span className="eyebrow-rule">Research Session Report</span>
-                        <h2 id="research-report-title" className="font-editorial text-2xl mt-1 m-0" style={{ color: 'var(--text-primary)' }}>
-                            {report?.objective ?? String(liveSession?.objective ?? `Session ${sessionId}`)}
-                        </h2>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
-                            <span>ID: {sessionId}</span>
-                            {report && <StatusBadge label={report.status} tone={statusTone(report.status)} compact />}
-                            {!report && liveSession && (
-                                <StatusBadge label={String(liveSession.state ?? 'IN PROGRESS')} tone={statusTone(String(liveSession.state ?? ''))} compact />
+                {(() => {
+                    const fullObj = (report?.objective ?? (liveSession?.objective ? String(liveSession.objective) : '')).trim();
+                    const firstLine = fullObj.split(/\r?\n/).find((ln) => ln.trim().length > 0)?.trim() ?? '';
+                    const isLongOrMultiline = fullObj.includes('\n') || fullObj.length > 140;
+                    const headingText = !fullObj
+                        ? `Session ${sessionId}`
+                        : isLongOrMultiline
+                        ? firstLine.length > 120
+                            ? `${firstLine.slice(0, 120)}…`
+                            : firstLine
+                        : fullObj;
+                    return (
+                        <>
+                            <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                    <span className="eyebrow-rule">Research Session Report</span>
+                                    <h2 id="research-report-title" className="font-editorial text-2xl mt-1 m-0 break-words" style={{ color: 'var(--text-primary)' }}>
+                                        {headingText}
+                                    </h2>
+                                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
+                                        <span>ID: {sessionId}</span>
+                                        {report && <StatusBadge label={report.status} tone={statusTone(report.status)} compact />}
+                                        {!report && liveSession && (
+                                            <StatusBadge label={String(liveSession.state ?? 'IN PROGRESS')} tone={statusTone(String(liveSession.state ?? ''))} compact />
+                                        )}
+                                    </div>
+                                </div>
+                                <button type="button" onClick={onClose} aria-label="Close session report" className="cf-btn cf-btn-ghost p-1.5 min-h-0">
+                                    <IconX size={16} />
+                                </button>
+                            </div>
+                            {fullObj && isLongOrMultiline && (
+                                <div className="cf-card-soft p-3.5 space-y-1.5 text-xs">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
+                                            Complete Research Objective
+                                        </span>
+                                        <span className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                                            {fullObj.length.toLocaleString()} chars
+                                        </span>
+                                    </div>
+                                    <div
+                                        data-testid="report-full-objective"
+                                        className="whitespace-pre-wrap break-words leading-relaxed max-h-60 overflow-y-auto pr-1"
+                                        style={{ color: 'var(--text-secondary)' }}
+                                    >
+                                        {fullObj}
+                                    </div>
+                                </div>
                             )}
-                        </div>
-                    </div>
-                    <button type="button" onClick={onClose} aria-label="Close session report" className="cf-btn cf-btn-ghost p-1.5 min-h-0">
-                        <IconX size={16} />
-                    </button>
-                </div>
+                        </>
+                    );
+                })()}
 
                 {loading && (
                     <div className="cf-card-soft p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>

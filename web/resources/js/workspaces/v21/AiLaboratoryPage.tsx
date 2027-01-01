@@ -253,7 +253,7 @@ export default function AiLaboratoryPage({
                                         </span>
                                     )}
                                 </div>
-                                <p className="mt-1 mb-0 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                                <p className="mt-1 mb-0 text-xs whitespace-pre-wrap break-words line-clamp-2 max-w-3xl" style={{ color: 'var(--text-secondary)' }}>
                                     {resCtrl?.objective ?? 'No active research session. Start a 5, 15, 30, or 60-minute local deterministic XAUUSD session.'}
                                 </p>
                             </div>
@@ -412,7 +412,9 @@ export default function AiLaboratoryPage({
                                         >
                                             <div className="min-w-0 flex-1">
                                                 <div className="font-bold flex flex-wrap items-center gap-2">
-                                                    <span>{h.objective ?? 'Research session'}</span>
+                                                    <span className="line-clamp-2 whitespace-pre-wrap break-words">
+                                                        {h.objective ?? 'Research session'}
+                                                    </span>
                                                     {h.session_id && (
                                                         <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
                                                             {h.session_id}
