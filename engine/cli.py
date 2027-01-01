@@ -330,6 +330,25 @@ def main(argv: list[str] | None = None) -> int:
     eb_hyb.add_argument("--authorization-id", required=True)
     eb_hyb.add_argument("--pacing-seconds", type=float, default=3.0)
 
+    pb2 = sub.add_parser(
+        "phase-b2-diag",
+        help="Execute one bounded Phase B.2 structured-schema diagnostic (1 req, <=2,500 tok, synthetic only).",
+    )
+    pb2.add_argument("--authorization-id", required=True)
+    pb2.add_argument("--model", default="nvidia/nemotron-3.5-lightning-30b-a3b")
+    pb2.add_argument("--job-id", default=None)
+    pb2.add_argument("--max-tokens", type=int, default=2500)
+    pb2.add_argument("--max-output-tokens", type=int, default=1200)
+    pb2.add_argument("--ttl-seconds", type=int, default=300)
+
+    cb_rst = sub.add_parser(
+        "nvidia-cb-reset-audited",
+        help="Perform one strictly audited circuit-breaker reset (3 -> 0) after verifying zero active grants/jobs.",
+    )
+    cb_rst.add_argument("--authorization-id", required=True)
+    cb_rst.add_argument("--reason", required=True)
+    cb_rst.add_argument("--previous-failure-summary", default=None)
+
     pc_run = sub.add_parser(
         "phase-c-run",
         help="Execute one bounded production five-agent hybrid research cycle (Phase C live verification).",
@@ -1502,6 +1521,39 @@ def main(argv: list[str] | None = None) -> int:
             )
         finally:
             lock.release()
+
+    if args.command == "phase-b2-diag":
+        from agents.hybrid_orchestrator import run_phase_b2_structured_diagnostic
+
+        report = run_phase_b2_structured_diagnostic(
+            storage=storage,
+            model=args.model,
+            authorization_id=args.authorization_id,
+            job_id=args.job_id,
+            is_mock=False,
+            write_structured_output_marker=True,
+            enforce_min_interval=True,
+            max_tokens_budget=int(args.max_tokens),
+            max_output_tokens=int(args.max_output_tokens),
+            ttl_seconds=int(args.ttl_seconds),
+        )
+        return _emit(report, exit_code=0 if report.get("all_10_gates_passed") else 1)
+
+    if args.command == "nvidia-cb-reset-audited":
+        gs = ExternalGrantStore(storage)
+        if gs.snapshot().get("active_grant") is not None:
+            return _emit({"ok": False, "error": "Refusing CB reset: active external grant exists."}, exit_code=1)
+        wk = BackgroundResearchWorker(storage)
+        running_jobs = [j.job_id for j in wk.load_queue() if j.status == "running"]
+        if running_jobs:
+            return _emit({"ok": False, "error": f"Refusing CB reset: running queue jobs exist: {running_jobs}"}, exit_code=1)
+        ledger = SharedBudgetLedger(storage)
+        rec = ledger.reset_consecutive_failures_audited(
+            authorization_id=args.authorization_id,
+            reason=args.reason,
+            previous_failure_summary=args.previous_failure_summary,
+        )
+        return _emit({"ok": True, "reset_record": rec})
 
     if args.command == "phase-c-run":
         from agents.hybrid_orchestrator import run_hybrid_five_agent_session

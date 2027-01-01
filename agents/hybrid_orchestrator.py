@@ -46,6 +46,7 @@ from agents.phase_c_prompts import (
     audit_prompt_against_v53_contract,
     build_backtest_reviewer_v53_prompt,
     build_market_analyst_v53_prompt,
+    build_phase_b2_diagnostic_prompt,
     build_research_coordinator_v53_prompt,
     build_risk_analyst_v53_prompt,
     build_strategy_researcher_v53_prompt,
@@ -55,15 +56,23 @@ from agents.providers.bounded_transport import (
     DEFAULT_INTER_AGENT_PACING_SECONDS,
     DEFAULT_NVIDIA_CHAT_ENDPOINT,
     LEGACY_QWEN_STREAMING_MARKER_REL,
+    STREAMING_DIAGNOSTIC,
     STREAMING_RESEARCH,
     Incomplete,
+    build_model_structured_output_marker,
     build_model_workflow_marker,
     get_model_capabilities,
     pace_between_sequential_requests,
     streaming_verification_marker_rel,
+    structured_output_verification_marker_rel,
     verify_model_streaming_marker,
+    verify_model_structured_output_marker,
     verify_model_workflow_marker,
     workflow_verification_marker_rel,
+)
+from agents.providers.structured_schema import (
+    build_provider_response_format_for_role,
+    estimate_schema_overhead_tokens,
 )
 from agents.providers.nvidia_nim import (
     NimRequestDiagnosticsError,
@@ -78,6 +87,7 @@ from agents.statistical_audit import (
 )
 from agents.structured_contracts import (
     CONTRACT_SCHEMA_VERSION,
+    build_streaming_diagnostic_package,
     validate_agent_contract_response,
 )
 from agents.worker import BackgroundResearchWorker, QueuedResearchJob, _job_config_dict
@@ -167,8 +177,8 @@ def expected_reasoning_config_for_model(model: str) -> dict[str, Any] | None:
     caps = get_model_capabilities(model)
     if caps is None:
         return None
-    if caps.get("reasoning_control_mode") == "nemotron_chat_template_kwargs":
-        return {"chat_template_kwargs": {"enable_thinking": False}}
+    if isinstance(caps.get("reasoning"), dict) and caps["reasoning"]:
+        return dict(caps["reasoning"])
     return None
 
 
@@ -867,6 +877,452 @@ def build_hybrid_session_report(
     return report, "\n".join(md_lines) + "\n"
 
 
+def run_phase_b2_structured_diagnostic(
+    *,
+    storage: ResearchStorage,
+    model: str = DEFAULT_HYBRID_MODEL,
+    authorization_id: str,
+    job_id: str | None = None,
+    http_client: httpx.Client | None = None,
+    is_mock: bool = False,
+    write_structured_output_marker: bool = True,
+    enforce_min_interval: bool = True,
+    max_tokens_budget: int = 2500,
+    max_output_tokens: int = 1200,
+    ttl_seconds: int = 300,
+) -> dict[str, Any]:
+    """Execute one bounded Phase B.2 structured-schema diagnostic (`STREAMING_DIAGNOSTIC`, 1 req, <=2,500 tok).
+
+    Verifies OpenAI-compatible `response_format={"type": "json_schema", "json_schema": {"strict": True, ...}}`
+    on the target model using strictly synthetic diagnostic evidence (`synth-stream-diag-v53-001`),
+    measures whether schema tokens affect provider `prompt_tokens`, checks all 10 Part 9 pass gates,
+    and writes the model-isolated structured-output verification marker ONLY on genuine live 10/10 PASS.
+    """
+    import math as _math
+
+    started_dt = datetime.now(timezone.utc)
+    started_iso = started_dt.isoformat()
+    started_wall = time.perf_counter()
+    jid = job_id or f"job-b2diag-{uuid.uuid4().hex[:10]}"
+
+    storage.ensure_structure()
+    ledger = SharedBudgetLedger(storage)
+    grant_store = ExternalGrantStore(storage)
+    worker = BackgroundResearchWorker(storage)
+
+    qwen_marker_path = storage.resolve_safe_path(LEGACY_QWEN_STREAMING_MARKER_REL)
+    qwen_sha_before = hashlib.sha256(qwen_marker_path.read_bytes()).hexdigest() if qwen_marker_path.is_file() else None
+    diag_marker_path = storage.resolve_safe_path(streaming_verification_marker_rel(model))
+    diag_sha_before = hashlib.sha256(diag_marker_path.read_bytes()).hexdigest() if diag_marker_path.is_file() else None
+
+    pkg = build_streaming_diagnostic_package()
+    sys_p, usr_p = build_phase_b2_diagnostic_prompt(pkg)
+    rf_spec = build_provider_response_format_for_role(
+        "market_analyst",
+        model=model,
+        expected_numeric_facts=pkg["expected_numeric_facts"],
+        schema_name_override="market_analyst",
+    )
+    prompt_bytes = len(sys_p.encode("utf-8")) + len(usr_p.encode("utf-8"))
+    schema_bytes = int(rf_spec["response_format_bytes"])
+    # Pre-Phase B.2 conservative schema overhead bound (never assumes 0 before live measurement!)
+    pre_schema_overhead = estimate_schema_overhead_tokens(schema_bytes, schema_charged_in_prompt_tokens=None)
+    pre_input_est = prompt_bytes + 128 + int(pre_schema_overhead["reserved_schema_tokens"])
+    eff_max_out_expected = min(int(max_output_tokens), int(max_tokens_budget) - pre_input_est)
+
+    pre_ledger = ledger._read_doc_unlocked()
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    pre_today = ledger._day_accounting(pre_ledger, today_utc)
+    pre_unres_count = len(pre_ledger.get("unresolved_requests") or [])
+    pre_unres_tokens = sum(int(u.get("reserved_tokens") or 0) for u in (pre_ledger.get("unresolved_requests") or []))
+
+    grant_obj: Any = None
+    reservation: Any = None
+    provider: NvidiaNimProvider | None = None
+    usage_rec: Any = None
+    raw_text = ""
+    audit: Any = None
+    halted_error: dict[str, Any] | None = None
+    failure_classification: FailureClassification | None = None
+    passed_run = False
+    structured_marker_written: str | None = None
+    schema_charged_in_prompt_tokens: bool | None = None
+    observed_schema_prompt_overhead_tokens: int | None = None
+
+    try:
+        if eff_max_out_expected < 400:
+            raise HybridStageError(
+                f"Insufficient Phase B.2 diagnostic output headroom ({eff_max_out_expected} tok available in {max_tokens_budget} budget; prompt={prompt_bytes}B, schema={schema_bytes}B).",
+                stage_id="PREPARING_EVIDENCE",
+                classification="budget_rejection",
+                count_as_provider_failure=False,
+            )
+
+        pkg_sha = hashlib.sha256(json.dumps(pkg, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        existing_queue = worker.load_queue()
+        qjob = QueuedResearchJob(
+            job_id=jid,
+            job_key=f"b2diag:{jid}",
+            experiment_fingerprint="pending",
+            dataset_path=pkg["package_id"],
+            symbol="SYNTH_FX",
+            timeframe="H4",
+            strategy_override="phase_b2_structured_schema_diagnostic",
+            requested_provider="nvidia_nim",
+            model_override=model,
+            random_seed=42,
+            max_rounds=1,
+            experiment_name=f"CONFLUENCE AI Phase B.2 Structured Schema Diagnostic ({model})",
+            max_requests=1,
+            token_budget=int(max_tokens_budget),
+            max_completion_tokens=int(max_output_tokens),
+            timeout_seconds=float(STREAMING_DIAGNOSTIC.absolute),
+            deadline_seconds=float(ttl_seconds),
+            reasoning_mode="auto",
+            dataset_id=pkg["package_id"],
+            dataset_sha256=pkg_sha,
+            unlock_final_holdout=False,
+            status="running",
+            started_at_utc=started_iso,
+            heartbeat_utc=started_iso,
+        )
+        cfg_fp = compute_job_config_fingerprint(_job_config_dict(qjob))
+        qjob.config_fingerprint = cfg_fp
+        qjob.experiment_fingerprint = cfg_fp[:16]
+
+        grant_obj = grant_store.issue_grant_v2(
+            operation_id=authorization_id,
+            job_id=jid,
+            config_fingerprint=cfg_fp,
+            provider="nvidia_nim",
+            model=model,
+            dataset_id=pkg["package_id"],
+            dataset_sha256=pkg_sha,
+            strategy="phase_b2_structured_schema_diagnostic",
+            authorized_request_categories=[ExternalRequestCategory.CHAT_COMPLETION_INFERENCE.value],
+            max_catalog_requests=0,
+            max_inference_requests=1,
+            max_total_http_requests=1,
+            max_tokens=int(max_tokens_budget),
+            max_concurrency=1,
+            automatic_retries=0,
+            ttl_seconds=int(ttl_seconds),
+            authorized_payload_categories=["synthetic_transport_diagnostic_only"],
+            operator_authorization_ref=authorization_id,
+            research_only_authority=True,
+            execution_authority="DENIED",
+        )
+        grant_store.mark_started(grant_obj.grant_id, job_id=jid)
+        qjob.grant_id = grant_obj.grant_id
+        worker.save_queue([*existing_queue, qjob])
+
+        reservation = ledger.reserve_job_budget(
+            source="background_worker",
+            job_id=jid,
+            requests_needed=1,
+            catalog_requests_needed=0,
+            tokens_needed=int(max_tokens_budget),
+            enforce_min_interval=enforce_min_interval,
+        )
+
+        cfg = NvidiaNimConfig(
+            enabled=True,
+            base_url=DEFAULT_NVIDIA_CHAT_ENDPOINT.rsplit("/chat/completions", 1)[0],
+            model=model,
+            timeout_seconds=float(STREAMING_DIAGNOSTIC.absolute),
+            experiment_deadline_seconds=float(ttl_seconds),
+            request_profile=STREAMING_DIAGNOSTIC,
+            stream=True,
+            allow_live_streaming=not is_mock,
+            max_retries=0,
+            min_request_interval_seconds=0.0 if is_mock else 0.5,
+            allow_external_transmission=True,
+            max_requests_per_cycle=1,
+            token_budget_per_cycle=int(max_tokens_budget),
+            daily_request_budget=25,
+            daily_token_budget=50000,
+            max_completion_tokens=int(max_output_tokens),
+            reasoning_mode="auto",
+            structured_output_mode="json_schema_strict",
+            separate_validation_from_transport_accounting=True,
+            allow_markdown_json_fence=False,
+        )
+        provider = NvidiaNimProvider(
+            config=cfg,
+            http_client=http_client,
+            storage=storage,
+            budget_ledger=ledger,
+            budget_job_id=jid,
+            budget_source="background_worker",
+            grant_store=grant_store,
+            grant_id=grant_obj.grant_id,
+            grant_job_id=jid,
+            grant_config_fingerprint=cfg_fp,
+            grant_dataset_sha256=pkg_sha,
+        )
+
+        raw_text, usage_rec = provider._post_chat_completion(
+            system_prompt=sys_p,
+            user_prompt=usr_p,
+            model=model,
+            max_tokens=int(max_output_tokens),
+            apply_reasoning_control=True,
+            agent_role=None,
+            response_format=rf_spec["response_format"],
+            schema_overhead_tokens=int(pre_schema_overhead["reserved_schema_tokens"]),
+        )
+
+        audit = validate_agent_contract_response(
+            raw_text,
+            expected_role="market_analyst",
+            known_evidence_ids=set(pkg["evidence_ids"]),
+            allow_single_markdown_fence=False,
+            expected_numeric_facts=pkg["expected_numeric_facts"],
+        )
+        if usage_rec.request_id and not usage_rec.tokens_estimated:
+            try:
+                ledger.mark_structured_validation(
+                    request_id=usage_rec.request_id,
+                    valid=audit.overall_valid,
+                    normalization_classification=audit.normalization_classification,
+                    validation_state="VALIDATED" if audit.overall_valid else "INVALID_RESPONSE_SCHEMA",
+                )
+            except Exception:
+                pass
+
+        # Empirically determine whether hosted NIM charged schema tokens in `prompt_tokens`:
+        # Prompt text alone (~700-950 B) at conservative 1.8 B/tok + 80 chat-template tokens is upper bound for prompt-only.
+        prompt_only_upper = _math.ceil(prompt_bytes / 1.8) + 80
+        obs_p_tok = int(usage_rec.prompt_tokens)
+        if obs_p_tok <= prompt_only_upper:
+            schema_charged_in_prompt_tokens = False
+            observed_schema_prompt_overhead_tokens = 0
+        else:
+            schema_charged_in_prompt_tokens = True
+            est_prompt_only_mid = _math.ceil(prompt_bytes / 3.0) + 48
+            observed_schema_prompt_overhead_tokens = max(0, obs_p_tok - est_prompt_only_mid)
+
+        if not audit.overall_valid:
+            failure_classification = classify_contract_rejection(audit.rejection_reasons)
+            halted_error = {
+                "stage": "RESPONSE_VALIDATION",
+                "classification": failure_classification,
+                "message": f"Phase B.2 response rejected by strict validator: {audit.rejection_reasons}",
+                "rejection_reasons": audit.rejection_reasons,
+            }
+        else:
+            passed_run = True
+
+    except NimRequestDiagnosticsError as exc:
+        failure_classification = classify_nim_exception(exc)
+        if exc.usage_record is not None:
+            usage_rec = exc.usage_record
+        halted_error = {
+            "stage": exc.request_stage or "MARKET_ANALYST",
+            "classification": failure_classification,
+            "error_type": type(exc).__name__,
+            "message": sanitize_error_text(str(exc)),
+            "error_category": exc.error_category,
+            "transport_failure_type": exc.transport_failure_type,
+            "http_status": exc.http_status,
+            "provider_error": exc.provider_error,
+            "request_id": exc.request_id,
+        }
+    except Exception as exc:
+        failure_classification = classify_nim_exception(exc)
+        halted_error = {
+            "stage": "PREPARING_EVIDENCE",
+            "classification": failure_classification,
+            "error_type": type(exc).__name__,
+            "message": sanitize_error_text(str(exc)),
+        }
+    finally:
+        if grant_obj is not None:
+            try:
+                grant_store.revoke_grant(
+                    grant_obj.grant_id,
+                    reason="phase_b2_structured_diagnostic_completed" if passed_run else f"phase_b2_failed:{failure_classification}",
+                    terminal_status="consumed_completed" if passed_run else "revoked",
+                )
+            except Exception:
+                pass
+        if reservation is not None:
+            try:
+                ledger.commit_job_outcome(
+                    reservation_id=reservation.reservation_id,
+                    succeeded=passed_run,
+                    actual_requests=provider.budget.requests_dispatched if provider else 0,
+                    actual_tokens=provider.budget.tokens_used if provider else 0,
+                    requests_already_reconciled_per_call=True,
+                    record_failure_streak=True,
+                )
+            except Exception:
+                pass
+        if grant_obj is not None:
+            def _fin_b2(j: QueuedResearchJob) -> None:
+                j.status = "completed" if passed_run else "failed"
+                j.finished_at_utc = datetime.now(timezone.utc).isoformat()
+                j.result_persisted = True
+                if not passed_run and halted_error:
+                    j.error_message = sanitize_error_text(str(halted_error.get("message")))
+            try:
+                worker.mutate_job_atomic(jid, _fin_b2)
+            except Exception:
+                pass
+
+    total_wall_s = round(time.perf_counter() - started_wall, 2)
+    post_ledger = ledger._read_doc_unlocked()
+    post_today = ledger._day_accounting(post_ledger, today_utc)
+    post_grant = grant_store.get_grant(grant_obj.grant_id) if grant_obj is not None else None
+    post_unres_count = len(post_ledger.get("unresolved_requests") or [])
+    post_unres_tokens = sum(int(u.get("reserved_tokens") or 0) for u in (post_ledger.get("unresolved_requests") or []))
+    qwen_sha_after = hashlib.sha256(qwen_marker_path.read_bytes()).hexdigest() if qwen_marker_path.is_file() else None
+    diag_sha_after = hashlib.sha256(diag_marker_path.read_bytes()).hexdigest() if diag_marker_path.is_file() else None
+
+    trace = dict(usage_rec.transport or {}) if usage_rec is not None else {}
+    gates_10: dict[str, bool] = {
+        "01_http_200": usage_rec is not None and usage_rec.status_code == 200,
+        "02_complete_streaming_response": (
+            usage_rec is not None
+            and usage_rec.finish_reason == "stop"
+            and int(trace.get("content_chunks_received") or 0) > 0
+        ),
+        "03_correct_model_identity": usage_rec is not None and usage_rec.model == model,
+        "04_authoritative_token_usage": (
+            usage_rec is not None
+            and (not usage_rec.tokens_estimated)
+            and int(usage_rec.prompt_tokens) > 0
+            and int(usage_rec.completion_tokens) > 0
+            and int(usage_rec.total_tokens) == int(usage_rec.prompt_tokens) + int(usage_rec.completion_tokens)
+        ),
+        "05_valid_raw_json": audit is not None and bool(audit.raw_validation_passed) and audit.normalization_classification == "RAW_JSON_ACCEPTED",
+        "06_strict_pydantic_validation": audit is not None and bool(audit.semantic_validation_passed),
+        "07_evidence_guard_compliance": audit is not None and bool(audit.evidence_guard_passed),
+        "08_exact_synthetic_numerical_facts": audit is not None and bool((audit.numeric_checks or {}).get("all_matched")),
+        "09_correct_budget_reconciliation": (
+            usage_rec is not None
+            and (not usage_rec.tokens_estimated)
+            and (not usage_rec.budget_exceeded_reservation)
+            and post_unres_count == pre_unres_count
+            and post_unres_tokens == pre_unres_tokens
+            and int(post_today.get("confirmed_tokens") or 0) == int(pre_today.get("confirmed_tokens") or 0) + int(usage_rec.total_tokens)
+        ),
+        "10_clean_grant_closure": (
+            post_grant is not None
+            and post_grant.status == "consumed_completed"
+            and grant_store.snapshot().get("active_grant") is None
+        ),
+    }
+    all_10_passed = bool(passed_run and all(gates_10.values()))
+
+    if all_10_passed and (not is_mock) and write_structured_output_marker and usage_rec is not None and audit is not None:
+        so_rel = structured_output_verification_marker_rel(model)
+        so_marker = build_model_structured_output_marker(
+            model=model,
+            authorization_id=authorization_id,
+            job_id=jid,
+            grant_id=grant_obj.grant_id,
+            request_id=str(usage_rec.request_id),
+            package_id=pkg["package_id"],
+            contract_schema_version=CONTRACT_SCHEMA_VERSION,
+            reasoning_config=expected_reasoning_config_for_model(model) or {},
+            schema_name=rf_spec["schema_name"],
+            schema_sha256=rf_spec["schema_sha256"],
+            schema_bytes=schema_bytes,
+            prompt_bytes=prompt_bytes,
+            first_content_ms=trace.get("first_content_ms"),
+            total_ms=trace.get("total_ms"),
+            prompt_tokens=int(usage_rec.prompt_tokens),
+            completion_tokens=int(usage_rec.completion_tokens),
+            total_tokens=int(usage_rec.total_tokens),
+            schema_charged_in_prompt_tokens=bool(schema_charged_in_prompt_tokens),
+            observed_schema_prompt_overhead_tokens=int(observed_schema_prompt_overhead_tokens or 0),
+            normalization_classification=audit.normalization_classification,
+            raw_response_sha256=audit.raw_sha256,
+            provider="nvidia_nim",
+            endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
+            transport_profile=STREAMING_DIAGNOSTIC.name,
+        )
+        storage.atomic_write_json(so_rel, so_marker, overwrite=True)
+        structured_marker_written = so_rel.as_posix()
+
+    return {
+        "schema_version": "v2.2.0-phase-b2-diagnostic-v1",
+        "authorization_id": authorization_id,
+        "job_id": jid,
+        "grant_id": grant_obj.grant_id if grant_obj is not None else None,
+        "provider": "mock_sse_streaming" if is_mock else "nvidia_nim",
+        "model": model,
+        "is_mock": is_mock,
+        "package_id": pkg["package_id"],
+        "verdict": "PASSED" if all_10_passed else "FAILED",
+        "all_10_gates_passed": all_10_passed,
+        "gates_10": gates_10,
+        "failure_classification": failure_classification,
+        "halted_error": halted_error,
+        "started_at_utc": started_iso,
+        "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "total_wall_seconds": total_wall_s,
+        "schema_metadata": {
+            "schema_name": rf_spec["schema_name"],
+            "schema_sha256": rf_spec["schema_sha256"],
+            "response_format_bytes": schema_bytes,
+            "schema_only_bytes": rf_spec["schema_only_bytes"],
+            "max_depth": rf_spec["max_depth"],
+            "stripped_keywords": rf_spec["stripped_keywords"],
+            "prompt_bytes": prompt_bytes,
+            "pre_dispatch_schema_overhead_reserved": int(pre_schema_overhead["reserved_schema_tokens"]),
+            "schema_charged_in_prompt_tokens": schema_charged_in_prompt_tokens,
+            "observed_schema_prompt_overhead_tokens": observed_schema_prompt_overhead_tokens,
+        },
+        "usage": {
+            "request_id": usage_rec.request_id if usage_rec else None,
+            "http_status": usage_rec.status_code if usage_rec else None,
+            "returned_model": usage_rec.model if usage_rec else None,
+            "finish_reason": usage_rec.finish_reason if usage_rec else None,
+            "prompt_tokens": int(usage_rec.prompt_tokens) if usage_rec else 0,
+            "completion_tokens": int(usage_rec.completion_tokens) if usage_rec else 0,
+            "total_tokens": int(usage_rec.total_tokens) if usage_rec else 0,
+            "reserved_tokens": int(usage_rec.reserved_tokens) if usage_rec else 0,
+            "effective_max_tokens": int(usage_rec.effective_max_tokens) if usage_rec else 0,
+            "tokens_estimated": bool(usage_rec.tokens_estimated) if usage_rec else None,
+            "first_content_ms": trace.get("first_content_ms"),
+            "total_ms": trace.get("total_ms"),
+            "sse_events": trace.get("sse_events_received"),
+            "content_chunks": trace.get("content_chunks_received"),
+            "reasoning_only_events": trace.get("reasoning_only_events_received"),
+            "retry_attempts": int(provider.budget.retry_attempts) if provider else 0,
+        },
+        "validation": audit.to_audit_dict() if audit is not None else None,
+        "budget_reconciliation": {
+            "date_utc": today_utc,
+            "confirmed_requests_before": int(pre_today.get("confirmed_requests") or 0),
+            "confirmed_requests_after": int(post_today.get("confirmed_requests") or 0),
+            "confirmed_tokens_before": int(pre_today.get("confirmed_tokens") or 0),
+            "confirmed_tokens_after": int(post_today.get("confirmed_tokens") or 0),
+            "available_requests_after": int(post_today.get("available_requests") or 0),
+            "available_tokens_after": int(post_today.get("available_tokens") or 0),
+            "unresolved_requests_before": pre_unres_count,
+            "unresolved_requests_after": post_unres_count,
+            "unresolved_tokens_before": pre_unres_tokens,
+            "unresolved_tokens_after": post_unres_tokens,
+            "consecutive_failures_after": int(post_ledger.get("consecutive_failures") or 0),
+        },
+        "grant_closure": {
+            "grant_id": grant_obj.grant_id if grant_obj is not None else None,
+            "terminal_status": post_grant.status if post_grant else None,
+            "active_grants_after": 0 if grant_store.snapshot().get("active_grant") is None else 1,
+        },
+        "markers_preservation": {
+            "qwen_marker_byte_identical": qwen_sha_before == qwen_sha_after,
+            "qwen_marker_sha256": qwen_sha_after,
+            "phase_b_streaming_marker_byte_identical": diag_sha_before == diag_sha_after,
+            "phase_b_streaming_marker_sha256": diag_sha_after,
+            "structured_output_marker_written": structured_marker_written,
+        },
+    }
+
+
 def run_hybrid_five_agent_session(
     *,
     storage: ResearchStorage,
@@ -889,6 +1345,9 @@ def run_hybrid_five_agent_session(
     allow_memory_mutation: bool = True,
     session_store_root: ResearchStorage | None = None,
     persist_session_index: bool = True,
+    use_provider_structured_schema: bool = True,
+    schema_charged_in_prompt_tokens_override: bool | None = None,
+    separate_validation_from_transport_accounting: bool = True,
 ) -> dict[str, Any]:
     """Execute one bounded, fail-closed five-agent hybrid research cycle end-to-end.
 
@@ -1093,6 +1552,12 @@ def run_hybrid_five_agent_session(
             )
 
         exp_reasoning = expected_reasoning_config_for_model(model)
+        eff_schema_charged_in_prompt: bool | None = (
+            schema_charged_in_prompt_tokens_override
+            if schema_charged_in_prompt_tokens_override is not None
+            else (False if is_mock else None)
+        )
+        obs_schema_bpt: float | None = None
         if not is_mock:
             diag_chk = verify_model_streaming_marker(
                 acct_storage,
@@ -1110,6 +1575,27 @@ def run_hybrid_five_agent_session(
                     details={"diagnostic_marker": diag_chk},
                     count_as_provider_failure=False,
                 )
+            if use_provider_structured_schema:
+                so_chk = verify_model_structured_output_marker(
+                    acct_storage,
+                    model=model,
+                    provider="nvidia_nim",
+                    endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
+                    contract_version=CONTRACT_SCHEMA_VERSION,
+                    expected_reasoning_config=exp_reasoning,
+                )
+                if not so_chk["valid"]:
+                    raise HybridStageError(
+                        f"Model [{model}] lacks a valid Phase B.2 structured-output verification marker ({so_chk['reason']}); no silent downgrade.",
+                        stage_id="PREPARING_EVIDENCE",
+                        classification="authorization_failure",
+                        details={"structured_output_marker": so_chk},
+                        count_as_provider_failure=False,
+                    )
+                so_m = so_chk.get("marker") or {}
+                if schema_charged_in_prompt_tokens_override is None:
+                    eff_schema_charged_in_prompt = bool(so_m.get("schema_charged_in_prompt_tokens", True))
+                obs_schema_bpt = so_m.get("observed_prompt_bytes_per_token")
             if require_workflow_marker:
                 wf_chk = verify_model_workflow_marker(
                     acct_storage,
@@ -1251,6 +1737,9 @@ def run_hybrid_five_agent_session(
             daily_token_budget=50000,
             max_completion_tokens=1250,
             reasoning_mode="auto",
+            structured_output_mode="json_schema_strict" if use_provider_structured_schema else "prompt_only",
+            separate_validation_from_transport_accounting=separate_validation_from_transport_accounting,
+            allow_markdown_json_fence=True,
             cancel_event=cancel_event,
         )
         provider = NvidiaNimProvider(
@@ -1321,6 +1810,20 @@ def run_hybrid_five_agent_session(
                 latest_activity=f"Running {AGENT_ROLE_LABELS[role]} ({model})...",
             )
 
+            rf_spec: dict[str, Any] | None = None
+            if use_provider_structured_schema:
+                rf_spec = build_provider_response_format_for_role(
+                    role,  # type: ignore[arg-type]
+                    model=model,
+                    expected_numeric_facts=expected_numeric if role == "market_analyst" else None,
+                    allowed_strategy_names=(
+                        ("mtf_confluence", "breakout", "volatility_filtered_trend", "trend_continuation", "breakout_retest")
+                        if role == "strategy_researcher"
+                        else None
+                    ),
+                    allowed_timeframes=("H1", "H4"),
+                )
+
             hr = audit_prompt_against_v53_contract(
                 role,  # type: ignore[arg-type]
                 sys_p,
@@ -1328,12 +1831,18 @@ def run_hybrid_five_agent_session(
                 model=model,
                 requested_max_tokens=max_tokens,
                 expected_estimator_method="worst_case_utf8_byte_fallback" if model != "qwen/qwen4-35b-a3b" else None,
+                response_format=rf_spec["response_format"] if rf_spec else None,
+                schema_charged_in_prompt_tokens=eff_schema_charged_in_prompt if rf_spec else None,
+                observed_schema_bytes_per_token=obs_schema_bpt if rf_spec else None,
             )
+            if rf_spec is not None:
+                hr["provider_schema_name"] = rf_spec["schema_name"]
+                hr["provider_schema_sha256"] = rf_spec["schema_sha256"]
             prompt_headroom_live[role] = hr
             if not hr["overall_ok"]:
                 _set_stage(stages, stage_id, "failed", detail="Pre-dispatch prompt contract/headroom gate failed.")
                 raise HybridStageError(
-                    f"Agent [{role}] failed pre-dispatch contract/headroom gate.",
+                    f"Agent [{role}] failed pre-dispatch contract/headroom gate (eff_out={hr['effective_output_cap']}, schema_overhead={hr['provider_schema_overhead_tokens']}).",
                     stage_id=stage_id,
                     classification="budget_rejection" if not hr["headroom_ok"] else "schema_violation",
                     details={"headroom_audit": hr},
@@ -1377,6 +1886,8 @@ def run_hybrid_five_agent_session(
                 max_tokens=max_tokens,
                 apply_reasoning_control=True,
                 agent_role=role,
+                response_format=rf_spec["response_format"] if rf_spec else None,
+                schema_overhead_tokens=int(hr.get("provider_schema_overhead_tokens") or 0),
             )
             last_http_end_mono = time.monotonic()
 

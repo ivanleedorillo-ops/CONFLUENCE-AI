@@ -208,8 +208,10 @@ ROLE_LIMITS = {
 DEFAULT_NVIDIA_CHAT_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
 LEGACY_QWEN_STREAMING_MARKER_REL = Path("checkpoints/nvidia_streaming_verified.json")
 MODEL_STREAMING_MARKERS_DIR_REL = Path("checkpoints/streaming_verified")
+MODEL_STRUCTURED_OUTPUT_MARKERS_DIR_REL = Path("checkpoints/structured_output_verified")
 MODEL_WORKFLOW_MARKERS_DIR_REL = Path("checkpoints/workflow_verified")
 STREAMING_MARKER_SCHEMA_V2 = "nvidia-streaming-verified-v2"
+STRUCTURED_OUTPUT_MARKER_SCHEMA_V1 = "nvidia-structured-output-verified-v1"
 WORKFLOW_MARKER_SCHEMA_V1 = "nvidia-workflow-verified-v1"
 STREAMING_MARKER_COMPAT_VERSION = "bounded-sse-v2.1.3-diag-obs"
 _MARKER_MODEL_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$")
@@ -229,12 +231,13 @@ MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
             "stream_include_usage": True,
             "reasoning_controls": ["chat_template_kwargs.enable_thinking=false"],
             "structured_output": True,
+            "response_format_json_schema": True,
             "context_limit": "UNKNOWN",
         },
         "offline_implementation_status": "IMPLEMENTED_AND_TESTED",
         "live_verified_status": "REQUIRES_VALID_MODEL_MARKER",
         "streaming": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
-        "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53",
+        "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53_AND_JSON_SCHEMA_ADAPTER_OFFLINE",
         "usage_reporting": "STREAM_INCLUDE_USAGE_PENDING_LIVE_VERIFICATION",
         "context_limit": "UNKNOWN",
         "provenance": "Operation 07 catalog listing, Op 07A/07B non-streaming evidence, and V2.0.0-rc5.3 offline SSE tests.",
@@ -254,15 +257,16 @@ MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
                 "reasoning_budget",
             ],
             "structured_output": True,
+            "response_format_json_schema": True,
             "context_limit": "UP_TO_1M_DOCUMENTED_HOSTED_CAP_UNVERIFIED",
         },
         "offline_implementation_status": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
         "live_verified_status": "UNVERIFIED_DIAGNOSTIC_ONLY",
         "streaming": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
-        "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53",
+        "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53_AND_JSON_SCHEMA_ADAPTER_OFFLINE",
         "usage_reporting": "STREAM_INCLUDE_USAGE_PENDING_LIVE_VERIFICATION",
         "context_limit": "UP_TO_1M_DOCUMENTED_HOSTED_CAP_UNVERIFIED",
-        "provenance": "NVIDIA NIM / docs.nvidia.com & build.nvidia.com documentation plus 2026-12-25 catalog listing; NOT live-verified.",
+        "provenance": "NVIDIA NIM / docs.nvidia.com & build.nvidia.com documentation plus 2026-12-25 catalog listing; hosted response_format json_schema requires Phase B.2 marker.",
     },
 }
 
@@ -447,6 +451,170 @@ def verify_model_streaming_marker(
     }
 
 
+def structured_output_verification_marker_rel(model: str) -> Path:
+    """Return the model-isolated checkpoint path proving Phase B.2 structured `json_schema` compatibility."""
+    return MODEL_STRUCTURED_OUTPUT_MARKERS_DIR_REL / f"{streaming_verification_marker_slug(model)}.json"
+
+
+def build_model_structured_output_marker(
+    *,
+    model: str,
+    authorization_id: str,
+    job_id: str,
+    grant_id: str,
+    request_id: str,
+    package_id: str,
+    contract_schema_version: str,
+    reasoning_config: dict[str, Any],
+    schema_name: str,
+    schema_sha256: str,
+    schema_bytes: int,
+    prompt_bytes: int,
+    first_content_ms: float | None,
+    total_ms: float | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    schema_charged_in_prompt_tokens: bool,
+    observed_schema_prompt_overhead_tokens: int,
+    normalization_classification: str,
+    raw_response_sha256: str,
+    provider: str = "nvidia_nim",
+    endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
+    transport_profile: str = "streaming_diagnostic",
+    generation_parameters: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct an immutable, model-isolated Phase B.2 structured-output verification proof."""
+    return {
+        "schema_version": STRUCTURED_OUTPUT_MARKER_SCHEMA_V1,
+        "verified": True,
+        "verification_phase": "PHASE_B2_STRUCTURED_SCHEMA_DIAGNOSTIC",
+        "provider": str(provider).strip().lower(),
+        "model": str(model).strip(),
+        "endpoint": str(endpoint).strip(),
+        "transport_profile": str(transport_profile).strip(),
+        "transport_compatibility_version": STREAMING_MARKER_COMPAT_VERSION,
+        "contract_schema_version": str(contract_schema_version).strip(),
+        "structured_output_mode": "response_format_json_schema_strict",
+        "schema_name": str(schema_name).strip(),
+        "schema_sha256": str(schema_sha256).strip(),
+        "schema_bytes": int(schema_bytes),
+        "prompt_bytes": int(prompt_bytes),
+        "reasoning_config": dict(reasoning_config),
+        "generation_parameters": dict(
+            generation_parameters
+            or {"temperature": 0.1, "stream": True, "stream_options": {"include_usage": True}}
+        ),
+        "authorization_id": str(authorization_id).strip(),
+        "job_id": str(job_id).strip(),
+        "grant_id": str(grant_id).strip(),
+        "request_id": str(request_id).strip(),
+        "package_id": str(package_id).strip(),
+        "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+        "first_content_ms": first_content_ms,
+        "total_ms": total_ms,
+        "prompt_tokens": int(prompt_tokens),
+        "completion_tokens": int(completion_tokens),
+        "total_tokens": int(total_tokens),
+        "schema_charged_in_prompt_tokens": bool(schema_charged_in_prompt_tokens),
+        "observed_schema_prompt_overhead_tokens": int(observed_schema_prompt_overhead_tokens),
+        "observed_prompt_bytes_per_token": (
+            round(float(prompt_bytes) / float(prompt_tokens), 3) if int(prompt_tokens) > 0 else None
+        ),
+        "normalization_classification": str(normalization_classification),
+        "raw_response_sha256": str(raw_response_sha256),
+        "stream_include_usage_verified": True,
+        "zero_retries_verified": True,
+        "broker_execution_authority": "DENIED",
+        "note": (
+            "Demonstrates response_format json_schema compatibility for this verified model, endpoint, "
+            "schema fingerprint, and transport configuration. Does NOT claim guaranteed provider-side "
+            "grammar enforcement across all future requests; strict local Pydantic v5.3 and Evidence Guard "
+            "validation remain mandatory."
+        ),
+    }
+
+
+def verify_model_structured_output_marker(
+    storage: Any,
+    *,
+    model: str,
+    provider: str = "nvidia_nim",
+    endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
+    contract_version: str = "confluence-agent-contract-v5.3",
+    expected_reasoning_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify a model-isolated Phase B.2 structured-output marker; never inherited across models."""
+    req_model = str(model or "").strip()
+    if get_model_capabilities(req_model) is None:
+        return {"valid": False, "reason": "unapproved_model", "marker_path": None, "marker": None}
+
+    rel = structured_output_verification_marker_rel(req_model)
+    p = storage.resolve_safe_path(rel)
+    if not p.is_file():
+        return {
+            "valid": False,
+            "reason": "missing_structured_output_verification_marker",
+            "marker_path": rel.as_posix(),
+            "marker": None,
+        }
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "valid": False,
+            "reason": f"corrupted_structured_output_marker_json:{type(exc).__name__}",
+            "marker_path": rel.as_posix(),
+            "marker": None,
+        }
+    if not isinstance(data, dict):
+        return {
+            "valid": False,
+            "reason": "invalid_structured_output_marker_root_type",
+            "marker_path": rel.as_posix(),
+            "marker": None,
+        }
+
+    mismatches: list[str] = []
+    if data.get("verified") is not True:
+        mismatches.append("verified_flag_false")
+    if data.get("schema_version") != STRUCTURED_OUTPUT_MARKER_SCHEMA_V1:
+        mismatches.append("schema_version_mismatch")
+    if str(data.get("provider") or "").strip().lower() != str(provider).strip().lower():
+        mismatches.append("provider_mismatch")
+    if str(data.get("model") or "").strip() != req_model:
+        mismatches.append("model_mismatch")
+    if str(data.get("endpoint") or "").strip() != str(endpoint).strip():
+        mismatches.append("endpoint_mismatch")
+    if str(data.get("contract_schema_version") or "").strip() != str(contract_version).strip():
+        mismatches.append("contract_version_mismatch")
+    if data.get("structured_output_mode") != "response_format_json_schema_strict":
+        mismatches.append("structured_output_mode_mismatch")
+    if data.get("stream_include_usage_verified") is not True:
+        mismatches.append("stream_usage_unverified")
+    if data.get("zero_retries_verified") is not True:
+        mismatches.append("zero_retries_unverified")
+    if expected_reasoning_config is not None and data.get("reasoning_config") != expected_reasoning_config:
+        mismatches.append("reasoning_config_mismatch")
+    for req_field in ("schema_sha256", "schema_name", "authorization_id", "job_id", "grant_id", "request_id", "verified_at_utc"):
+        if not isinstance(data.get(req_field), str) or not str(data.get(req_field)).strip():
+            mismatches.append(f"missing_{req_field}")
+
+    if mismatches:
+        return {
+            "valid": False,
+            "reason": ",".join(mismatches),
+            "marker_path": rel.as_posix(),
+            "marker": data,
+        }
+    return {
+        "valid": True,
+        "reason": "verified",
+        "marker_path": rel.as_posix(),
+        "marker": data,
+    }
+
+
 def workflow_verification_marker_rel(model: str) -> Path:
     """Return the model-isolated checkpoint path proving a complete 5-agent Phase C workflow pass."""
     return MODEL_WORKFLOW_MARKERS_DIR_REL / f"{streaming_verification_marker_slug(model)}.json"
@@ -616,6 +784,7 @@ class BoundedResponse:
         grant_check: Callable[[], None] | None = None,
         allow_reasoning_events: bool = True,
         allow_markdown_json_fence: bool = True,
+        defer_structured_json_validation: bool = False,
         reservation_time_utc: str | None = None,
     ):
         if any(x is not None and not math.isfinite(x) for x in (cycle, campaign)):
@@ -629,6 +798,7 @@ class BoundedResponse:
         self.grant_check = grant_check
         self.allow_reasoning_events = allow_reasoning_events
         self.allow_markdown_json_fence = allow_markdown_json_fence
+        self.defer_structured_json_validation = defer_structured_json_validation
         self.start = self.last = time.monotonic()
         limits = {
             "absolute_deadline": self.start + profile.absolute,
@@ -953,13 +1123,22 @@ class BoundedResponse:
             assembled = "".join(self.text)
             norm = normalize_json_response(assembled, max_bytes=self.profile.response_bytes)
             self.trace["normalization_classification"] = norm.classification
-            if not norm.ok or (
-                not self.allow_markdown_json_fence
-                and norm.classification != "RAW_JSON_ACCEPTED"
-            ):
+            json_ok = bool(
+                norm.ok
+                and (
+                    self.allow_markdown_json_fence
+                    or norm.classification == "RAW_JSON_ACCEPTED"
+                )
+            )
+            self.trace["structured_json_valid"] = json_ok
+            if not json_ok:
                 err_txt = str(norm.error_detail or norm.classification).strip()
                 self.trace["normalization_error"] = err_txt[:160]
-                raise Incomplete("invalid_structured_json")
+                # When validation is cleanly separated from transport completion & usage accounting
+                # (Operation Synapse II Part 2), return the completed transport payload so the provider
+                # reconciles authoritative token usage FIRST before rejecting invalid content fail-closed!
+                if not self.defer_structured_json_validation:
+                    raise Incomplete("invalid_structured_json")
             raw = json.dumps(
                 dict(
                     model=self.model or self.expected_model,

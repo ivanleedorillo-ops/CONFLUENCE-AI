@@ -51,6 +51,7 @@ from agents.providers.bounded_transport import (
     MODEL_CAPABILITIES,
     STREAMING_APPROVED_MODELS,
     verify_model_streaming_marker,
+    verify_model_structured_output_marker,
     verify_model_workflow_marker,
 )
 from agents.structured_contracts import CONTRACT_SCHEMA_VERSION
@@ -157,6 +158,14 @@ def build_hybrid_readiness_catalog(
             contract_version=CONTRACT_SCHEMA_VERSION,
             expected_reasoning_config=exp_reasoning,
         )
+        so = verify_model_structured_output_marker(
+            storage,
+            model=model_id,
+            provider="nvidia_nim",
+            endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
+            contract_version=CONTRACT_SCHEMA_VERSION,
+            expected_reasoning_config=exp_reasoning,
+        )
         wf = verify_model_workflow_marker(
             storage,
             model=model_id,
@@ -196,6 +205,7 @@ def build_hybrid_readiness_catalog(
             blockers.append(f"Research session [{active_session.get('session_id')}] is currently active.")
 
         diag_marker = diag.get("marker") if isinstance(diag.get("marker"), dict) else {}
+        so_marker = so.get("marker") if isinstance(so.get("marker"), dict) else {}
         wf_marker = wf.get("marker") if isinstance(wf.get("marker"), dict) else {}
 
         models_out.append(
@@ -208,6 +218,12 @@ def build_hybrid_readiness_catalog(
                 "diagnostic_reason": diag["reason"],
                 "diagnostic_verified_at_utc": diag_marker.get("verified_at_utc"),
                 "diagnostic_request_id": diag_marker.get("request_id"),
+                "structured_output_verified": bool(so["valid"]),
+                "structured_output_status_label": "JSON Schema Verified" if so["valid"] else "Schema Unverified",
+                "structured_output_reason": so["reason"],
+                "structured_output_verified_at_utc": so_marker.get("verified_at_utc"),
+                "structured_output_schema_sha256": so_marker.get("schema_sha256"),
+                "schema_charged_in_prompt_tokens": so_marker.get("schema_charged_in_prompt_tokens"),
                 "workflow_verified": bool(wf["valid"]),
                 "workflow_status_label": "5-Agent Workflow Verified" if wf["valid"] else "Workflow Incomplete",
                 "workflow_reason": wf["reason"],

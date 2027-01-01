@@ -51,7 +51,9 @@ from agents.providers.bounded_transport import (
     estimate_input,
     get_model_capabilities,
     verify_model_streaming_marker,
+    verify_model_structured_output_marker,
 )
+from agents.providers.structured_schema import validate_provider_json_schema
 from agents.response_normalizer import normalize_json_response
 from agents.token_architecture import classify_finish_reason, estimate_input_for_model
 from agents.budget_planner import CycleTokenBudgetPlanner
@@ -580,6 +582,9 @@ class NvidiaNimConfig:
     reasoning_mode: str = "auto"
     reasoning_budget_tokens: int | None = None
     allow_custom_models: bool = True
+    structured_output_mode: str = "prompt_only"
+    separate_validation_from_transport_accounting: bool = False
+    allow_markdown_json_fence: bool = True
 
     @classmethod
     def from_env(
@@ -975,6 +980,7 @@ class NvidiaNimProvider:
         model: str | None = None,
         agent_role: str | None = None,
         round_number: int = 1,
+        schema_overhead_tokens: int = 0,
     ) -> tuple[int, int, int]:
         """Hard pre-call token-budget reservation with fail-closed ledger, emergency-stop, and grant enforcement.
 
@@ -1079,6 +1085,8 @@ class NvidiaNimProvider:
             est_prompt = estimate_input(system_prompt, user_prompt)
         else:
             est_prompt = estimate_prompt_tokens(system_prompt, user_prompt)
+        if schema_overhead_tokens > 0:
+            est_prompt += int(schema_overhead_tokens)
         if scoped:
             requested_max_tokens = min(requested_max_tokens, self.config.request_profile.output)
             if agent_role is not None:
@@ -1154,11 +1162,30 @@ class NvidiaNimProvider:
         min_completion_tokens: int | None = None,
         agent_role: str | None = None,
         round_number: int = 1,
+        response_format: dict[str, Any] | None = None,
+        schema_overhead_tokens: int = 0,
     ) -> tuple[str, NimUsageRecord]:
         self._require_scoped_dispatch(model)
         api_key = self._api_key()
         if api_key is None:
             raise RuntimeError("NVIDIA_NIM_API_KEY is not configured.")
+
+        rf_schema_bytes = 0
+        rf_schema_sha256: str | None = None
+        if response_format is not None:
+            if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
+                raise ValueError("response_format must use OpenAI-compatible {'type': 'json_schema', 'json_schema': {...}}.")
+            js_block = response_format.get("json_schema")
+            if not isinstance(js_block, dict) or not isinstance(js_block.get("schema"), dict) or not js_block["schema"]:
+                raise ValueError("response_format.json_schema.schema must be a non-empty JSON Schema object.")
+            sch_chk = validate_provider_json_schema(js_block["schema"])
+            if not sch_chk["valid"]:
+                raise ValueError(f"Invalid provider JSON Schema rejected fail-closed: {sch_chk['errors']}")
+            rf_raw = json.dumps(response_format, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            rf_schema_bytes = len(rf_raw)
+            import hashlib as _hl
+
+            rf_schema_sha256 = _hl.sha256(rf_raw).hexdigest()
 
         _, effective_max_tokens, reserved_total = self._reserve_token_budget(
             system_prompt=system_prompt,
@@ -1168,6 +1195,7 @@ class NvidiaNimProvider:
             model=model,
             agent_role=agent_role,
             round_number=round_number,
+            schema_overhead_tokens=int(schema_overhead_tokens),
         )
 
         remaining_deadline = self.remaining_deadline_seconds()
@@ -1289,6 +1317,28 @@ class NvidiaNimProvider:
                                 raise ExternalGrantError(
                                     f"Live STREAMING_RESEARCH blocked for unverified model [{model}]: {marker_check['reason']}"
                                 )
+                            if response_format is not None:
+                                so_check = verify_model_structured_output_marker(
+                                    self._storage,
+                                    model=model,
+                                    provider="nvidia_nim",
+                                    endpoint=url,
+                                )
+                                if not so_check["valid"]:
+                                    raise ExternalGrantError(
+                                        f"Live structured json_schema blocked for [{model}] without Phase B.2 marker: {so_check['reason']}"
+                                    )
+                    if response_format is not None:
+                        doc_caps = (
+                            model_caps.get("documented_capabilities")
+                            if isinstance(model_caps, dict) and isinstance(model_caps.get("documented_capabilities"), dict)
+                            else {}
+                        )
+                        if not doc_caps.get("response_format_json_schema", False):
+                            raise ExternalGrantError(
+                                f"Structured response_format json_schema is unsupported for model [{model}] (no silent downgrade)."
+                            )
+                        payload["response_format"] = response_format
                     if profile not in APPROVED_CHAT_PROFILES:
                         raise ExternalGrantError("Unapproved transport profile")
                     if profile == MINIMAL and (active_grant.max_tokens>512 or active_grant.effective_max_inference_requests!=1 or active_grant.effective_max_total_http_requests>2 or
@@ -1333,8 +1383,17 @@ class NvidiaNimProvider:
                         effective_max_tokens,
                         expected_model=model,
                         grant_check=_check_grant_not_revoked,
+                        allow_markdown_json_fence=self.config.allow_markdown_json_fence,
+                        defer_structured_json_validation=self.config.separate_validation_from_transport_accounting,
                         reservation_time_utc=datetime.now(timezone.utc).isoformat(),
                     )
+                    if response_format is not None:
+                        bounded.trace.update(
+                            response_format_type="json_schema",
+                            response_format_schema_bytes=rf_schema_bytes,
+                            response_format_schema_sha256=rf_schema_sha256,
+                            schema_overhead_tokens=int(schema_overhead_tokens),
+                        )
                     try:
                         bounded.check()
                     except Incomplete as exc:
@@ -1598,6 +1657,10 @@ class NvidiaNimProvider:
                         err_blob = json.dumps(provider_err or {}).lower()
                         if any(tok in err_blob for tok in ("chat_template_kwargs", "enable_thinking", "reasoning_budget")):
                             category = "unsupported_reasoning_parameter"
+                        elif response_format is not None and any(
+                            tok in err_blob for tok in ("response_format", "json_schema", "schema", "grammar", "guided", "strict")
+                        ):
+                            category = "unsupported_structured_output_parameter"
                         else:
                             category = "bad_request" if status_code == 400 else "http_client_error"
                         self._record_daily_telemetry(
@@ -1730,12 +1793,17 @@ class NvidiaNimProvider:
                     self.budget.completion_tokens_used += c_tok
                     self.budget.tokens_used += t_tok
 
+                    structured_json_ok = bool(
+                        bounded is None
+                        or not self.config.separate_validation_from_transport_accounting
+                        or bounded.trace.get("structured_json_valid", True)
+                    )
                     if is_v2_grant and estimated:
                         # Conservative V2 handling: missing/unknown provider usage NEVER silently releases
                         # reserved tokens as zero; keep reserved tokens accounted conservatively.
                         _reconcile_dispatched(
                             None,
-                            succeeded=(finish_reason != "length" and bool(content.strip())),
+                            succeeded=(finish_reason != "length" and bool(content.strip()) and structured_json_ok),
                             http_status=status_code,
                             input_tokens=0,
                             output_tokens=0,
@@ -1745,7 +1813,7 @@ class NvidiaNimProvider:
                     else:
                         _reconcile_dispatched(
                             t_tok,
-                            succeeded=(finish_reason != "length" and bool(content.strip())),
+                            succeeded=(finish_reason != "length" and bool(content.strip()) and structured_json_ok),
                             http_status=status_code,
                             input_tokens=p_tok,
                             output_tokens=c_tok,
@@ -1806,6 +1874,40 @@ class NvidiaNimProvider:
                         self._grant_store.revoke_grant(self._grant_id, reason="incomplete_response")
                     if finish_reason == "length":
                         return "", rec
+
+                    if (
+                        bounded is not None
+                        and self.config.separate_validation_from_transport_accounting
+                        and bounded.trace.get("structured_json_valid") is False
+                    ):
+                        norm_cls = str(bounded.trace.get("normalization_classification") or "INVALID_JSON")
+                        if self._budget_ledger is not None and not estimated:
+                            try:
+                                self._budget_ledger.mark_structured_validation(
+                                    request_id=request_id,
+                                    valid=False,
+                                    normalization_classification=norm_cls,
+                                    validation_state="INVALID_RESPONSE_SCHEMA",
+                                )
+                            except Exception:
+                                pass
+                        if self._grant_store is not None and self._grant_id is not None:
+                            self._grant_store.revoke_grant(
+                                self._grant_id,
+                                reason=f"invalid_structured_json:{norm_cls}",
+                            )
+                        raise NimRequestDiagnosticsError(
+                            f"Invalid structured JSON response: invalid_structured_json ({norm_cls})",
+                            hostname=parsed.hostname,
+                            request_stage="response_validation",
+                            error_category="invalid_structured_json",
+                            http_status=status_code,
+                            transport_failure_type="invalid_structured_json",
+                            latency_ms=latency_ms,
+                            usage_record=rec,
+                            request_id=request_id,
+                            reserved_tokens=reserved_total,
+                        )
 
                     if not content.strip():
                         self.budget.provider_errors += 1

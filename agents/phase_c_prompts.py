@@ -34,6 +34,7 @@ from typing import Any
 
 from agents.evidence_guard import validate_research_objective_scope
 from agents.providers.bounded_transport import ROLE_LIMITS, STREAMING_RESEARCH
+from agents.providers.structured_schema import estimate_schema_overhead_tokens
 from agents.research_context import format_mt5_spread_points_summary
 from agents.research_workflow import StrategyResearchProposal
 from agents.structured_contracts import (
@@ -633,6 +634,45 @@ def build_research_coordinator_v53_prompt(
     return system_prompt, user_prompt
 
 
+def build_phase_b2_diagnostic_prompt(pkg: dict[str, Any]) -> tuple[str, str]:
+    """Build the isolated synthetic Phase B.2 structured-schema diagnostic prompt (`synth-stream-diag-v53-001`).
+
+    Uses strictly synthetic diagnostic evidence (zero private market data, paths, accounts, or holdouts)
+    paired with Pydantic-derived `response_format={"type": "json_schema", "json_schema": {"strict": True, ...}}`.
+    Eliminates duplicate prose schema listings already enforced by `response_format` while preserving
+    100% of synthetic evidence facts, IDs, and research-only scope constraints.
+    """
+    system_prompt = (
+        f"{RESEARCH_ONLY_SCOPE_RULE} Synthetic diagnostic only (no live alpha). "
+        "Output 1 concise minified JSON matching schema(<=80c/str). "
+        "Use exact ev IDs, exact numeric_summary facts, 2-3 findings, 1-2 uncertainty/risk_concerns, "
+        "2 limitations(synthetic_only,holdout_locked), contradictions=[]."
+    )
+    sf = pkg["summary_facts"]
+    f1 = sf["ev:synth:diag_trend_2026_01"]
+    f2 = sf["ev:synth:diag_cost_2026_02"]
+    user_obj = {
+        "pkg": pkg["package_id"],
+        "ev": pkg["evidence_ids"],
+        "ev:synth:diag_trend_2026_01": {
+            "sym": f1["instrument"],
+            "tf": f1["timeframe"],
+            "validation_trades": f1["validation_trades"],
+            "minimum_required_trades": f1["minimum_required_trades"],
+            "net_profit_usd": f1["net_profit_usd"],
+            "max_drawdown_pct": f1["max_drawdown_pct"],
+            "status": f1["status"],
+        },
+        "ev:synth:diag_cost_2026_02": {
+            "comm_rt_usd": f2["commission_per_lot_round_turn_usd"],
+            "slip_pts_ew": f2["slippage_points_each_way"],
+        },
+    }
+    user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
+    verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
+    return system_prompt, user_prompt
+
+
 def audit_prompt_against_v53_contract(
     role: AgentIdentity,
     system_prompt: str,
@@ -644,6 +684,10 @@ def audit_prompt_against_v53_contract(
     representative_response: dict[str, Any] | None = None,
     worst_case_response: dict[str, Any] | None = None,
     expected_estimator_method: str | None = "worst_case_utf8_byte_fallback",
+    response_format: dict[str, Any] | None = None,
+    schema_charged_in_prompt_tokens: bool | None = None,
+    observed_schema_bytes_per_token: float | None = None,
+    role_limit_override: int | None = None,
 ) -> dict[str, Any]:
     """Audit a single agent prompt 1:1 against Pydantic-derived v5.3 spec & conservative byte headroom."""
     verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
@@ -669,11 +713,24 @@ def audit_prompt_against_v53_contract(
             f"Expected conservative estimator [{expected_estimator_method}], observed [{est.method}]."
         )
 
-    role_cap = ROLE_LIMITS[role]
-    eff_out = min(int(requested_max_tokens), STREAMING_RESEARCH.output, role_cap - est.input_reservation_upper_bound)
-    reserved_total = est.input_reservation_upper_bound + max(0, eff_out)
+    provider_schema_bytes = (
+        len(json.dumps(response_format, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        if response_format is not None
+        else 0
+    )
+    schema_overhead_info = estimate_schema_overhead_tokens(
+        provider_schema_bytes,
+        schema_charged_in_prompt_tokens=schema_charged_in_prompt_tokens,
+        observed_bytes_per_token=observed_schema_bytes_per_token,
+    )
+    schema_res_tokens = int(schema_overhead_info["reserved_schema_tokens"])
+    total_input_reservation = est.input_reservation_upper_bound + schema_res_tokens
 
-    full_req_body = {
+    role_cap = int(role_limit_override) if role_limit_override is not None else ROLE_LIMITS[role]
+    eff_out = min(int(requested_max_tokens), STREAMING_RESEARCH.output, role_cap - total_input_reservation)
+    reserved_total = total_input_reservation + max(0, eff_out)
+
+    full_req_body: dict[str, Any] = {
         "model": model,
         "temperature": 0.1,
         "max_tokens": max(0, eff_out),
@@ -685,6 +742,8 @@ def audit_prompt_against_v53_contract(
             {"role": "user", "content": user_prompt},
         ],
     }
+    if response_format is not None:
+        full_req_body["response_format"] = response_format
     full_http_bytes = len(json.dumps(full_req_body, separators=(",", ":")).encode("utf-8"))
 
     # Report BOTH observed Nemotron ratio (~3.9 B/tok from Phase B) AND conservative 2.8 B/tok stress bound.
@@ -750,9 +809,14 @@ def audit_prompt_against_v53_contract(
         "system_bytes": len(system_prompt.encode("utf-8")),
         "user_bytes": len(user_prompt.encode("utf-8")),
         "schema_overhead_bytes": len(system_prompt.encode("utf-8")),
+        "provider_response_format_bytes": provider_schema_bytes,
+        "provider_schema_overhead_tokens": schema_res_tokens,
+        "provider_schema_accounting_basis": schema_overhead_info["basis"],
+        "provider_schema_overhead_audit": schema_overhead_info,
         "combined_prompt_bytes": len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8")),
         "full_serialized_http_body_bytes": full_http_bytes,
-        "input_reservation_upper_bound": est.input_reservation_upper_bound,
+        "prompt_input_reservation_upper_bound": est.input_reservation_upper_bound,
+        "input_reservation_upper_bound": total_input_reservation,
         "role_limit": role_cap,
         "requested_max_tokens": int(requested_max_tokens),
         "effective_output_cap": eff_out,
