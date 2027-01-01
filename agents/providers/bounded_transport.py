@@ -208,7 +208,9 @@ ROLE_LIMITS = {
 DEFAULT_NVIDIA_CHAT_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
 LEGACY_QWEN_STREAMING_MARKER_REL = Path("checkpoints/nvidia_streaming_verified.json")
 MODEL_STREAMING_MARKERS_DIR_REL = Path("checkpoints/streaming_verified")
+MODEL_WORKFLOW_MARKERS_DIR_REL = Path("checkpoints/workflow_verified")
 STREAMING_MARKER_SCHEMA_V2 = "nvidia-streaming-verified-v2"
+WORKFLOW_MARKER_SCHEMA_V1 = "nvidia-workflow-verified-v1"
 STREAMING_MARKER_COMPAT_VERSION = "bounded-sse-v2.1.3-diag-obs"
 _MARKER_MODEL_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$")
 
@@ -441,6 +443,148 @@ def verify_model_streaming_marker(
         "valid": True,
         "reason": "verified",
         "marker_path": marker_path_used.as_posix(),
+        "marker": data,
+    }
+
+
+def workflow_verification_marker_rel(model: str) -> Path:
+    """Return the model-isolated checkpoint path proving a complete 5-agent Phase C workflow pass."""
+    return MODEL_WORKFLOW_MARKERS_DIR_REL / f"{streaming_verification_marker_slug(model)}.json"
+
+
+def build_model_workflow_marker(
+    *,
+    model: str,
+    authorization_id: str,
+    session_id: str,
+    job_id: str,
+    grant_id: str,
+    prompt_contract_version: str,
+    contract_schema_version: str,
+    reasoning_config: dict[str, Any],
+    agent_request_ids: dict[str, str],
+    total_tokens: int,
+    total_wall_seconds: float,
+    strategy_name: str,
+    timeframe: str,
+    qualification_status: str,
+    memory_entry_id: str | None,
+    provider: str = "nvidia_nim",
+    endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
+) -> dict[str, Any]:
+    """Construct an immutable, model-isolated Phase C five-agent workflow verification proof."""
+    return {
+        "schema_version": WORKFLOW_MARKER_SCHEMA_V1,
+        "verified": True,
+        "workflow_phase": "PHASE_C_FIVE_AGENT_COLLABORATION",
+        "provider": str(provider).strip().lower(),
+        "model": str(model).strip(),
+        "endpoint": str(endpoint).strip(),
+        "transport_profile": STREAMING_RESEARCH.name,
+        "transport_compatibility_version": STREAMING_MARKER_COMPAT_VERSION,
+        "contract_schema_version": str(contract_schema_version).strip(),
+        "prompt_contract_version": str(prompt_contract_version).strip(),
+        "reasoning_config": dict(reasoning_config),
+        "authorization_id": str(authorization_id).strip(),
+        "session_id": str(session_id).strip(),
+        "job_id": str(job_id).strip(),
+        "grant_id": str(grant_id).strip(),
+        "agent_request_ids": dict(agent_request_ids),
+        "agents_completed": len(agent_request_ids),
+        "total_tokens": int(total_tokens),
+        "total_wall_seconds": round(float(total_wall_seconds), 3),
+        "strategy_name": str(strategy_name),
+        "timeframe": str(timeframe),
+        "qualification_status": str(qualification_status),
+        "memory_entry_id": memory_entry_id,
+        "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+        "zero_retries_verified": True,
+        "broker_execution_authority": "DENIED",
+        "note": (
+            "Model-isolated live Phase C five-agent workflow proof; unlocks dashboard NVIDIA Hybrid "
+            "Research strictly for this exact model under explicit two-step operator authorization."
+        ),
+    }
+
+
+def verify_model_workflow_marker(
+    storage: Any,
+    *,
+    model: str,
+    provider: str = "nvidia_nim",
+    endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
+    contract_version: str = "confluence-agent-contract-v5.3",
+    expected_reasoning_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify a model-isolated Phase C five-agent workflow marker; never inherited across models."""
+    req_model = str(model or "").strip()
+    if get_model_capabilities(req_model) is None:
+        return {"valid": False, "reason": "unapproved_model", "marker_path": None, "marker": None}
+
+    rel = workflow_verification_marker_rel(req_model)
+    p = storage.resolve_safe_path(rel)
+    if not p.is_file():
+        return {
+            "valid": False,
+            "reason": "missing_workflow_verification_marker",
+            "marker_path": rel.as_posix(),
+            "marker": None,
+        }
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "valid": False,
+            "reason": f"corrupted_workflow_marker_json:{type(exc).__name__}",
+            "marker_path": rel.as_posix(),
+            "marker": None,
+        }
+    if not isinstance(data, dict):
+        return {
+            "valid": False,
+            "reason": "invalid_workflow_marker_root_type",
+            "marker_path": rel.as_posix(),
+            "marker": None,
+        }
+
+    mismatches: list[str] = []
+    if data.get("verified") is not True:
+        mismatches.append("verified_flag_false")
+    if data.get("schema_version") != WORKFLOW_MARKER_SCHEMA_V1:
+        mismatches.append("schema_version_mismatch")
+    if str(data.get("provider") or "").strip().lower() != str(provider).strip().lower():
+        mismatches.append("provider_mismatch")
+    if str(data.get("model") or "").strip() != req_model:
+        mismatches.append("model_mismatch")
+    if str(data.get("endpoint") or "").strip() != str(endpoint).strip():
+        mismatches.append("endpoint_mismatch")
+    if str(data.get("contract_schema_version") or "").strip() != str(contract_version).strip():
+        mismatches.append("contract_version_mismatch")
+    if data.get("zero_retries_verified") is not True:
+        mismatches.append("zero_retries_unverified")
+    if int(data.get("agents_completed") or 0) != 5:
+        mismatches.append("incomplete_five_agent_count")
+    req_ids = data.get("agent_request_ids")
+    expected_roles = {"market_analyst", "strategy_researcher", "risk_analyst", "backtest_reviewer", "research_coordinator"}
+    if not isinstance(req_ids, dict) or set(req_ids.keys()) != expected_roles or any(not str(v).strip() for v in req_ids.values()):
+        mismatches.append("incomplete_agent_request_ids")
+    if expected_reasoning_config is not None and data.get("reasoning_config") != expected_reasoning_config:
+        mismatches.append("reasoning_config_mismatch")
+    for req_field in ("authorization_id", "session_id", "job_id", "grant_id", "verified_at_utc"):
+        if not isinstance(data.get(req_field), str) or not str(data.get(req_field)).strip():
+            mismatches.append(f"missing_{req_field}")
+
+    if mismatches:
+        return {
+            "valid": False,
+            "reason": ",".join(mismatches),
+            "marker_path": rel.as_posix(),
+            "marker": data,
+        }
+    return {
+        "valid": True,
+        "reason": "verified",
+        "marker_path": rel.as_posix(),
         "marker": data,
     }
 
@@ -808,12 +952,14 @@ class BoundedResponse:
                 raise Incomplete("model_mismatch")
             assembled = "".join(self.text)
             norm = normalize_json_response(assembled, max_bytes=self.profile.response_bytes)
+            self.trace["normalization_classification"] = norm.classification
             if not norm.ok or (
                 not self.allow_markdown_json_fence
                 and norm.classification != "RAW_JSON_ACCEPTED"
             ):
+                err_txt = str(norm.error_detail or norm.classification).strip()
+                self.trace["normalization_error"] = err_txt[:160]
                 raise Incomplete("invalid_structured_json")
-            self.trace["normalization_classification"] = norm.classification
             raw = json.dumps(
                 dict(
                     model=self.model or self.expected_model,

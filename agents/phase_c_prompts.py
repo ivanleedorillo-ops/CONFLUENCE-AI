@@ -1,6 +1,6 @@
-"""CONFLUENCE AI — Canonical Five-Agent v5.3 Prompt Builders & Contract Headroom Auditor.
+"""CONFLUENCE AI — Canonical Five-Agent v5.3 Prompt Builders, Pydantic Schema Derivation & Headroom Auditor.
 
-Provides deterministic, schema-exact prompt builders for all five research agents
+Provides deterministic, Pydantic-derived, schema-exact prompt builders for all five research agents
 operating under `confluence-agent-contract-v5.3`:
   1. Market Analyst (`market_analyst`)
   2. Strategy Researcher (`strategy_researcher`)
@@ -8,26 +8,31 @@ operating under `confluence-agent-contract-v5.3`:
   4. Backtest Reviewer (`backtest_reviewer`)
   5. Research Coordinator (`research_coordinator`)
 
-Design invariants:
-  - Authoritative source of truth is `agents.structured_contracts.AGENT_CONTRACT_MAP`
-    and `agents.research_workflow.StrategyResearchProposal`.
-  - Every required field is explicitly categorized by JSON type (`Strings:`,
-    `Arrays([...], never bare string):`, `Float:`/`Int:`/`Bool:`, `Objects:`) so
-    singular-named array fields such as `uncertainty` are unmistakably JSON arrays.
-  - All five prompts explicitly enforce offline historical simulation research scope:
-    broker execution, deployment recommendations, and automatic promotion are prohibited;
-    every proposed next action must be framed strictly as historical simulation research
-    or independent evidence evaluation.
-  - Preserves `worst_case_utf8_byte_fallback` (`raw_bytes + 128`) for uncalibrated models
-    without weakening token estimation, schema validation, or `DeterministicEvidenceGuard`.
+Design invariants (V2.2.0 / Operation Synapse):
+  - Single source of truth: `derive_v53_contract_spec(role)` programmatically extracts every required
+    field, JSON type, string-array item type (`list[str]` — never objects or mixed types), nested
+    structure (`AgentHandoffContract`, `StrategyResearchProposal`), enum/const literal, cardinality,
+    string length bound, numeric bound, and `additionalProperties: false` constraint directly from
+    Pydantic v2 JSON schemas (`AGENT_CONTRACT_MAP` & `StrategyResearchProposal`).
+  - Explicitly forbids object-valued list elements (`String-only arrays(["s1","s2"],NEVER {} objs/bare str)`)
+    with a literal example (`"findings":["fact1","fact2"]`) to prevent Nemotron Attempt-2 style
+    `list[dict]` responses without weakening strict local Pydantic validation or introducing repair.
+  - Explicitly forbids sealed holdout testing/validation, live deployment advice, broker orders,
+    and automatic promotion; optional bounded operator `research_objective` context is strictly
+    validated through `validate_research_objective_scope()` before inclusion.
+  - Preserves conservative `worst_case_utf8_byte_fallback` (`raw_bytes + 128`) untouched while
+    guaranteeing positive output headroom across ALL five roles under BOTH observed (~3.9 B/tok)
+    and conservative stress-case (2.8 B/tok) response bounds within the 12,000-token grant ceiling.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from typing import Any
 
+from agents.evidence_guard import validate_research_objective_scope
 from agents.providers.bounded_transport import ROLE_LIMITS, STREAMING_RESEARCH
 from agents.research_context import format_mt5_spread_points_summary
 from agents.research_workflow import StrategyResearchProposal
@@ -39,19 +44,20 @@ from agents.structured_contracts import (
 )
 from agents.token_architecture import estimate_input_for_model
 
-PHASE_C_PROMPT_CONTRACT_VERSION = "phase-c-prompts-v5.3.2"
+PHASE_C_PROMPT_CONTRACT_VERSION = "phase-c-prompts-v5.3.3"
 
-# Explicit research-only scope statement embedded in all five prompts (Part B 4.2)
+# Explicit research-only & pre-exposure scope rule embedded in all five prompts (Sections 8, 9)
 RESEARCH_ONLY_SCOPE_RULE = (
-    "Offline simulation research only; no broker orders, deployment advice, or auto-promotion; "
-    "frame actions strictly as research."
+    "Pre-exposure train/val only;holdout locked(no holdout val/test);no broker/deploy/promote."
 )
 
-# Explicit single-object minified JSON + conciseness guidance (Part B 4.3 & 4.4)
-MINIFIED_JSON_FORMAT_RULE = "1 minified JSON obj(no fences/extras),<=90c/item."
+# Explicit single-object minified JSON + plain-string array item example (Sections 7, 10)
+MINIFIED_JSON_FORMAT_RULE = (
+    '1 minified JSON obj(no fences/extras);<=85c/str;e.g."findings":["f1","f2"].'
+)
 
-# Explicit array-vs-string type disambiguation rule (Part B 4.1)
-ARRAY_TYPE_PREFIX = "JSON arrays([...],never bare str):"
+# Explicit string-array vs object-array vs bare-string disambiguation rule (Section 7)
+ARRAY_TYPE_PREFIX = 'Str arrays(["a","b"],NEVER {} objs/str):'
 
 # Prohibited outbound tokens that must NEVER appear in any prompt sent to an external provider
 FORBIDDEN_OUTBOUND_PROMPT_TOKENS: tuple[str, ...] = (
@@ -73,110 +79,193 @@ FORBIDDEN_OUTBOUND_PROMPT_TOKENS: tuple[str, ...] = (
 )
 
 # Conservative minimum effective output allowances under worst_case_utf8_byte_fallback
-# Verified against both representative concise responses and worst-case valid JSON responses.
+# Upgraded in V2.2.0 so Strategy Researcher has >= 980 tokens even under worst-case inputs,
+# eliminating the previous 104-token stress-case shortfall completely.
 MIN_OUTPUT_HEADROOM_BY_ROLE: dict[AgentIdentity, int] = {
-    "market_analyst": 650,
-    "strategy_researcher": 780,
-    "risk_analyst": 600,
+    "market_analyst": 680,
+    "strategy_researcher": 980,
+    "risk_analyst": 650,
     "backtest_reviewer": 1100,
-    "research_coordinator": 630,
+    "research_coordinator": 650,
 }
 
 # Expected max bytes for sanitized handoff excerpts passed between agents
 MAX_HANDOFF_EXCERPT_BYTES: dict[AgentIdentity, int] = {
     "market_analyst": 0,
-    "strategy_researcher": 260,
-    "risk_analyst": 110,
+    "strategy_researcher": 220,
+    "risk_analyst": 95,
     "backtest_reviewer": 70,
-    "research_coordinator": 230,
+    "research_coordinator": 210,
 }
 
-# Authoritative allowed enum values per role (mirrored directly from Pydantic v5.3 contracts)
+# Expected handoff next_role per agent (derived workflow graph)
+EXPECTED_HANDOFF_NEXT_ROLE: dict[AgentIdentity, str] = {
+    "market_analyst": "strategy_researcher",
+    "strategy_researcher": "risk_analyst",
+    "risk_analyst": "deterministic_validator",
+    "backtest_reviewer": "research_coordinator",
+    "research_coordinator": "operator_review",
+}
+
+
+def _extract_enums_from_schema(prop_schema: dict[str, Any]) -> list[Any]:
+    """Extract const / enum literal values from a JSON schema property node."""
+    vals: list[Any] = []
+    if "const" in prop_schema:
+        vals.append(prop_schema["const"])
+    if isinstance(prop_schema.get("enum"), list):
+        vals.extend(prop_schema["enum"])
+    return vals
+
+
+def _extract_field_descriptor(name: str, prop_schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a single Pydantic JSON schema property into an inspectable contract descriptor."""
+    resolved = dict(prop_schema)
+    ref = resolved.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        def_name = ref.split("#/$defs/", 1)[1]
+        if def_name in defs:
+            resolved = dict(defs[def_name])
+
+    ptype = resolved.get("type")
+    if ptype is None and isinstance(resolved.get("anyOf"), list):
+        types = [opt.get("type") for opt in resolved["anyOf"] if isinstance(opt, dict) and opt.get("type")]
+        ptype = "|".join(types) if types else "any"
+
+    desc: dict[str, Any] = {
+        "name": name,
+        "type": ptype or "any",
+        "enums": _extract_enums_from_schema(resolved),
+    }
+    if ptype == "array":
+        items = resolved.get("items") if isinstance(resolved.get("items"), dict) else {}
+        desc["item_type"] = items.get("type", "any")
+        if "minItems" in resolved:
+            desc["min_items"] = resolved["minItems"]
+        if "maxItems" in resolved:
+            desc["max_items"] = resolved["maxItems"]
+    if ptype == "string":
+        if "minLength" in resolved:
+            desc["min_length"] = resolved["minLength"]
+        if "maxLength" in resolved:
+            desc["max_length"] = resolved["maxLength"]
+    if ptype in ("number", "integer"):
+        for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+            if k in resolved:
+                desc[k] = resolved[k]
+    if ptype == "object":
+        desc["additional_properties_forbidden"] = resolved.get("additionalProperties") is False
+        if isinstance(resolved.get("properties"), dict):
+            desc["nested_fields"] = sorted(resolved["properties"].keys())
+    return desc
+
+
+def derive_v53_contract_spec(role: AgentIdentity) -> dict[str, Any]:
+    """Programmatically derive authoritative v5.3 contract specification directly from Pydantic schemas.
+
+    Eliminates manually duplicated schema definitions that could drift from runtime validators.
+    """
+    contract_cls = AGENT_CONTRACT_MAP[role]
+    schema = contract_cls.model_json_schema()
+    defs = schema.get("$defs") if isinstance(schema.get("$defs"), dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = list(schema.get("required") or [])
+
+    fields_map: dict[str, dict[str, Any]] = {}
+    string_fields: list[str] = []
+    string_array_fields: list[str] = []
+    numeric_fields: list[str] = []
+    bool_fields: list[str] = []
+    object_fields: list[str] = []
+    required_string_enums: list[str] = [role, EXPECTED_HANDOFF_NEXT_ROLE[role]]
+
+    for fname, fschema in props.items():
+        desc = _extract_field_descriptor(fname, fschema, defs)
+        fields_map[fname] = desc
+        ftype = desc["type"]
+        if ftype == "string":
+            string_fields.append(fname)
+        elif ftype == "array" and desc.get("item_type") == "string":
+            string_array_fields.append(fname)
+        elif ftype in ("number", "integer"):
+            numeric_fields.append(fname)
+        elif ftype == "boolean":
+            bool_fields.append(fname)
+        elif ftype == "object":
+            object_fields.append(fname)
+
+        for ev in desc.get("enums") or []:
+            if isinstance(ev, str) and ev not in required_string_enums:
+                required_string_enums.append(ev)
+
+    # Include nested handoff.required_checks as a mandatory string-array field
+    if "required_checks" not in string_array_fields:
+        string_array_fields.append("required_checks")
+
+    nested_proposal: dict[str, Any] | None = None
+    if role == "strategy_researcher":
+        pschema = StrategyResearchProposal.model_json_schema()
+        pdefs = pschema.get("$defs") if isinstance(pschema.get("$defs"), dict) else {}
+        pprops = pschema.get("properties") if isinstance(pschema.get("properties"), dict) else {}
+        pfields: dict[str, dict[str, Any]] = {}
+        for pfname, pfschema in pprops.items():
+            pdesc = _extract_field_descriptor(pfname, pfschema, pdefs)
+            pfields[pfname] = pdesc
+            if pdesc["type"] == "array" and pdesc.get("item_type") == "string":
+                if pfname not in string_array_fields:
+                    string_array_fields.append(pfname)
+            for ev in pdesc.get("enums") or []:
+                # Pre-exposure validation workflow intentionally locks permitted_partition to validation_previously_exposed
+                if pfname == "permitted_partition" and ev != "validation_previously_exposed":
+                    continue
+                if isinstance(ev, str) and ev not in required_string_enums:
+                    required_string_enums.append(ev)
+        # XAUUSD & H1/H4 are enforced for our XAUUSD pre-exposure scope
+        for scoped_enum in ("XAUUSD", "H1", "H4"):
+            if scoped_enum not in required_string_enums:
+                required_string_enums.append(scoped_enum)
+        nested_proposal = {
+            "model": "StrategyResearchProposal",
+            "additional_properties_forbidden": pschema.get("additionalProperties") is False,
+            "all_fields": list(pprops.keys()),
+            "required_fields": list(pschema.get("required") or []),
+            "fields": pfields,
+        }
+
+    spec: dict[str, Any] = {
+        "role": role,
+        "schema_version": CONTRACT_SCHEMA_VERSION,
+        "prompt_contract_version": PHASE_C_PROMPT_CONTRACT_VERSION,
+        "contract_class": contract_cls.__name__,
+        "additional_properties_forbidden": schema.get("additionalProperties") is False,
+        "all_fields": list(props.keys()),
+        "required_fields": required,
+        "string_fields": string_fields,
+        "string_array_fields": string_array_fields,
+        "numeric_fields": numeric_fields,
+        "bool_fields": bool_fields,
+        "object_fields": object_fields,
+        "required_enums": required_string_enums,
+        "fields": fields_map,
+        "nested_proposal": nested_proposal,
+    }
+    spec["spec_fingerprint"] = hashlib.sha256(
+        json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return spec
+
+
+# Programmatically derived lookup tables (single source of truth; zero hand-maintained drift)
+DERIVED_CONTRACT_SPECS: dict[AgentIdentity, dict[str, Any]] = {
+    role: derive_v53_contract_spec(role) for role in AGENT_CONTRACT_MAP
+}
+
 REQUIRED_ROLE_ENUMS: dict[AgentIdentity, tuple[str, ...]] = {
-    "market_analyst": ("market_analyst", "strategy_researcher"),
-    "strategy_researcher": (
-        "strategy_researcher",
-        "risk_analyst",
-        "XAUUSD",
-        "H1",
-        "H4",
-        "validation_previously_exposed",
-        "research_only_no_broker_orders",
-    ),
-    "risk_analyst": (
-        "risk_analyst",
-        "deterministic_validator",
-        "APPROVE_FOR_BOUNDED_RESEARCH_ONLY",
-        "REVISE_BEFORE_RESEARCH",
-        "REJECT_INFEASIBLE",
-    ),
-    "backtest_reviewer": (
-        "backtest_reviewer",
-        "research_coordinator",
-        "INCONCLUSIVE_INSUFFICIENT_SAMPLE",
-        "INCONCLUSIVE_STATISTICAL_POWER",
-        "REJECTED_FAILED_GATES",
-        "RESEARCH_CANDIDATE_PENDING_CONFIRMATION",
-    ),
-    "research_coordinator": (
-        "research_coordinator",
-        "operator_review",
-        "NO_VALIDATED_STRATEGY_AVAILABLE",
-        "INCONCLUSIVE",
-        "RESEARCH_CANDIDATE_ONLY",
-    ),
+    role: tuple(spec["required_enums"]) for role, spec in DERIVED_CONTRACT_SPECS.items()
 }
 
-# Required JSON array fields per role (must be communicated under Arrays([...], never bare string))
 REQUIRED_ARRAY_FIELDS_BY_ROLE: dict[AgentIdentity, tuple[str, ...]] = {
-    "market_analyst": (
-        "evidence_references",
-        "findings",
-        "uncertainty",
-        "limitations",
-        "contradictions",
-        "risk_concerns",
-        "required_checks",
-    ),
-    "strategy_researcher": (
-        "evidence_references",
-        "findings",
-        "uncertainty",
-        "limitations",
-        "contradictions",
-        "risk_concerns",
-        "required_checks",
-        "referenced_evidence_ids",
-    ),
-    "risk_analyst": (
-        "evidence_references",
-        "findings",
-        "uncertainty",
-        "limitations",
-        "contradictions",
-        "risk_concerns",
-        "required_checks",
-    ),
-    "backtest_reviewer": (
-        "evidence_references",
-        "findings",
-        "uncertainty",
-        "limitations",
-        "contradictions",
-        "risk_concerns",
-        "required_checks",
-    ),
-    "research_coordinator": (
-        "evidence_references",
-        "findings",
-        "uncertainty",
-        "limitations",
-        "contradictions",
-        "risk_concerns",
-        "required_checks",
-        "consensus",
-        "disagreements",
-    ),
+    role: tuple(spec["string_array_fields"]) for role, spec in DERIVED_CONTRACT_SPECS.items()
 }
 
 
@@ -186,6 +275,18 @@ def verify_outbound_prompt_safety(text: str) -> None:
     for tok in FORBIDDEN_OUTBOUND_PROMPT_TOKENS:
         if tok in low:
             raise ValueError(f"Forbidden outbound prompt token detected: [{tok}]")
+
+
+def _sanitize_bounded_objective(research_objective: str | None, *, max_chars: int = 96) -> str | None:
+    """Validate and bound an optional operator research objective as untrusted scope context."""
+    raw = str(research_objective or "").strip()
+    if not raw:
+        return None
+    scope = validate_research_objective_scope(raw)
+    if not scope["valid"]:
+        raise ValueError(f"Research objective violated permitted scope: {','.join(scope['violations'])}")
+    verify_outbound_prompt_safety(raw)
+    return _trim_words(raw, max_chars)
 
 
 def _select_compact_ev_ids(refs: list[str], limit: int = 3) -> list[str]:
@@ -207,7 +308,10 @@ def _compact_tested_signature(sig: str) -> str:
     return (
         str(sig)
         .replace("volatility_filtered_trend", "vft")
-        .replace("direction_mode=", "dir=")
+        .replace("mtf_confluence", "mtf")
+        .replace("breakout_retest", "bret")
+        .replace("breakout", "brk")
+        .replace("direction_mode=", "d=")
         .replace("bidirectional", "bi")
         .replace("long_only", "long")
         .replace("short_only", "short")
@@ -250,16 +354,21 @@ def _compact_gate_code(gate: str) -> str:
     return mapping.get(g, g[:20])
 
 
-def build_market_analyst_v53_prompt(bundle: dict[str, Any]) -> tuple[str, str]:
-    """Agent 1 (`market_analyst`, ROLE_LIMIT=2000): explicit 12-key v5.3 contract & MT5 spread_pts disclosure."""
+def build_market_analyst_v53_prompt(
+    bundle: dict[str, Any],
+    *,
+    research_objective: str | None = None,
+) -> tuple[str, str]:
+    """Agent 1 (`market_analyst`, ROLE_LIMIT=2000): Pydantic-derived 12-key contract & plain-string array guarantee."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} XAUUSD val=dev,holdout locked,USD,spread_pts=MT5 pts(1pt=$0.01,10pts=1pip). "
+        f"{RESEARCH_ONLY_SCOPE_RULE} XAUUSD val=dev,USD,1pt=$0.01(10pts=1pip). "
         f"{MINIFIED_JSON_FORMAT_RULE} "
-        f'Str:agent_identity="market_analyst",schema_version="{CONTRACT_SCHEMA_VERSION}",proposed_research_action. '
-        f"{ARRAY_TYPE_PREFIX}evidence_references(from ev),findings(3),uncertainty(1-2),"
-        "limitations(2:dev,holdout),contradictions([]),risk_concerns(1-2). "
+        f'Str:agent_identity="market_analyst",schema_version="{CONTRACT_SCHEMA_VERSION}",'
+        "proposed_research_action(train/val). "
+        f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(3),"
+        "uncertainty(1-2),limitations(2:dev,holdout),contradictions([]),risk_concerns(1-2). "
         "Num:confidence(0..1). "
-        'Obj:handoff={"next_role":"strategy_researcher","summary":"str","required_checks":["1-2"]},'
+        'Obj:handoff={"next_role":"strategy_researcher","summary":"str","required_checks":["s1","s2"]},'
         "numeric_summary={copy nums}."
     )
 
@@ -274,88 +383,104 @@ def build_market_analyst_v53_prompt(bundle: dict[str, Any]) -> tuple[str, str]:
 
     fams = bundle["family_compact"]
     prom = sorted([k for k, v in fams.items() if v["prom"] > 0], key=lambda k: fams[k]["best_val_usd"], reverse=True)[:2]
-    avoid = [k for k, v in fams.items() if v["neg"] > 0 or v["dd_breach"] > 0][:2]
+    avoid = [k for k, v in fams.items() if v["neg"] > 0 or v["dd_breach"] > 0][:1]
     selected_ev_ids = ["ev:xauusd:h1_pre_exposure", "ev:memory:v213_xauusd_summary"]
     mem_brief: dict[str, str] = {}
     for fk in [*prom, *avoid]:
         fd = fams[fk]
         mids = fd["mem_ids"]
         mid = next((m for m in mids if m.startswith("mem-")), mids[0] if mids else None)
-        if mid and mid not in selected_ev_ids and len(selected_ev_ids) < 4:
+        if mid and mid not in selected_ev_ids and len(selected_ev_ids) < 3:
             selected_ev_ids.append(mid)
         mem_brief[fk] = f"{fd['prom']}/{fd['obs']},${fd['best_val_usd']:.0f},dd{fd['max_dd_pct']:.1f}%"
 
-    user_obj = {
+    user_obj: dict[str, Any] = {
         "ev": selected_ev_ids,
         "nums": bundle["expected_a1_numeric"],
         "tfs": tf_compact,
         "mem": mem_brief,
     }
+    safe_obj = _sanitize_bounded_objective(research_objective, max_chars=56)
+    if safe_obj:
+        user_obj["obj"] = safe_obj
+
     user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
     verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
     return system_prompt, user_prompt
 
 
-def build_strategy_researcher_v53_prompt(bundle: dict[str, Any], a1_out: dict[str, Any]) -> tuple[str, str]:
-    """Agent 2 (`strategy_researcher`, ROLE_LIMIT=3000): explicit 16-key + 16-key nested proposal contract."""
+def build_strategy_researcher_v53_prompt(
+    bundle: dict[str, Any],
+    a1_out: dict[str, Any],
+    *,
+    research_objective: str | None = None,
+) -> tuple[str, str]:
+    """Agent 2 (`strategy_researcher`, ROLE_LIMIT=3000): 16-key + 16-key proposal with >=1,040 tok headroom."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} 1 UNSEEN XAUUSD hypothesis(avoid tested,mean_reversion,M15);no code;USD. "
+        f"{RESEARCH_ONLY_SCOPE_RULE} 1 UNSEEN XAUUSD idea(no tested/mean_rev/M15/code);USD. "
         f"{MINIFIED_JSON_FORMAT_RULE} "
         f'Str:agent_identity="strategy_researcher",schema_version="{CONTRACT_SCHEMA_VERSION}",'
         "proposed_research_action,baseline_reference,single_changed_factor,falsification_criteria(>=10c). "
-        f"{ARRAY_TYPE_PREFIX}evidence_references(from ev),findings(2),uncertainty(1-2),"
+        f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),"
         "limitations(1-2),contradictions([]),risk_concerns(1-2). "
         "Num:confidence(0..1),required_sample_size(int>=30). "
-        'Obj:handoff={"next_role":"risk_analyst","summary":"str","required_checks":["1-2"]},'
-        "proposal={16 keys:Str proposal_id,hypothesis_id,research_family,strategy_name(from prims),"
+        'Obj:handoff={"next_role":"risk_analyst","summary":"str","required_checks":["s1","s2"]},'
+        "proposal={16 keys:Str proposal_id,hypothesis_id,research_family,strategy_name(prims),"
         'instrument="XAUUSD",timeframe("H1"|"H4"),permitted_partition="validation_previously_exposed",'
-        'falsification_criteria(>=10c),rationale(>=10c),requested_execution_authority="research_only_no_broker_orders";'
-        "Obj strategy_params(keys from prims,not in tested);Array referenced_evidence_ids(from ev);"
-        "Bool require_protective_stop=true;Int planned_trials=1;Float stop_atr_mult(1.5..3.0),max_risk_per_trade_pct(0.2..0.5)}."
+        'falsification_criteria,rationale(>=10c),requested_execution_authority="research_only_no_broker_orders";'
+        "Obj strategy_params(prims,!tested);StrArr referenced_evidence_ids(ev);"
+        "Bool require_protective_stop=true;Int planned_trials=1;Float stop_atr_mult(1.5-3),max_risk_per_trade_pct(0.2-0.5)}."
     )
 
     prims = {
-        "mtf_confluence": "htf_bar_ratio[2..16],htf_fast_bars<htf_slow_bars,ltf_fast_window<ltf_slow_window,direction_mode(bidirectional|long_only|short_only)",
-        "breakout": "entry_window[5..200],exit_window<entry,direction_mode",
-        "volatility_filtered_trend": "fast_window<slow_window,vol_lookback[20..500],min_vol_percentile<max_vol_percentile,direction_mode",
+        "dir": "bidirectional|long_only|short_only",
+        "mtf_confluence": "htf_bar_ratio[2-16],htf_fast_bars<htf_slow_bars,ltf_fast_window<ltf_slow_window,direction_mode",
+        "breakout": "entry_window[5-200],exit_window<entry,direction_mode",
+        "volatility_filtered_trend": "fast_window<slow_window,vol_lookback[20-500],min_vol_percentile<max_vol_percentile,direction_mode",
     }
+    prim_names = ("mtf_confluence", "breakout", "volatility_filtered_trend")
     tested_focus = [
         _compact_tested_signature(s)
         for s in bundle["tested_signatures"]
-        if any(s.startswith(p + "@H1") or s.startswith(p + "@H4") for p in prims)
-    ][:3]
+        if any(s.startswith(p + "@H1") or s.startswith(p + "@H4") for p in prim_names)
+    ][:2]
+    short_refs = [r for r in a1_out["evidence_references"] if isinstance(r, str) and len(r) <= 28]
     ev_ids = _select_compact_ev_ids(
-        [*a1_out["evidence_references"], "ev:xauusd:h1_pre_exposure", "ev:memory:v213_xauusd_summary"],
+        [*short_refs, "ev:xauusd:h1_pre_exposure", "ev:memory:v213_xauusd_summary"],
         limit=3,
     )
     a1_ho = a1_out.get("handoff") or {}
-    user_obj = {
+    user_obj: dict[str, Any] = {
         "ev": ev_ids,
-        "a1_ho": {
-            "sum": _trim_words(a1_ho.get("summary"), 56),
-            "chk": [_trim_words(c, 22) for c in (a1_ho.get("required_checks") or [])[:2]],
+        "a1": {
+            "sum": _trim_words(a1_ho.get("summary"), 36),
+            "chk": [_trim_words(c, 16) for c in (a1_ho.get("required_checks") or [])[:1]],
+            "f": [_trim_words(f, 30) for f in a1_out["findings"][:2]],
         },
-        "a1_f": [_trim_words(f, 44) for f in a1_out["findings"][:2]],
         "prims": prims,
         "tested": tested_focus,
     }
+    safe_obj = _sanitize_bounded_objective(research_objective, max_chars=52)
+    if safe_obj:
+        user_obj["obj"] = safe_obj
+
     user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
     verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
     return system_prompt, user_prompt
 
 
 def build_risk_analyst_v53_prompt(bundle: dict[str, Any], a2_out: dict[str, Any]) -> tuple[str, str]:
-    """Agent 3 (`risk_analyst`, ROLE_LIMIT=2000): explicit 13-key risk audit contract."""
+    """Agent 3 (`risk_analyst`, ROLE_LIMIT=2000): Pydantic-derived 13-key risk audit contract."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} Audit Agent2 proposal:stops,sizing,DD,1.5x/2x costs,spread_pts,"
-        f"sample>=30,N_trials;det engine authoritative;USD. {MINIFIED_JSON_FORMAT_RULE} "
+        f"{RESEARCH_ONLY_SCOPE_RULE} Audit Agent2:stops,sizing,DD,1.5x/2x costs,n>=30,N_trials;det engine authoritative;USD. "
+        f"{MINIFIED_JSON_FORMAT_RULE} "
         f'Str:agent_identity="risk_analyst",schema_version="{CONTRACT_SCHEMA_VERSION}",'
         "proposed_research_action,"
         'risk_verdict("APPROVE_FOR_BOUNDED_RESEARCH_ONLY"|"REVISE_BEFORE_RESEARCH"|"REJECT_INFEASIBLE"). '
-        f"{ARRAY_TYPE_PREFIX}evidence_references(from ev),findings(2),uncertainty(1-2),"
+        f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),"
         "limitations(1-2),contradictions([]),risk_concerns(2:DD,costs). "
         "Num:confidence(0..1). Bool:deterministic_risk_engine_authoritative=true. "
-        'Obj:handoff={"next_role":"deterministic_validator","summary":"str","required_checks":["1-2"]}.'
+        'Obj:handoff={"next_role":"deterministic_validator","summary":"str","required_checks":["s1","s2"]}.'
     )
 
     prop = a2_out["proposal"]
@@ -373,8 +498,8 @@ def build_risk_analyst_v53_prompt(bundle: dict[str, Any], a2_out: dict[str, Any]
             "tr": prop["planned_trials"],
             "sl": prop["require_protective_stop"],
         },
-        "fac": _trim_words(a2_out["single_changed_factor"], 36),
-        "a2_ho": _trim_words(a2_ho.get("summary"), 48),
+        "fac": _trim_words(a2_out["single_changed_factor"], 32),
+        "a2_ho": _trim_words(a2_ho.get("summary"), 42),
     }
     user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
     verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
@@ -388,7 +513,7 @@ def build_backtest_reviewer_v53_prompt(
     dsr_val: float | None,
     n_trials_after: int,
 ) -> tuple[str, str]:
-    """Agent 4 (`backtest_reviewer`, ROLE_LIMIT=3000): explicit 13-key deterministic metric review contract."""
+    """Agent 4 (`backtest_reviewer`, ROLE_LIMIT=3000): Pydantic-derived 13-key deterministic metric review."""
     system_prompt = (
         f"{RESEARCH_ONLY_SCOPE_RULE} Review ONLY authoritative det metrics;cite exact train/val/1.5x/2x/bench/stats;"
         f"never fabricate/override qualification;distinguish dev vs independent proof;USD. "
@@ -397,10 +522,10 @@ def build_backtest_reviewer_v53_prompt(
         "proposed_research_action,"
         'review_verdict("INCONCLUSIVE_INSUFFICIENT_SAMPLE"|"INCONCLUSIVE_STATISTICAL_POWER"|'
         '"REJECTED_FAILED_GATES"|"RESEARCH_CANDIDATE_PENDING_CONFIRMATION"). '
-        f"{ARRAY_TYPE_PREFIX}evidence_references(from ev incl ev:bt:phase_c_result),findings(3 exact metrics),"
+        f"{ARRAY_TYPE_PREFIX}evidence_references(from ev incl ev:bt:phase_c_result),findings(3 plain sentences w/metrics),"
         "uncertainty(1-2),limitations(2:dev,holdout),contradictions([]),risk_concerns(1-2). "
         "Num:confidence(0..1). Bool:can_override_deterministic_qualification=false. "
-        'Obj:handoff={"next_role":"research_coordinator","summary":"str","required_checks":["1-2"]}.'
+        'Obj:handoff={"next_role":"research_coordinator","summary":"str","required_checks":["s1","s2"]}.'
     )
 
     ev_ids = _select_compact_ev_ids(["ev:bt:phase_c_result", *a2_out["evidence_references"]], limit=3)
@@ -412,7 +537,7 @@ def build_backtest_reviewer_v53_prompt(
     a3_ho = a3_out.get("handoff") or {}
     user_obj = {
         "ev": ev_ids,
-        "a3_ho": _trim_words(a3_ho.get("summary"), 52),
+        "a3_ho": _trim_words(a3_ho.get("summary"), 48),
         "strat": f"{bt_res['strategy_name']}@{bt_res['timeframe']}",
         "p": bt_res["params"],
         "tr": {
@@ -473,27 +598,27 @@ def build_research_coordinator_v53_prompt(
     bt_res: dict[str, Any],
     n_trials_after: int,
 ) -> tuple[str, str]:
-    """Agent 5 (`research_coordinator`, ROLE_LIMIT=2000): explicit 16-key synthesis & memory governance contract."""
+    """Agent 5 (`research_coordinator`, ROLE_LIMIT=2000): Pydantic-derived 16-key synthesis & memory governance."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} Synthesize Agents1-4 & det results;govern memory(evidence only);USD. "
+        f"{RESEARCH_ONLY_SCOPE_RULE} Synthesize Agents1-4 & det results;govern memory;USD. "
         f"{MINIFIED_JSON_FORMAT_RULE} "
         f'Str:agent_identity="research_coordinator",schema_version="{CONTRACT_SCHEMA_VERSION}",'
         "proposed_research_action,"
         'strategy_eligibility("NO_VALIDATED_STRATEGY_AVAILABLE"|"INCONCLUSIVE"|"RESEARCH_CANDIDATE_ONLY"). '
-        f"{ARRAY_TYPE_PREFIX}evidence_references(from ev),findings(2),uncertainty(1-2),limitations(2),"
+        f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),limitations(2),"
         "contradictions([]),risk_concerns(1-2),consensus(2),disagreements(0-2). "
         "Num:confidence(0..1). Bool:can_promote_strategy=false,can_authorize_execution_grant=false. "
-        'Obj:handoff={"next_role":"operator_review","summary":"str","required_checks":["1-2"]}.'
+        'Obj:handoff={"next_role":"operator_review","summary":"str","required_checks":["s1","s2"]}.'
     )
 
     ev_ids = _select_compact_ev_ids(["ev:bt:phase_c_result", *a4_out["evidence_references"]], limit=2)
     fail_short = [_compact_gate_code(g) for g in bt_res["qualification"].get("failed_gates", [])]
     user_obj = {
         "ev": ev_ids,
-        "a1": _trim_words((a1_out.get("handoff") or {}).get("summary"), 48),
-        "a2": f"{a2_out['proposal']['strategy_name']}@{a2_out['proposal']['timeframe']}:{_trim_words(a2_out['single_changed_factor'], 26)}",
+        "a1": _trim_words((a1_out.get("handoff") or {}).get("summary"), 36),
+        "a2": f"{a2_out['proposal']['strategy_name']}@{a2_out['proposal']['timeframe']}:{_trim_words(a2_out['single_changed_factor'], 20)}",
         "a3": str(a3_out["risk_verdict"]),
-        "a4": f"{a4_out['review_verdict']}:{_trim_words((a4_out.get('handoff') or {}).get('summary'), 36)}",
+        "a4": f"{a4_out['review_verdict']}:{_trim_words((a4_out.get('handoff') or {}).get('summary'), 30)}",
         "det": {
             "st": bt_res["qualification"]["status"],
             "val": round(float(bt_res["validation_metrics"]["net_profit_usd"]), 2),
@@ -520,26 +645,23 @@ def audit_prompt_against_v53_contract(
     worst_case_response: dict[str, Any] | None = None,
     expected_estimator_method: str | None = "worst_case_utf8_byte_fallback",
 ) -> dict[str, Any]:
-    """Audit a single agent prompt 1:1 against authoritative v5.3 contracts and conservative byte headroom."""
+    """Audit a single agent prompt 1:1 against Pydantic-derived v5.3 spec & conservative byte headroom."""
     verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
 
-    contract_cls = AGENT_CONTRACT_MAP[role]
-    missing_fields = [k for k in contract_cls.model_fields.keys() if k not in system_prompt]
-    if role == "strategy_researcher":
-        for pk in StrategyResearchProposal.model_fields.keys():
+    derived = DERIVED_CONTRACT_SPECS[role]
+    missing_fields = [k for k in derived["all_fields"] if k not in system_prompt]
+    if derived.get("nested_proposal"):
+        for pk in derived["nested_proposal"]["all_fields"]:
             if pk not in system_prompt:
                 missing_fields.append(f"proposal.{pk}")
 
-    missing_enums = [e for e in REQUIRED_ROLE_ENUMS[role] if e not in system_prompt]
+    missing_enums = [e for e in derived["required_enums"] if e not in system_prompt]
     has_schema_version = CONTRACT_SCHEMA_VERSION in system_prompt
     has_array_disambiguation = ARRAY_TYPE_PREFIX in system_prompt
     has_research_only_scope = RESEARCH_ONLY_SCOPE_RULE in system_prompt
     has_minified_format = MINIFIED_JSON_FORMAT_RULE in system_prompt
-    # Ensure ambiguous legacy shorthand (`field[str]`) is completely absent
     has_ambiguous_bracket_shorthand = "[str]" in system_prompt
-
-    # Check every required array field appears after ARRAY_TYPE_PREFIX (or inside handoff/proposal array spec)
-    missing_array_fields = [af for af in REQUIRED_ARRAY_FIELDS_BY_ROLE[role] if af not in system_prompt]
+    missing_array_fields = [af for af in derived["string_array_fields"] if af not in system_prompt]
 
     est = estimate_input_for_model(system_prompt, user_prompt, model=model)
     if expected_estimator_method is not None and est.method != expected_estimator_method:
@@ -565,8 +687,7 @@ def audit_prompt_against_v53_contract(
     }
     full_http_bytes = len(json.dumps(full_req_body, separators=(",", ":")).encode("utf-8"))
 
-    # Response size bounds (never treat an arbitrary expected size as a proven max!)
-    # Report BOTH observed Nemotron ratio (~3.9 B/tok from Phase B) AND conservative 2.8 B/tok upper bound.
+    # Report BOTH observed Nemotron ratio (~3.9 B/tok from Phase B) AND conservative 2.8 B/tok stress bound.
     rep_bytes: int | None = None
     rep_est_tokens_obs: int | None = None
     rep_est_tokens_conservative: int | None = None
@@ -598,17 +719,25 @@ def audit_prompt_against_v53_contract(
         and has_minified_format
         and not has_ambiguous_bracket_shorthand
     )
+    # Section 10: require POSITIVE safety margin even against conservative 2.8 B/tok stress-case estimates!
     headroom_ok = (
         eff_out >= min_req
         and reserved_total <= role_cap
         and (remaining_margin_vs_rep is None or remaining_margin_vs_rep >= 150)
-        and (remaining_margin_vs_wc_obs is None or remaining_margin_vs_wc_obs >= 120)
+        and (remaining_margin_vs_wc_obs is None or remaining_margin_vs_wc_obs >= 150)
+        and (remaining_margin_vs_wc is None or remaining_margin_vs_wc >= 80)
     )
 
     return {
         "role": role,
         "prompt_contract_version": PHASE_C_PROMPT_CONTRACT_VERSION,
+        "derived_spec_fingerprint": derived["spec_fingerprint"],
         "estimator_method": est.method,
+        "estimation_limitation": (
+            "No local Nemotron tokenizer installed; using worst_case_utf8_byte_fallback (raw_bytes+128) "
+            "for input reservation and reporting response size bounds at both 3.9 B/tok (Phase B observed) "
+            "and 2.8 B/tok (conservative dense JSON stress ratio)."
+        ),
         "contract_audit_passed": contract_ok,
         "missing_fields": missing_fields,
         "missing_enums": missing_enums,
@@ -620,6 +749,7 @@ def audit_prompt_against_v53_contract(
         "has_ambiguous_bracket_shorthand": has_ambiguous_bracket_shorthand,
         "system_bytes": len(system_prompt.encode("utf-8")),
         "user_bytes": len(user_prompt.encode("utf-8")),
+        "schema_overhead_bytes": len(system_prompt.encode("utf-8")),
         "combined_prompt_bytes": len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8")),
         "full_serialized_http_body_bytes": full_http_bytes,
         "input_reservation_upper_bound": est.input_reservation_upper_bound,
@@ -651,7 +781,7 @@ def diagnose_validation_failures_sanitized(
     known_evidence_ids: set[str],
     expected_numeric_facts: dict[str, float | int] | None = None,
 ) -> dict[str, Any]:
-    """Run existing strict validator untouched and extract sanitized field-level failure diagnostics."""
+    """Run existing strict validator untouched and extract sanitized field & element-type diagnostics."""
     audit = validate_agent_contract_response(
         raw_text,
         expected_role=expected_role,
@@ -664,7 +794,11 @@ def diagnose_validation_failures_sanitized(
         parsed = json.loads(raw_text.strip())
         if isinstance(parsed, dict):
             for k, v in parsed.items():
-                field_types[str(k)] = type(v).__name__
+                if isinstance(v, list):
+                    elem_types = sorted({type(item).__name__ for item in v})
+                    field_types[str(k)] = f"list[{','.join(elem_types)}]" if elem_types else "list[]"
+                else:
+                    field_types[str(k)] = type(v).__name__
     except Exception:
         pass
     return {

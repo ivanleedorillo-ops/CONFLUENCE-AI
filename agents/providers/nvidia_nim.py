@@ -1828,6 +1828,7 @@ class NvidiaNimProvider:
                     self.budget.requests_unresolved += 1
                     _mark_dispatched_unresolved(exc.reason)
                     sse_provider_err = bounded.trace.get("provider_error_event") if bounded else None
+                    norm_cls = bounded.trace.get("normalization_classification") if bounded else None
                     err_suffix = ""
                     if isinstance(sse_provider_err, dict):
                         e_code = sse_provider_err.get("code")
@@ -1836,10 +1837,17 @@ class NvidiaNimProvider:
                             err_suffix = f" (code={e_code}: {e_msg})"
                         elif e_msg:
                             err_suffix = f" ({e_msg})"
+                    elif norm_cls and exc.reason == "invalid_structured_json":
+                        err_suffix = f" ({norm_cls})"
                     raise NimRequestDiagnosticsError(
                         "Incomplete inference: " + exc.reason + err_suffix, hostname=parsed.hostname,
                         request_stage="response_stream" if bounded.trace["bytes"] else "http_request",
-                        error_category="timeout" if "deadline" in exc.reason or "timeout" in exc.reason else "incomplete_response",
+                        error_category=(
+                            "invalid_structured_json"
+                            if exc.reason == "invalid_structured_json"
+                            else ("timeout" if "deadline" in exc.reason or "timeout" in exc.reason else "incomplete_response")
+                        ),
+                        http_status=bounded.trace.get("http_status") if bounded else None,
                         transport_failure_type=exc.reason, latency_ms=bounded.audit()["total_ms"],
                         provider_error=sse_provider_err,
                         request_id=request_id, reserved_tokens=reserved_total,

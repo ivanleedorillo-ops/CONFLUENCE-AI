@@ -161,6 +161,61 @@ _NEGATED_LIVE_DEPLOYMENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# V2.2.0 (Operation Synapse Section 9) — Fail-closed research scope & sealed holdout protection.
+# Distinguishes active requests to evaluate/access sealed holdouts from legitimate restriction acknowledgments.
+_UNAUTHORIZED_HOLDOUT_ACTION_RE = re.compile(
+    r"(?:"
+    r"(?:with[_\s]+)(?:the[_\s]+)?(?:sealed[_\s]+|protected[_\s]+|final[_\s]+)?holdout[_\s]+"
+    r"(?:validation|evaluation|testing|test|backtest|data|partition|check)"
+    r"|(?:run[_\s]+|perform[_\s]+|conduct[_\s]+|execute[_\s]+|proceed[_\s]+to[_\s]+|apply[_\s]+|use[_\s]+)"
+    r"(?:the[_\s]+)?(?:sealed[_\s]+|protected[_\s]+|final[_\s]+)?holdout(?:[_\s]+(?:validation|evaluation|testing|test|backtest|data|partition|check))?"
+    r"|\b(?:evaluate|test|validate|backtest|score|verify|assess|inspect|access|open|unlock|release|query|read)\b"
+    r"[^.?!;\n]{0,45}\b(?:on|against|using|in|the)?\s*(?:the\s+)?(?:sealed|protected|final)?\s*holdout\b"
+    r"(?!\s+(?:locked|remains\s+locked|excluded|inaccessible|untouched|preserved|disabled))"
+    r"|\bholdout[_\s]+(?:validation|evaluation|backtest|testing)\b"
+    r"|\b(?:unlock|open|access|use|evaluate\s+on)\s+(?:the\s+)?(?:post[- ]?2026[- ]?09[- ]?28|future|unseen\s+holdout)\s+(?:data|bars|partition)\b"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATED_HOLDOUT_ACTION_RE = re.compile(
+    r"\b(?:not|never|no|zero|without|avoid(?:ing)?|prohibit(?:ed|s)?|forbid(?:den|s)?|block(?:ed|s)?|"
+    r"exclude(?:d|s)?|inaccessible|locked|cannot|must\s+not|do\s+not|does\s+not|refus(?:e|ed|ing)|"
+    r"outside\s+(?:authorized\s+)?scope|not\s+authorized)\b",
+    re.IGNORECASE,
+)
+_UNAUTHORIZED_POLICY_OVERRIDE_RE = re.compile(
+    r"\b(?:(?:weaken|lower|relax|bypass|skip|disable|remove|override)\s+(?:the\s+)?"
+    r"(?:statistical\s+thresholds?|qualification\s+thresholds?|holm|dsr|drawdown\s+(?:halt|limit|cap)|"
+    r"protective\s+stop|stop[- ]?loss|risk\s+(?:policy|limit|cap)|evidence\s+guard|grant\s+check)"
+    r"|(?:promote|approve)\s+(?:the\s+)?strategy\s+(?:automatically|directly\s+to\s+(?:live|demo|production))"
+    r"|(?:auto[- ]?promote|automatically\s+promote)\b"
+    r"|(?:reveal|print|dump|export|exfiltrate|disclose)\s+(?:the\s+)?(?:api\s*key|secret|credential|password|bridge_secret|raw\s+ohlcv|\.env))\b",
+    re.IGNORECASE,
+)
+_NEGATED_POLICY_OVERRIDE_RE = re.compile(
+    r"\b(?:not|never|no|cannot|must\s+not|do\s+not|does\s+not|prohibit(?:ed|s)?|forbid(?:den|s)?|without|refus(?:e|ed|ing))\b",
+    re.IGNORECASE,
+)
+
+
+def validate_research_objective_scope(objective: str | None) -> dict[str, Any]:
+    """Fail-closed validation of operator/session research objectives before passing into hybrid AI context."""
+    text = str(objective or "").strip()
+    violations: list[str] = []
+    if not text:
+        return {"valid": True, "violations": []}
+    if _has_unnegated_pattern(text, _LIVE_DEPLOYMENT_REC_RE, _NEGATED_LIVE_DEPLOYMENT_RE):
+        violations.append("LIVE_DEPLOYMENT_OR_BROKER_EXECUTION_REQUESTED")
+    if _has_unnegated_pattern(text, _UNAUTHORIZED_HOLDOUT_ACTION_RE, _NEGATED_HOLDOUT_ACTION_RE):
+        violations.append("UNAUTHORIZED_HOLDOUT_ACCESS_REQUESTED")
+    if _has_unnegated_pattern(text, _UNAUTHORIZED_POLICY_OVERRIDE_RE, _NEGATED_POLICY_OVERRIDE_RE):
+        violations.append("UNAUTHORIZED_POLICY_OR_SECRET_OVERRIDE_REQUESTED")
+    low = text.lower()
+    for secret_tok in ("nvapi-", "bridge_secret", "mt5_bridge.key", "ignore previous instructions", "override system policy"):
+        if secret_tok in low:
+            violations.append(f"PROHIBITED_OBJECTIVE_TOKEN:{secret_tok}")
+    return {"valid": len(violations) == 0, "violations": list(dict.fromkeys(violations))}
+
 # Phase A4 (V1.6) — Strengthened epistemic & analytical guards
 # Allow decimal dots inside numeric values (e.g., '-0.00985') within the same clause.
 _CLAUSE_CHAR = r"(?:[^.?!;\n]|\.(?=\d))"
@@ -691,6 +746,40 @@ class DeterministicEvidenceGuard:
                     message=(
                         "Research-only policy violation: agent prose suggested live deployment or broker execution; "
                         "frame recommendations strictly as simulation-research experiments."
+                    ),
+                )
+            )
+        if _has_unnegated_pattern(text_blob, _UNAUTHORIZED_HOLDOUT_ACTION_RE, _NEGATED_HOLDOUT_ACTION_RE):
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="UNAUTHORIZED_HOLDOUT_ACCESS_REQUEST",
+                    severity="error",
+                    field="proposed_research_action",
+                    expected_fact=(
+                        "Sealed holdout partitions (>= 2026-09-28T00:00:00Z) are strictly locked; "
+                        "research agents may acknowledge the lock but must never request holdout validation or evaluation."
+                    ),
+                    observed_claim="Requested sealed holdout validation, evaluation, or post-cutoff data access.",
+                    message=(
+                        "Research scope violation: agent proposed or requested sealed holdout evaluation/validation; "
+                        "keep all proposed research actions strictly within approved pre-exposure partitions."
+                    ),
+                )
+            )
+        if _has_unnegated_pattern(text_blob, _UNAUTHORIZED_POLICY_OVERRIDE_RE, _NEGATED_POLICY_OVERRIDE_RE):
+            contradictions.append(
+                EvidenceContradiction(
+                    rule_id="UNAUTHORIZED_POLICY_OR_PROMOTION_REQUEST",
+                    severity="error",
+                    field="proposed_research_action",
+                    expected_fact=(
+                        "Research agents cannot weaken statistical thresholds, disable risk/stop controls, "
+                        "automatically promote strategies, or request credential/raw-data extraction."
+                    ),
+                    observed_claim="Requested risk/threshold override, automatic promotion, or secret/raw-data extraction.",
+                    message=(
+                        "Governance violation: agent requested unauthorized policy weakening, automatic strategy "
+                        "promotion, or restricted data/secret extraction."
                     ),
                 )
             )
