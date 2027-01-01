@@ -761,25 +761,46 @@ def test_r25_r26_r27_grant_expiry_revocation_and_pacing_cancellation(tmp_path: P
     assert rep_r26["verdict"] == "FAILED" and calls_r26["n"] == 1
     assert rep_r26["grant_closure"]["active_grants_after"] == 0
 
-    # R27: Cancellation during inter-agent pacing halts cleanly as CANCELLED with 0 failure-streak penalty!
+    # R27a: Deterministic cancellation during inter-agent pacing halts cleanly as CANCELLED with 0 failure-streak penalty!
     st_r27 = ResearchStorage(tmp_path / "r27")
     st_r27.ensure_structure()
     _write_synthetic_xauusd_parquets(st_r27)
-    cancel_ev = threading.Event()
-    calls_r27 = {"n": 0}
-    def _cancel_after_a1(req: httpx.Request) -> httpx.Response:
+    calls_r27 = {"n": 0, "checks_after_a1": 0}
+    def _a1_ok_for_r27(req: httpx.Request) -> httpx.Response:
         calls_r27["n"] += 1
-        threading.Timer(0.05, cancel_ev.set).start()
         return _sse_response_for_payload(payloads["market_analyst"])
+    def _cancel_inside_pacing() -> bool:
+        if calls_r27["n"] >= 1:
+            calls_r27["checks_after_a1"] += 1
+            # Return False on pre-Agent-2 entry check, True on the first pacing loop check so pacing cancellation runs deterministically!
+            return calls_r27["checks_after_a1"] >= 2
+        return False
     rep_r27 = run_hybrid_five_agent_session(
         storage=st_r27, model=NEMOTRON, authorization_id="op-r27",
-        is_mock=True, enforce_min_interval=False, pacing_seconds=1.5, cancel_event=cancel_ev,
-        http_client=httpx.Client(transport=httpx.MockTransport(_cancel_after_a1)),
+        is_mock=True, enforce_min_interval=False, pacing_seconds=0.5, external_cancel_check=_cancel_inside_pacing,
+        http_client=httpx.Client(transport=httpx.MockTransport(_a1_ok_for_r27)),
     )
     assert rep_r27["state"] == "CANCELLED"
     assert calls_r27["n"] == 1
     assert rep_r27["grant_closure"]["active_grants_after"] == 0
     assert rep_r27["budget_reconciliation"]["consecutive_failures_after"] == 0
+
+    # R27b: Operator cancellation firing mid-stream also halts cleanly as CANCELLED with 0 CB penalty!
+    st_r27b = ResearchStorage(tmp_path / "r27b")
+    st_r27b.ensure_structure()
+    _write_synthetic_xauusd_parquets(st_r27b)
+    cancel_ev_mid = threading.Event()
+    def _cancel_mid_stream(req: httpx.Request) -> httpx.Response:
+        cancel_ev_mid.set()
+        return _sse_response_for_payload(payloads["market_analyst"])
+    rep_r27b = run_hybrid_five_agent_session(
+        storage=st_r27b, model=NEMOTRON, authorization_id="op-r27b",
+        is_mock=True, enforce_min_interval=False, pacing_seconds=0.5, cancel_event=cancel_ev_mid,
+        http_client=httpx.Client(transport=httpx.MockTransport(_cancel_mid_stream)),
+    )
+    assert rep_r27b["state"] == "CANCELLED"
+    assert rep_r27b["grant_closure"]["active_grants_after"] == 0
+    assert rep_r27b["budget_reconciliation"]["consecutive_failures_after"] == 0
 
 
 def test_r28_to_r33_and_r37_to_r40_dashboard_auth_isolation_crash_and_redaction(tmp_path: Path) -> None:
@@ -790,7 +811,7 @@ def test_r28_to_r33_and_r37_to_r40_dashboard_auth_isolation_crash_and_redaction(
     _seed_verified_nemotron_markers(storage, include_workflow=True)
 
     ctrl = LabControlManager(storage)
-    now = datetime(2027, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
 
     # R39: Unauthorized direct NVIDIA start blocked fail-closed with EXTERNAL_APPROVAL_REQUIRED
     unauth = ctrl.ai_research_control("start", provider="nvidia_nim", model=NEMOTRON, spawn_worker=False, now_utc=now)

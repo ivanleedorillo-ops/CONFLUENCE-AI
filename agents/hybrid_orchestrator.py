@@ -1963,25 +1963,46 @@ def run_hybrid_five_agent_session(
         else:
             _skip_remaining_waiting_stages(stages, status="cancelled", detail="Cancelled by operator.")
     except NimRequestDiagnosticsError as exc:
-        failure_classification = classify_nim_exception(exc)
-        if halted_stage:
-            _set_stage(stages, halted_stage, "failed", detail=sanitize_error_text(str(exc)))
-        halted_error = {
-            "stage": halted_stage,
-            "classification": failure_classification,
-            "error_type": type(exc).__name__,
-            "message": sanitize_error_text(str(exc)),
-            "hostname": exc.hostname,
-            "request_stage": exc.request_stage,
-            "error_category": exc.error_category,
-            "transport_failure_type": exc.transport_failure_type,
-            "http_status": exc.http_status,
-            "latency_ms": exc.latency_ms,
-            "provider_error": exc.provider_error,
-            "request_id": exc.request_id,
-            "reserved_tokens": exc.reserved_tokens,
-        }
-        _skip_remaining_waiting_stages(stages, status="skipped", detail=f"Skipped after {halted_stage} ({failure_classification}).")
+        if exc.transport_failure_type == "cancelled" or _is_cancelled():
+            cancelled_by_operator = True
+            failure_classification = "authorization_failure"
+            if halted_stage:
+                _set_stage(stages, halted_stage, "cancelled", detail="Cancelled cleanly by operator during stream.")
+            halted_error = {
+                "stage": halted_stage,
+                "classification": "authorization_failure",
+                "error_type": type(exc).__name__,
+                "message": sanitize_error_text(str(exc)),
+                "hostname": exc.hostname,
+                "request_stage": exc.request_stage,
+                "error_category": exc.error_category,
+                "transport_failure_type": exc.transport_failure_type,
+                "http_status": exc.http_status,
+                "latency_ms": exc.latency_ms,
+                "request_id": exc.request_id,
+                "reserved_tokens": exc.reserved_tokens,
+            }
+            _skip_remaining_waiting_stages(stages, status="cancelled", detail="Cancelled by operator.")
+        else:
+            failure_classification = classify_nim_exception(exc)
+            if halted_stage:
+                _set_stage(stages, halted_stage, "failed", detail=sanitize_error_text(str(exc)))
+            halted_error = {
+                "stage": halted_stage,
+                "classification": failure_classification,
+                "error_type": type(exc).__name__,
+                "message": sanitize_error_text(str(exc)),
+                "hostname": exc.hostname,
+                "request_stage": exc.request_stage,
+                "error_category": exc.error_category,
+                "transport_failure_type": exc.transport_failure_type,
+                "http_status": exc.http_status,
+                "latency_ms": exc.latency_ms,
+                "provider_error": exc.provider_error,
+                "request_id": exc.request_id,
+                "reserved_tokens": exc.reserved_tokens,
+            }
+            _skip_remaining_waiting_stages(stages, status="skipped", detail=f"Skipped after {halted_stage} ({failure_classification}).")
     except Exception as exc:
         failure_classification = classify_nim_exception(exc)
         if halted_stage:
