@@ -22,9 +22,9 @@ export const PRODUCT_PILLARS: ProductPillar[] = [
   },
   {
     title: 'Adaptive & Hybrid Research',
-    tag: 'Engine B V2.2.0-rc3',
+    tag: 'Engine B V2.2.0-rc4',
     description:
-      'Defaults to zero-cost Local Deterministic adaptive research with memory retrieval & duplicate prevention; includes adaptive NVIDIA Hybrid orchestration using JSON Object Mode, compact semantic contracts, deterministic v5.3 provenance assembly, mode-isolated markers, and two-step authorization (live Phase B.2c proved clean non-truncated completion; Phase B.2c marker / Phase C / Phase D pending audited CB reset).',
+      'Defaults to zero-cost Local Deterministic adaptive research with memory retrieval & duplicate prevention; includes opt-in NVIDIA Hybrid orchestration (1 model executing 5 specialized roles via JSON Object Mode, compact semantic contracts, deterministic v5.3 provenance assembly, hardened Evidence Guard, and two-step authorization — Phase B.2c live-verified 15/15; live Phase C/D pending bounded authorization).',
   },
   {
     title: 'Deterministic Backtesting',
@@ -346,14 +346,14 @@ export const TECH_STACK = [
   { layer: 'Quantitative Engine', stack: 'Python 3.12 · Pandas · NumPy · PyArrow Parquet · Pydantic v2' },
   { layer: 'Native MT5 Bridge', stack: 'MQL5 Zero-DLL Expert Advisor · Local HMAC-SHA256 `.cmd.txt` IPC' },
   { layer: 'Storage & Memory', stack: 'MariaDB / SQLite · Atomic NTFS Checkpoints · Append-Only JSONL Ledgers' },
-  { layer: 'Optional AI Reasoning', stack: 'Local Deterministic Default · Opt-In Two-Step Grant-Gated NVIDIA NIM (Qwen 4 & Nemotron 3.5 Lightning; Model-Isolated Markers; Live Phase C Pending)' },
+  { layer: 'Optional AI Reasoning', stack: 'Local Deterministic Default · Opt-In Two-Step Grant-Gated NVIDIA NIM (1 Model, 5 Specialized Roles · Nemotron Phase B.2c Live Verified 15/15 via JSON Object + Compact Contracts · Live Phase C/D Pending)' },
 ];
 
 export const DOC_LINKS = [
-  { title: 'README & Quick Start', desc: 'Complete V2.2.0-rc3 prerelease status, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
+  { title: 'README & Quick Start', desc: 'Complete V2.2.0-rc4 prerelease status, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
   { title: 'System Architecture', desc: 'Engine A / Engine B separation, real-time chart pipeline, and local storage design.', href: `${REPO_URL}/blob/main/docs/ARCHITECTURE.md` },
   { title: 'Research Methodology', desc: 'Chronological splits, locked holdouts, statistical qualification, and cost realism.', href: `${REPO_URL}/blob/main/docs/RESEARCH_METHODOLOGY.md` },
   { title: 'Native MT5 Integration', desc: 'Zero-DLL MQL5 bridge, authenticated local IPC, and 5-ID reconciliation.', href: `${REPO_URL}/blob/main/docs/MT5_INTEGRATION.md` },
   { title: 'Risk Management Policy', desc: 'Allocated capital cap, strict 0.01-lot flooring, and manual override precedence.', href: `${REPO_URL}/blob/main/docs/RISK_MANAGEMENT.md` },
-  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.2.0-rc3 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
+  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.2.0-rc4 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
 ];
