@@ -24,7 +24,7 @@ export const PRODUCT_PILLARS: ProductPillar[] = [
     title: 'Adaptive & Hybrid Research',
     tag: 'Engine B V2.2.0-rc1',
     description:
-      'Defaults to zero-cost Local Deterministic adaptive research with memory retrieval & duplicate prevention; includes offline-verified five-role NVIDIA Hybrid orchestration with server-enforced two-step authorization (live Phase C/D verification pending schema-constrained diagnostic).',
+      'Defaults to zero-cost Local Deterministic adaptive research with memory retrieval & duplicate prevention; includes offline-verified five-role NVIDIA Hybrid orchestration, Pydantic-derived strict json_schema decoding, separated usage accounting, and server-enforced two-step authorization (live Phase B.2b/C/D verification pending non-truncated completion).',
   },
   {
     title: 'Deterministic Backtesting',
