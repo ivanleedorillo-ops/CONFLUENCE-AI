@@ -186,6 +186,10 @@ def build_hybrid_readiness_catalog(
             )
         if not diag["valid"]:
             blockers.append(f"Phase B streaming diagnostic verification missing or invalid ({diag['reason']}).")
+        if not so["valid"]:
+            blockers.append(
+                f"Phase B.2 structured-output verification missing or invalid for {model_id} ({so['reason']})."
+            )
         if not wf["valid"]:
             blockers.append(
                 f"Phase C five-agent workflow verification is incomplete for {model_id} ({wf['reason']}); "
@@ -366,6 +370,21 @@ class HybridAuthorizationStore:
                 "code": "objective_too_long",
                 "message": f"Research objective exceeds the {MAX_HYBRID_OBJECTIVE_CHARS:,}-character limit.",
             }
+        from agents.phase_c_prompts import MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES
+
+        obj_utf8_bytes = len(" ".join(clean_obj.split()).encode("utf-8"))
+        if obj_utf8_bytes > MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES:
+            return {
+                "ok": False,
+                "code": "OBJECTIVE_EXCEEDS_HYBRID_BUDGET",
+                "provided_bytes": obj_utf8_bytes,
+                "max_hybrid_bytes": MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES,
+                "message": (
+                    f"Research objective ({obj_utf8_bytes} bytes) exceeds the {MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES}-byte "
+                    "allowance for NVIDIA Hybrid Research within the 12,000-token session budget. "
+                    "Please shorten your objective rather than relying on silent truncation (Local Deterministic mode supports up to 5,000 characters)."
+                ),
+            }
         scope_chk = validate_research_objective_scope(clean_obj)
         if not scope_chk["valid"]:
             return {
@@ -483,6 +502,7 @@ class HybridAuthorizationStore:
                 "broker_execution_authority": "DENIED",
                 "sealed_holdout_restriction": f"Sealed holdout (>= {SEALED_HOLDOUT_CUTOFF_UTC}) strictly locked; zero access permitted.",
                 "diagnostic_verified": model_info["diagnostic_verified"],
+                "structured_output_verified": model_info["structured_output_verified"],
                 "workflow_verified": model_info["workflow_verified"],
             },
             "message": "Review the exact NVIDIA Hybrid Research limits and confirm authorization to start.",

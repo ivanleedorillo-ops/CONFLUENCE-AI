@@ -413,6 +413,11 @@ export interface V22HybridModelReadiness {
     diagnostic_reason: string;
     diagnostic_verified_at_utc: string | null;
     diagnostic_request_id: string | null;
+    structured_output_verified?: boolean;
+    structured_output_status_label?: string;
+    structured_output_reason?: string;
+    structured_output_verified_at_utc?: string | null;
+    schema_charged_in_prompt_tokens?: boolean | null;
     workflow_verified: boolean;
     workflow_status_label: string;
     workflow_reason: string;

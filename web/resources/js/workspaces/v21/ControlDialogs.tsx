@@ -13,6 +13,7 @@ import {
 } from '../../design-system/types';
 
 const MAX_RESEARCH_OBJECTIVE_CHARS = 5000;
+const MAX_HYBRID_OBJECTIVE_BYTES = 520;
 
 function getCookieCsrfToken(): string {
     if (typeof document === 'undefined') return '';
@@ -212,8 +213,8 @@ export function StartResearchDialog({
                                 <div className="flex items-center justify-between gap-2">
                                     <span className="font-bold" style={{ color: 'var(--text-primary)' }}>NVIDIA Hybrid Research</span>
                                     <StatusBadge
-                                        label={hybridReadiness?.any_model_eligible ? 'Model Verified' : 'Workflow Gate'}
-                                        tone={hybridReadiness?.any_model_eligible ? 'info' : 'warning'}
+                                        label={hybridReadiness?.any_model_eligible ? 'NVIDIA Ready' : 'Verification Required'}
+                                        tone={hybridReadiness?.any_model_eligible ? 'success' : 'warning'}
                                         compact
                                     />
                                 </div>
@@ -271,6 +272,11 @@ export function StartResearchDialog({
                                                     <StatusBadge
                                                         label={m.diagnostic_status_label}
                                                         tone={m.diagnostic_verified ? 'success' : 'neutral'}
+                                                        compact
+                                                    />
+                                                    <StatusBadge
+                                                        label={m.structured_output_status_label ?? 'Schema Unverified'}
+                                                        tone={m.structured_output_verified ? 'success' : 'warning'}
                                                         compact
                                                     />
                                                     <StatusBadge
@@ -372,9 +378,18 @@ export function StartResearchDialog({
                         />
                         <p id="res-objective-help" className="mt-1 mb-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                             {provider === 'nvidia_nim'
-                                ? 'In NVIDIA Hybrid Research mode, your permitted objective is passed as bounded untrusted context after scope validation. Objectives cannot request broker execution, sealed holdout access, secret disclosure, or threshold changes.'
+                                ? `In NVIDIA Hybrid Research mode, your complete research objective (up to ${MAX_HYBRID_OBJECTIVE_BYTES} bytes) is passed verbatim after scope validation without silent truncation. Objectives cannot request broker execution, sealed holdout access, secret disclosure, or threshold changes.`
                                 : 'Paragraphs and line breaks are preserved verbatim in the session manifest and report. Local Deterministic mode plans evaluations using structured scope filters and eligible historical memory (it does not interpret unrestricted prose like an LLM).'}
                         </p>
+                        {provider === 'nvidia_nim' && new TextEncoder().encode(objective.replace(/\s+/g, ' ').trim()).length > MAX_HYBRID_OBJECTIVE_BYTES && (
+                            <div
+                                data-testid="hybrid-objective-budget-warning"
+                                className="mt-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold"
+                                style={{ background: 'var(--warning-bg)', borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
+                            >
+                                Objective ({new TextEncoder().encode(objective.replace(/\s+/g, ' ').trim()).length} bytes) exceeds the {MAX_HYBRID_OBJECTIVE_BYTES}-byte NVIDIA Hybrid inference budget allowance. Shorten your objective (it will not be silently truncated) or use Local Deterministic mode (up to 5,000 characters).
+                            </div>
+                        )}
                     </div>
 
                     {/* Local Deterministic duration presets (only needed in Mode 1) */}

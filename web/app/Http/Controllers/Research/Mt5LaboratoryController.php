@@ -352,7 +352,11 @@ final class Mt5LaboratoryController extends Controller
             'CONFIRMATION_EXPIRED',
             'CONFIGURATION_CHANGED_AFTER_AUTHORIZATION',
         ];
-        $statusCode = $ok ? 200 : (in_array((string) ($res['code'] ?? ''), $forbiddenCodes, true) ? 403 : 409);
+        $statusCode = $ok
+            ? 200
+            : (in_array((string) ($res['code'] ?? ''), $forbiddenCodes, true)
+                ? 403
+                : (((string) ($res['code'] ?? '')) === 'OBJECTIVE_EXCEEDS_HYBRID_BUDGET' ? 422 : 409));
 
         return response()->json($res, $statusCode)->header('Cache-Control', 'no-store');
     }
