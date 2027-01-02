@@ -340,6 +340,12 @@ def main(argv: list[str] | None = None) -> int:
     pb2.add_argument("--max-tokens", type=int, default=2500)
     pb2.add_argument("--max-output-tokens", type=int, default=1200)
     pb2.add_argument("--ttl-seconds", type=int, default=300)
+    pb2.add_argument(
+        "--schema-charged-in-prompt",
+        choices=["auto", "true", "false"],
+        default="auto",
+        help="Conservative pre-verification bound ('auto') or documented empirical override ('false'/'true').",
+    )
 
     cb_rst = sub.add_parser(
         "nvidia-cb-reset-audited",
@@ -1525,6 +1531,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "phase-b2-diag":
         from agents.hybrid_orchestrator import run_phase_b2_structured_diagnostic
 
+        sc_override = (
+            None
+            if args.schema_charged_in_prompt == "auto"
+            else (args.schema_charged_in_prompt == "true")
+        )
         report = run_phase_b2_structured_diagnostic(
             storage=storage,
             model=args.model,
@@ -1536,6 +1547,7 @@ def main(argv: list[str] | None = None) -> int:
             max_tokens_budget=int(args.max_tokens),
             max_output_tokens=int(args.max_output_tokens),
             ttl_seconds=int(args.ttl_seconds),
+            schema_charged_in_prompt_tokens_override=sc_override,
         )
         return _emit(report, exit_code=0 if report.get("all_10_gates_passed") else 1)
 

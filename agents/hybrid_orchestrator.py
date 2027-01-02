@@ -890,6 +890,7 @@ def run_phase_b2_structured_diagnostic(
     max_tokens_budget: int = 2500,
     max_output_tokens: int = 1200,
     ttl_seconds: int = 300,
+    schema_charged_in_prompt_tokens_override: bool | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded Phase B.2 structured-schema diagnostic (`STREAMING_DIAGNOSTIC`, 1 req, <=2,500 tok).
 
@@ -925,8 +926,12 @@ def run_phase_b2_structured_diagnostic(
     )
     prompt_bytes = len(sys_p.encode("utf-8")) + len(usr_p.encode("utf-8"))
     schema_bytes = int(rf_spec["response_format_bytes"])
-    # Pre-Phase B.2 conservative schema overhead bound (never assumes 0 before live measurement!)
-    pre_schema_overhead = estimate_schema_overhead_tokens(schema_bytes, schema_charged_in_prompt_tokens=None)
+    # Pre-Phase B.2 conservative schema overhead bound by default (`None` -> 2.0 B/tok);
+    # only uses `False` when caller explicitly supplies documented empirical proof from a prior live probe.
+    pre_schema_overhead = estimate_schema_overhead_tokens(
+        schema_bytes,
+        schema_charged_in_prompt_tokens=schema_charged_in_prompt_tokens_override,
+    )
     pre_input_est = prompt_bytes + 128 + int(pre_schema_overhead["reserved_schema_tokens"])
     eff_max_out_expected = min(int(max_output_tokens), int(max_tokens_budget) - pre_input_est)
 
@@ -1072,46 +1077,81 @@ def run_phase_b2_structured_diagnostic(
             schema_overhead_tokens=int(pre_schema_overhead["reserved_schema_tokens"]),
         )
 
-        audit = validate_agent_contract_response(
-            raw_text,
-            expected_role="market_analyst",
-            known_evidence_ids=set(pkg["evidence_ids"]),
-            allow_single_markdown_fence=False,
-            expected_numeric_facts=pkg["expected_numeric_facts"],
-        )
-        if usage_rec.request_id and not usage_rec.tokens_estimated:
-            try:
-                ledger.mark_structured_validation(
-                    request_id=usage_rec.request_id,
-                    valid=audit.overall_valid,
-                    normalization_classification=audit.normalization_classification,
-                    validation_state="VALIDATED" if audit.overall_valid else "INVALID_RESPONSE_SCHEMA",
-                )
-            except Exception:
-                pass
+        # Empirically determine whether hosted NIM charged schema tokens in `prompt_tokens`
+        # whenever authoritative provider prompt_tokens > 0 (even if completion truncated at max_tokens).
+        if not usage_rec.tokens_estimated and int(usage_rec.prompt_tokens) > 0:
+            prompt_only_upper = _math.ceil(prompt_bytes / 1.8) + 80
+            obs_p_tok = int(usage_rec.prompt_tokens)
+            if obs_p_tok <= prompt_only_upper:
+                schema_charged_in_prompt_tokens = False
+                observed_schema_prompt_overhead_tokens = 0
+            else:
+                schema_charged_in_prompt_tokens = True
+                est_prompt_only_mid = _math.ceil(prompt_bytes / 3.0) + 48
+                observed_schema_prompt_overhead_tokens = max(0, obs_p_tok - est_prompt_only_mid)
 
-        # Empirically determine whether hosted NIM charged schema tokens in `prompt_tokens`:
-        # Prompt text alone (~700-950 B) at conservative 1.8 B/tok + 80 chat-template tokens is upper bound for prompt-only.
-        prompt_only_upper = _math.ceil(prompt_bytes / 1.8) + 80
-        obs_p_tok = int(usage_rec.prompt_tokens)
-        if obs_p_tok <= prompt_only_upper:
-            schema_charged_in_prompt_tokens = False
-            observed_schema_prompt_overhead_tokens = 0
-        else:
-            schema_charged_in_prompt_tokens = True
-            est_prompt_only_mid = _math.ceil(prompt_bytes / 3.0) + 48
-            observed_schema_prompt_overhead_tokens = max(0, obs_p_tok - est_prompt_only_mid)
-
-        if not audit.overall_valid:
-            failure_classification = classify_contract_rejection(audit.rejection_reasons)
+        # Handle provider output truncation (`finish_reason == "length"`) explicitly BEFORE contract validation
+        # because `NvidiaNimProvider` intentionally suppresses truncated partial JSON (`raw_text == ""`).
+        if usage_rec.finish_reason == "length":
+            tr_len = dict(usage_rec.transport or {})
+            if usage_rec.request_id and not usage_rec.tokens_estimated:
+                try:
+                    ledger.mark_structured_validation(
+                        request_id=usage_rec.request_id,
+                        valid=False,
+                        normalization_classification="OUTPUT_TRUNCATED",
+                        validation_state="OUTPUT_TRUNCATED",
+                    )
+                except Exception:
+                    pass
+            failure_classification = "schema_violation"
             halted_error = {
-                "stage": "RESPONSE_VALIDATION",
+                "stage": "RESPONSE_TRUNCATION",
                 "classification": failure_classification,
-                "message": f"Phase B.2 response rejected by strict validator: {audit.rejection_reasons}",
-                "rejection_reasons": audit.rejection_reasons,
+                "finish_reason": "length",
+                "completion_tokens": int(usage_rec.completion_tokens),
+                "effective_max_tokens": int(usage_rec.effective_max_tokens),
+                "assembled_content_bytes": tr_len.get("assembled_content_bytes"),
+                "assembled_whitespace_bytes": tr_len.get("assembled_whitespace_bytes"),
+                "assembled_whitespace_ratio": tr_len.get("assembled_whitespace_ratio"),
+                "assembled_newline_count": tr_len.get("assembled_newline_count"),
+                "bytes_per_completion_token": tr_len.get("bytes_per_completion_token"),
+                "message": (
+                    f"Phase B.2 response truncated by provider at max_tokens "
+                    f"(finish_reason=length, completion_tokens={usage_rec.completion_tokens}/"
+                    f"{usage_rec.effective_max_tokens}, assembled_bytes={tr_len.get('assembled_content_bytes')}, "
+                    f"whitespace_ratio={tr_len.get('assembled_whitespace_ratio')})."
+                ),
             }
         else:
-            passed_run = True
+            audit = validate_agent_contract_response(
+                raw_text,
+                expected_role="market_analyst",
+                known_evidence_ids=set(pkg["evidence_ids"]),
+                allow_single_markdown_fence=False,
+                expected_numeric_facts=pkg["expected_numeric_facts"],
+            )
+            if usage_rec.request_id and not usage_rec.tokens_estimated:
+                try:
+                    ledger.mark_structured_validation(
+                        request_id=usage_rec.request_id,
+                        valid=audit.overall_valid,
+                        normalization_classification=audit.normalization_classification,
+                        validation_state="VALIDATED" if audit.overall_valid else "INVALID_RESPONSE_SCHEMA",
+                    )
+                except Exception:
+                    pass
+
+            if not audit.overall_valid:
+                failure_classification = classify_contract_rejection(audit.rejection_reasons)
+                halted_error = {
+                    "stage": "RESPONSE_VALIDATION",
+                    "classification": failure_classification,
+                    "message": f"Phase B.2 response rejected by strict validator: {audit.rejection_reasons}",
+                    "rejection_reasons": audit.rejection_reasons,
+                }
+            else:
+                passed_run = True
 
     except NimRequestDiagnosticsError as exc:
         failure_classification = classify_nim_exception(exc)
@@ -1291,6 +1331,11 @@ def run_phase_b2_structured_diagnostic(
             "sse_events": trace.get("sse_events_received"),
             "content_chunks": trace.get("content_chunks_received"),
             "reasoning_only_events": trace.get("reasoning_only_events_received"),
+            "assembled_content_bytes": trace.get("assembled_content_bytes"),
+            "assembled_whitespace_bytes": trace.get("assembled_whitespace_bytes"),
+            "assembled_whitespace_ratio": trace.get("assembled_whitespace_ratio"),
+            "assembled_newline_count": trace.get("assembled_newline_count"),
+            "bytes_per_completion_token": trace.get("bytes_per_completion_token"),
             "retry_attempts": int(provider.budget.retry_attempts) if provider else 0,
         },
         "validation": audit.to_audit_dict() if audit is not None else None,

@@ -644,8 +644,8 @@ def build_phase_b2_diagnostic_prompt(pkg: dict[str, Any]) -> tuple[str, str]:
     """
     system_prompt = (
         f"{RESEARCH_ONLY_SCOPE_RULE} Synthetic diagnostic only (no live alpha). "
-        "Output 1 concise minified JSON matching schema(<=80c/str). "
-        "Use exact ev IDs, exact numeric_summary facts, 2-3 findings, 1-2 uncertainty/risk_concerns, "
+        "Output 1 compact single-line minified JSON (no newlines/indentation, <=60c/str, max 2 items/list). "
+        "Use exact ev IDs, exact numeric_summary facts, 2 findings, 1-2 uncertainty/risk_concerns, "
         "2 limitations(synthetic_only,holdout_locked), contradictions=[]."
     )
     sf = pkg["summary_facts"]

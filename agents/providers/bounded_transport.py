@@ -1101,6 +1101,7 @@ class BoundedResponse:
                 if not isinstance(self.usage, dict) or not self.usage.get("total_tokens"):
                     raise Incomplete("output_truncated")
                 assembled = "".join(self.text)
+                self._record_assembled_content_metrics(assembled)
                 self.trace["states"].append("RESPONSE_COMPLETED")
                 return json.dumps(
                     dict(
@@ -1121,6 +1122,7 @@ class BoundedResponse:
             if self.expected_model and self.model and self.model != self.expected_model:
                 raise Incomplete("model_mismatch")
             assembled = "".join(self.text)
+            self._record_assembled_content_metrics(assembled)
             norm = normalize_json_response(assembled, max_bytes=self.profile.response_bytes)
             self.trace["normalization_classification"] = norm.classification
             json_ok = bool(
@@ -1153,6 +1155,19 @@ class BoundedResponse:
             ).encode("utf-8")
         self.trace["states"].append("RESPONSE_COMPLETED")
         return raw
+
+    def _record_assembled_content_metrics(self, assembled: str) -> None:
+        """Record strictly non-secret numeric assembly & whitespace telemetry (ZERO raw content persisted)."""
+        raw_bytes = len(assembled.encode("utf-8"))
+        ws_bytes = sum(1 for ch in assembled if ch in (" ", "\t", "\r", "\n"))
+        nl_count = assembled.count("\n")
+        self.trace["assembled_content_bytes"] = raw_bytes
+        self.trace["assembled_whitespace_bytes"] = ws_bytes
+        self.trace["assembled_whitespace_ratio"] = round(ws_bytes / raw_bytes, 4) if raw_bytes > 0 else 0.0
+        self.trace["assembled_newline_count"] = nl_count
+        comp_toks = (self.usage or {}).get("completion_tokens") if isinstance(self.usage, dict) else None
+        if isinstance(comp_toks, int) and comp_toks > 0:
+            self.trace["bytes_per_completion_token"] = round(raw_bytes / comp_toks, 3)
 
     def audit(self) -> dict[str, Any]:
         self.trace.update(

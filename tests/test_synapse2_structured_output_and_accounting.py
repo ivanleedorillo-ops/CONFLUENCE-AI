@@ -484,3 +484,91 @@ def test_synapse2_part10_five_agent_mock_workflow_transmits_strict_json_schema_e
     assert rep["memory_admission"]["decision"] == "ADMITTED"
     assert rep["grant_closure"]["active_grants_after"] == 0
     assert estimate_schema_overhead_tokens(1599, schema_charged_in_prompt_tokens=False)["reserved_schema_tokens"] == 0
+
+
+def test_synapse2_phase_b2_length_truncation_diagnostics_and_whitespace_telemetry(tmp_path: Path) -> None:
+    """Offline replay of req-494fa83a39bd finish_reason=length: clean OUTPUT_TRUNCATED telemetry, 0 new unresolved, no raw content leak."""
+    storage = ResearchStorage(tmp_path)
+    storage.ensure_structure()
+    ledger = SharedBudgetLedger(storage)
+    doc = ledger._read_doc_unlocked()
+    doc["unresolved_requests"].append(
+        {"request_id": "req-hist-keep", "model": NEMOTRON, "reserved_tokens": 2000, "status": "unresolved"}
+    )
+    ledger._write_doc_unlocked(doc)
+
+    # Simulate an XGrammar pretty-printed / whitespace-heavy truncated stream (finish_reason="length")
+    padded_partial = '{"agent_identity":"market_analyst",\n' + ("    \n" * 240) + '"findings":["trunc'
+    seen_max_tokens: list[int] = []
+
+    def _mock_length(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        req_max = int(body["max_tokens"])
+        seen_max_tokens.append(req_max)
+        sse = (
+            f"data: {json.dumps({'id': 'c1', 'model': NEMOTRON, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
+            f"data: {json.dumps({'id': 'c1', 'model': NEMOTRON, 'choices': [{'index': 0, 'delta': {'content': padded_partial[:400]}, 'finish_reason': None}]})}\n\n"
+            f"data: {json.dumps({'id': 'c1', 'model': NEMOTRON, 'choices': [{'index': 0, 'delta': {'content': padded_partial[400:]}, 'finish_reason': 'length'}]})}\n\n"
+            f"data: {json.dumps({'id': 'c1', 'model': NEMOTRON, 'choices': [], 'usage': {'prompt_tokens': 282, 'completion_tokens': req_max, 'total_tokens': 282 + req_max}})}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+    rep = run_phase_b2_structured_diagnostic(
+        storage=storage,
+        model=NEMOTRON,
+        authorization_id="OP-SYNAPSE-II-LEN-REPLAY",
+        is_mock=True,
+        enforce_min_interval=False,
+        http_client=httpx.Client(transport=httpx.MockTransport(_mock_length)),
+    )
+    assert rep["verdict"] == "FAILED"
+    assert rep["all_10_gates_passed"] is False
+    assert rep["gates_10"]["01_http_200"] is True
+    assert rep["gates_10"]["02_complete_streaming_response"] is False
+    assert rep["gates_10"]["04_authoritative_token_usage"] is True
+    assert rep["gates_10"]["09_correct_budget_reconciliation"] is True
+    # Explicitly reports OUTPUT_TRUNCATED rather than misleading "Empty response."
+    assert rep["halted_error"]["stage"] == "RESPONSE_TRUNCATION"
+    assert "finish_reason=length" in rep["halted_error"]["message"]
+    assert "Empty response" not in rep["halted_error"]["message"]
+    # Empirical zero schema prompt-token charge still measured cleanly!
+    assert rep["schema_metadata"]["schema_charged_in_prompt_tokens"] is False
+    assert rep["schema_metadata"]["observed_schema_prompt_overhead_tokens"] == 0
+    # Safe numeric whitespace/byte telemetry recorded with ZERO raw text persisted!
+    assert rep["usage"]["assembled_content_bytes"] == len(padded_partial.encode("utf-8"))
+    assert rep["usage"]["assembled_whitespace_ratio"] > 0.85
+    assert rep["usage"]["assembled_newline_count"] == 241
+    assert rep["usage"]["bytes_per_completion_token"] == round(len(padded_partial.encode("utf-8")) / seen_max_tokens[0], 3)
+    # Separated accounting: exact confirmed tokens, ZERO new unresolved requests!
+    assert rep["budget_reconciliation"]["confirmed_tokens_after"] == 282 + seen_max_tokens[0]
+    assert rep["budget_reconciliation"]["unresolved_requests_after"] == 1
+    assert rep["budget_reconciliation"]["unresolved_tokens_after"] == 2000
+    rec = ledger._read_doc_unlocked()["reconciled_requests"][rep["usage"]["request_id"]]
+    assert rec["structured_validation"] == "OUTPUT_TRUNCATED"
+    assert rec["normalization_classification"] == "OUTPUT_TRUNCATED"
+    assert "padded_partial" not in json.dumps(rec) and "trunc" not in json.dumps(rec)
+    # Default pre-verification mode stayed conservative (< 900 output cap)
+    assert seen_max_tokens[0] < 900
+
+    # With documented empirical override (`schema_charged_in_prompt_tokens_override=False`), full 1,200 output cap unlocks!
+    b2_payload = _valid_phase_b2_payload()
+
+    def _mock_ok(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_max_tokens.append(int(body["max_tokens"]))
+        return _sse_response_for_payload(b2_payload, prompt_toks=285, comp_toks=305)
+
+    rep_ok = run_phase_b2_structured_diagnostic(
+        storage=storage,
+        model=NEMOTRON,
+        authorization_id="OP-SYNAPSE-II-LEN-OVERRIDE",
+        is_mock=True,
+        enforce_min_interval=False,
+        schema_charged_in_prompt_tokens_override=False,
+        http_client=httpx.Client(transport=httpx.MockTransport(_mock_ok)),
+    )
+    assert rep_ok["verdict"] == "PASSED"
+    assert rep_ok["all_10_gates_passed"] is True
+    assert seen_max_tokens[1] == 1200
+
