@@ -347,6 +347,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Conservative pre-verification bound ('auto') or documented empirical override ('false'/'true').",
     )
 
+    pb2c = sub.add_parser(
+        "phase-b2c-diag",
+        help="Execute one bounded Phase B.2c adaptive diagnostic (json_object + compact semantic contract, 1 req, <=2,500 tok).",
+    )
+    pb2c.add_argument("--authorization-id", required=True)
+    pb2c.add_argument("--model", default="nvidia/nemotron-3.5-lightning-30b-a3b")
+    pb2c.add_argument("--job-id", default=None)
+    pb2c.add_argument("--max-tokens", type=int, default=2500)
+    pb2c.add_argument("--max-output-tokens", type=int, default=1200)
+    pb2c.add_argument("--ttl-seconds", type=int, default=300)
+
     cb_rst = sub.add_parser(
         "nvidia-cb-reset-audited",
         help="Perform one strictly audited circuit-breaker reset (3 -> 0) after verifying zero active grants/jobs.",
@@ -365,6 +376,15 @@ def main(argv: list[str] | None = None) -> int:
     pc_run.add_argument("--job-id", default=None)
     pc_run.add_argument("--objective", default="Identify and deterministically evaluate one unseen pre-exposure XAUUSD strategy hypothesis.")
     pc_run.add_argument("--pacing-seconds", type=float, default=3.0)
+    pc_run.add_argument(
+        "--response-mode",
+        default="auto",
+        choices=[
+            "auto",
+            "response_format_json_object_compact_semantic_v1",
+            "response_format_json_schema_strict",
+        ],
+    )
     pc_run.add_argument("--require-workflow-marker", action="store_true")
     pc_run.add_argument("--no-write-workflow-marker", action="store_true")
 
@@ -1513,6 +1533,7 @@ def main(argv: list[str] | None = None) -> int:
                 enforce_min_interval=True,
                 pacing_seconds=max(3.0, float(args.pacing_seconds)),
                 allow_memory_mutation=allow_mem,
+                response_generation_mode="auto",
             )
             return _emit(
                 {
@@ -1551,6 +1572,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return _emit(report, exit_code=0 if report.get("all_10_gates_passed") else 1)
 
+    if args.command == "phase-b2c-diag":
+        from agents.hybrid_orchestrator import run_phase_b2c_adaptive_diagnostic
+
+        report = run_phase_b2c_adaptive_diagnostic(
+            storage=storage,
+            model=args.model,
+            authorization_id=args.authorization_id,
+            job_id=args.job_id,
+            is_mock=False,
+            write_structured_output_marker=True,
+            enforce_min_interval=True,
+            max_tokens_budget=int(args.max_tokens),
+            max_output_tokens=int(args.max_output_tokens),
+            ttl_seconds=int(args.ttl_seconds),
+        )
+        return _emit(report, exit_code=0 if report.get("all_15_gates_passed") else 1)
+
     if args.command == "nvidia-cb-reset-audited":
         gs = ExternalGrantStore(storage)
         if gs.snapshot().get("active_grant") is not None:
@@ -1582,6 +1620,7 @@ def main(argv: list[str] | None = None) -> int:
             write_workflow_marker=not bool(args.no_write_workflow_marker),
             enforce_min_interval=True,
             pacing_seconds=max(3.0, float(args.pacing_seconds)),
+            response_generation_mode=args.response_mode,
         )
         return _emit(report, exit_code=0 if report.get("verdict") == "PASSED" else 1)
 

@@ -275,7 +275,7 @@ export function StartResearchDialog({
                                                         compact
                                                     />
                                                     <StatusBadge
-                                                        label={m.structured_output_status_label ?? 'Schema Unverified'}
+                                                        label={m.structured_output_status_label ?? 'Response Mode Unverified'}
                                                         tone={m.structured_output_verified ? 'success' : 'warning'}
                                                         compact
                                                     />
@@ -336,6 +336,9 @@ export function StartResearchDialog({
 
                             <div className="text-[11px] space-y-1" style={{ color: 'var(--text-secondary)' }}>
                                 <div>• <strong>Architecture:</strong> {hybridReadiness?.architecture_disclosure ?? 'One verified NVIDIA model executes five specialized sequential roles (not five separate AI models).'}</div>
+                                {activeModelInfo?.response_mode_label && (
+                                    <div>• <strong>Response mode:</strong> {activeModelInfo.response_mode_label}</div>
+                                )}
                                 <div>• <strong>Stages (10):</strong> Preparing evidence → Market Analyst → Strategy Researcher → Risk Analyst → Deterministic validation → Historical backtesting → Backtest Reviewer → Research Coordinator → Memory review → Final reconciliation.</div>
                                 <div>• <strong>Safety notice:</strong> {hybridReadiness?.research_only_notice ?? 'Research-only authorization; zero broker execution and sealed holdouts remain locked.'}</div>
                             </div>

@@ -408,6 +408,8 @@ export interface V22HybridModelReadiness {
     model: string;
     display_name: string;
     provider: string;
+    response_generation_mode?: string;
+    response_mode_label?: string;
     diagnostic_verified: boolean;
     diagnostic_status_label: string;
     diagnostic_reason: string;

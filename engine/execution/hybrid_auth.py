@@ -49,7 +49,10 @@ from agents.hybrid_orchestrator import (
 from agents.providers.bounded_transport import (
     DEFAULT_NVIDIA_CHAT_ENDPOINT,
     MODEL_CAPABILITIES,
+    RESPONSE_MODE_JSON_OBJECT_COMPACT,
+    RESPONSE_MODE_JSON_SCHEMA_STRICT,
     STREAMING_APPROVED_MODELS,
+    get_preferred_response_mode,
     verify_model_streaming_marker,
     verify_model_structured_output_marker,
     verify_model_workflow_marker,
@@ -150,6 +153,7 @@ def build_hybrid_readiness_catalog(
     for model_id in ordered_models:
         caps = MODEL_CAPABILITIES[model_id]
         exp_reasoning = expected_reasoning_config_for_model(model_id)
+        pref_mode = get_preferred_response_mode(model_id)
         diag = verify_model_streaming_marker(
             storage,
             model=model_id,
@@ -158,14 +162,36 @@ def build_hybrid_readiness_catalog(
             contract_version=CONTRACT_SCHEMA_VERSION,
             expected_reasoning_config=exp_reasoning,
         )
-        so = verify_model_structured_output_marker(
+        # Mode-isolated verification: a strict json_schema marker NEVER authorizes json_object mode & vice-versa!
+        so_compact = verify_model_structured_output_marker(
             storage,
             model=model_id,
             provider="nvidia_nim",
             endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
             contract_version=CONTRACT_SCHEMA_VERSION,
             expected_reasoning_config=exp_reasoning,
+            expected_structured_output_mode=RESPONSE_MODE_JSON_OBJECT_COMPACT,
         )
+        so_schema = verify_model_structured_output_marker(
+            storage,
+            model=model_id,
+            provider="nvidia_nim",
+            endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
+            contract_version=CONTRACT_SCHEMA_VERSION,
+            expected_reasoning_config=exp_reasoning,
+            expected_structured_output_mode=RESPONSE_MODE_JSON_SCHEMA_STRICT,
+        )
+        # Pick the verified response mode if present (preferring compact when verified), else preferred mode
+        if so_compact["valid"]:
+            so = so_compact
+            active_response_mode = RESPONSE_MODE_JSON_OBJECT_COMPACT
+        elif so_schema["valid"]:
+            so = so_schema
+            active_response_mode = RESPONSE_MODE_JSON_SCHEMA_STRICT
+        else:
+            so = so_compact if pref_mode == RESPONSE_MODE_JSON_OBJECT_COMPACT else so_schema
+            active_response_mode = pref_mode
+
         wf = verify_model_workflow_marker(
             storage,
             model=model_id,
@@ -173,6 +199,7 @@ def build_hybrid_readiness_catalog(
             endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
             contract_version=CONTRACT_SCHEMA_VERSION,
             expected_reasoning_config=exp_reasoning,
+            expected_structured_output_mode=active_response_mode if so["valid"] else None,
         )
 
         blockers: list[str] = []
@@ -188,12 +215,12 @@ def build_hybrid_readiness_catalog(
             blockers.append(f"Phase B streaming diagnostic verification missing or invalid ({diag['reason']}).")
         if not so["valid"]:
             blockers.append(
-                f"Phase B.2 structured-output verification missing or invalid for {model_id} ({so['reason']})."
+                f"Structured-response verification ({active_response_mode}) missing or invalid for {model_id} ({so['reason']})."
             )
         if not wf["valid"]:
             blockers.append(
-                f"Phase C five-agent workflow verification is incomplete for {model_id} ({wf['reason']}); "
-                "verification cannot be inherited from another model."
+                f"Phase C five-agent workflow verification is incomplete or mode-mismatched for {model_id} ({wf['reason']}); "
+                "verification cannot be inherited across models or response modes."
             )
         if avail_reqs < HYBRID_MAX_INFERENCE_REQUESTS:
             blockers.append(
@@ -212,18 +239,27 @@ def build_hybrid_readiness_catalog(
         so_marker = so.get("marker") if isinstance(so.get("marker"), dict) else {}
         wf_marker = wf.get("marker") if isinstance(wf.get("marker"), dict) else {}
 
+        if active_response_mode == RESPONSE_MODE_JSON_OBJECT_COMPACT:
+            so_status_label = "JSON Object + Compact Verified" if so["valid"] else "JSON Object Unverified"
+            resp_mode_label = "JSON Object Mode + Compact Semantic Contracts (local strict Pydantic v5.3)"
+        else:
+            so_status_label = "JSON Schema Verified" if so["valid"] else "Schema Unverified"
+            resp_mode_label = "Strict Provider JSON Schema (local strict Pydantic v5.3)"
+
         models_out.append(
             {
                 "model": model_id,
                 "display_name": MODEL_DISPLAY_NAMES.get(model_id, model_id),
                 "provider": "nvidia_nim",
+                "response_generation_mode": active_response_mode,
+                "response_mode_label": resp_mode_label,
                 "diagnostic_verified": bool(diag["valid"]),
                 "diagnostic_status_label": "Diagnostic Verified" if diag["valid"] else "Not Verified",
                 "diagnostic_reason": diag["reason"],
                 "diagnostic_verified_at_utc": diag_marker.get("verified_at_utc"),
                 "diagnostic_request_id": diag_marker.get("request_id"),
                 "structured_output_verified": bool(so["valid"]),
-                "structured_output_status_label": "JSON Schema Verified" if so["valid"] else "Schema Unverified",
+                "structured_output_status_label": so_status_label,
                 "structured_output_reason": so["reason"],
                 "structured_output_verified_at_utc": so_marker.get("verified_at_utc"),
                 "structured_output_schema_sha256": so_marker.get("schema_sha256"),
@@ -503,6 +539,9 @@ class HybridAuthorizationStore:
                 "sealed_holdout_restriction": f"Sealed holdout (>= {SEALED_HOLDOUT_CUTOFF_UTC}) strictly locked; zero access permitted.",
                 "diagnostic_verified": model_info["diagnostic_verified"],
                 "structured_output_verified": model_info["structured_output_verified"],
+                "structured_output_status_label": model_info["structured_output_status_label"],
+                "response_generation_mode": model_info["response_generation_mode"],
+                "response_mode_label": model_info["response_mode_label"],
                 "workflow_verified": model_info["workflow_verified"],
             },
             "message": "Review the exact NVIDIA Hybrid Research limits and confirm authorization to start.",
