@@ -47,8 +47,10 @@ from agents.providers.bounded_transport import (
     DEFAULT_NVIDIA_CHAT_ENDPOINT,
     LEGACY_QWEN_STREAMING_MARKER_REL,
     build_model_streaming_marker,
+    build_model_structured_output_marker,
     build_model_workflow_marker,
     streaming_verification_marker_rel,
+    structured_output_verification_marker_rel,
     verify_model_streaming_marker,
     verify_model_workflow_marker,
     workflow_verification_marker_rel,
@@ -135,6 +137,30 @@ def _seed_verified_nemotron_markers(storage: ResearchStorage, *, include_workflo
     )
     storage.atomic_write_json(streaming_verification_marker_rel(NEMOTRON), diag, overwrite=True)
     if include_workflow:
+        so = build_model_structured_output_marker(
+            model=NEMOTRON,
+            authorization_id="op-so-test",
+            job_id="job-so-test",
+            grant_id="grantv2-so-test",
+            request_id="req-so-test",
+            package_id="synth-stream-diag-v53-001",
+            contract_schema_version=CONTRACT_SCHEMA_VERSION,
+            reasoning_config={"chat_template_kwargs": {"enable_thinking": False}},
+            schema_name="market_analyst",
+            schema_sha256="b" * 64,
+            schema_bytes=1556,
+            prompt_bytes=684,
+            first_content_ms=1020.0,
+            total_ms=4200.0,
+            prompt_tokens=282,
+            completion_tokens=310,
+            total_tokens=592,
+            schema_charged_in_prompt_tokens=False,
+            observed_schema_prompt_overhead_tokens=0,
+            normalization_classification="RAW_JSON_ACCEPTED",
+            raw_response_sha256="c" * 64,
+        )
+        storage.atomic_write_json(structured_output_verification_marker_rel(NEMOTRON), so, overwrite=True)
         wf = build_model_workflow_marker(
             model=NEMOTRON,
             authorization_id="op-wf-test",

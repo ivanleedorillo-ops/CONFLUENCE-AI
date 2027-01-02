@@ -539,6 +539,8 @@ def test_synapse2_phase_b2_length_truncation_diagnostics_and_whitespace_telemetr
     assert rep["usage"]["assembled_content_bytes"] == len(padded_partial.encode("utf-8"))
     assert rep["usage"]["assembled_whitespace_ratio"] > 0.85
     assert rep["usage"]["assembled_newline_count"] == 241
+    assert rep["usage"]["whitespace_loop_suspected"] is True
+    assert rep["halted_error"]["whitespace_loop_suspected"] is True
     assert rep["usage"]["bytes_per_completion_token"] == round(len(padded_partial.encode("utf-8")) / seen_max_tokens[0], 3)
     # Separated accounting: exact confirmed tokens, ZERO new unresolved requests!
     assert rep["budget_reconciliation"]["confirmed_tokens_after"] == 282 + seen_max_tokens[0]
@@ -571,4 +573,105 @@ def test_synapse2_phase_b2_length_truncation_diagnostics_and_whitespace_telemetr
     assert rep_ok["verdict"] == "PASSED"
     assert rep_ok["all_10_gates_passed"] is True
     assert seen_max_tokens[1] == 1200
+
+
+def test_synapse3_schema_constrained_verbatim_objectives_ev_enum_and_so_gate(tmp_path: Path) -> None:
+    """Operation Synapse III Phases 3-5: ev enum tightening, verbatim 506B/491B objectives (0 truncation), >560B fail-closed, and Phase B.2 marker gate."""
+    from agents.phase_c_prompts import MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES
+    from engine.execution.hybrid_auth import HybridAuthorizationStore, build_hybrid_readiness_catalog
+    from agents.providers.bounded_transport import (
+        build_model_streaming_marker,
+        build_model_workflow_marker,
+        streaming_verification_marker_rel,
+        workflow_verification_marker_rel,
+    )
+
+    storage = ResearchStorage(tmp_path)
+    storage.ensure_structure()
+    _write_synthetic_xauusd_parquets(storage)
+    bundle = build_pre_exposure_evidence_bundle(storage)
+
+    # 1. allowed_evidence_ids compiles into core JSON Schema `enum` on evidence_references & proposal.referenced_evidence_ids
+    ev_tuple = ("ev:memory:v213_xauusd_summary", "ev:xauusd:h1_pre_exposure")
+    rf_a1 = build_provider_response_format_for_role("market_analyst", model=NEMOTRON, allowed_evidence_ids=ev_tuple)
+    rf_a2 = build_provider_response_format_for_role("strategy_researcher", model=NEMOTRON, allowed_evidence_ids=ev_tuple, allowed_timeframes=("M15", "H1", "H4"))
+    assert rf_a1["response_format"]["json_schema"]["schema"]["properties"]["evidence_references"]["items"]["enum"] == sorted(ev_tuple)
+    assert rf_a2["response_format"]["json_schema"]["schema"]["properties"]["proposal"]["properties"]["referenced_evidence_ids"]["items"]["enum"] == sorted(ev_tuple)
+    assert rf_a2["response_format"]["json_schema"]["schema"]["properties"]["proposal"]["properties"]["timeframe"]["enum"] == ["M15", "H1", "H4"]
+    assert validate_provider_json_schema(rf_a1["response_format"]["json_schema"]["schema"])["valid"] is True
+    assert validate_provider_json_schema(rf_a2["response_format"]["json_schema"]["schema"])["valid"] is True
+
+    # 2. Full Section 14.2 (506B) and Section 16 (491B) objectives preserved VERBATIM (ZERO truncation!) with >=680 / >=980 headroom!
+    obj_c = (
+        "Investigate whether approved XAUUSD historical breakout, trend-following, volatility-conditioned, "
+        "and market-structure strategies demonstrate repeatable positive out-of-sample expectancy after realistic "
+        "trading costs. Use eligible historical research memory to identify previously observed weaknesses, avoid "
+        "redundant experiments, and propose a falsifiable improvement within the existing deterministic strategy "
+        "registry. Preserve all qualification thresholds and explicitly reject unsupported conclusions."
+    )
+    obj_d = (
+        "Review eligible historical XAUUSD research findings and identify a previously observed weakness in approved "
+        "breakout or trend-following strategies. Develop one bounded, non-duplicative research hypothesis using "
+        "available M15 or H1 data. Evaluate whether the proposed improvement survives baseline and execution-aware "
+        "transaction costs. Explain the observed evidence, failures, limitations, and recommended next research "
+        "direction. Do not recommend trading or promote an unqualified strategy."
+    )
+    a1_mock = _valid_five_agent_payloads(bundle)["market_analyst"]
+    for full_obj in (obj_c, obj_d):
+        s1, u1 = build_market_analyst_v53_prompt(bundle, research_objective=full_obj, schema_constrained=True)
+        assert full_obj in u1
+        hr1 = audit_prompt_against_v53_contract(
+            "market_analyst", s1, u1, model=NEMOTRON, requested_max_tokens=900,
+            response_format=rf_a1["response_format"], schema_charged_in_prompt_tokens=False, schema_constrained=True,
+        )
+        assert hr1["overall_ok"] is True and hr1["effective_output_cap"] >= 680
+
+        s2, u2 = build_strategy_researcher_v53_prompt(bundle, a1_mock, research_objective=full_obj, schema_constrained=True)
+        assert full_obj in u2
+        hr2 = audit_prompt_against_v53_contract(
+            "strategy_researcher", s2, u2, model=NEMOTRON, requested_max_tokens=1250,
+            response_format=rf_a2["response_format"], schema_charged_in_prompt_tokens=False, schema_constrained=True,
+        )
+        assert hr2["overall_ok"] is True and hr2["effective_output_cap"] >= 980
+
+    # 3. Missing Phase B.2 structured_output marker blocks dashboard eligibility even if diag + wf markers exist!
+    storage.atomic_write_json(
+        streaming_verification_marker_rel(NEMOTRON),
+        build_model_streaming_marker(
+            model=NEMOTRON, authorization_id="op-t", job_id="j-t", grant_id="g-t", request_id="r-t",
+            package_id="synth-stream-diag-v53-001", contract_schema_version=CONTRACT_SCHEMA_VERSION,
+            reasoning_config={"chat_template_kwargs": {"enable_thinking": False}},
+            first_content_ms=1000.0, total_ms=4000.0, prompt_tokens=300, completion_tokens=300, total_tokens=600,
+            normalization_classification="RAW_JSON_ACCEPTED", raw_response_sha256="a" * 64,
+        ),
+        overwrite=True,
+    )
+    storage.atomic_write_json(
+        workflow_verification_marker_rel(NEMOTRON),
+        build_model_workflow_marker(
+            model=NEMOTRON, authorization_id="op-t", session_id="s-t", job_id="j-t", grant_id="g-t",
+            prompt_contract_version="phase-c-prompts-v5.3.3", contract_schema_version=CONTRACT_SCHEMA_VERSION,
+            reasoning_config={"chat_template_kwargs": {"enable_thinking": False}},
+            agent_request_ids={r: f"r-{i}" for i, r in enumerate(("market_analyst", "strategy_researcher", "risk_analyst", "backtest_reviewer", "research_coordinator"))},
+            total_tokens=4000, total_wall_seconds=40.0, strategy_name="breakout", timeframe="H1",
+            qualification_status="REJECTED", memory_entry_id="mem-t",
+        ),
+        overwrite=True,
+    )
+    cat_no_so = build_hybrid_readiness_catalog(storage)
+    nem_row = next(m for m in cat_no_so["models"] if m["model"] == NEMOTRON)
+    assert nem_row["diagnostic_verified"] is True
+    assert nem_row["workflow_verified"] is True
+    assert nem_row["structured_output_verified"] is False
+    assert nem_row["eligible_for_dashboard_hybrid"] is False
+
+    # 4. Oversized (>560B) hybrid objective is rejected cleanly without silent truncation!
+    oversized_obj = "Evaluate XAUUSD H1 breakout sensitivity under realistic spreads and slippage. " * 12
+    assert len(oversized_obj.encode("utf-8")) > MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES
+    prep_over = HybridAuthorizationStore(storage).prepare_authorization(
+        provider="nvidia_nim", model=NEMOTRON, objective=oversized_obj
+    )
+    assert prep_over["ok"] is False
+    assert prep_over["code"] == "OBJECTIVE_EXCEEDS_HYBRID_BUDGET"
+
 
