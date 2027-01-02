@@ -46,7 +46,7 @@ from agents.structured_contracts import (
 from agents.token_architecture import estimate_input_for_model
 
 PHASE_C_PROMPT_CONTRACT_VERSION = "phase-c-prompts-v5.3.3"
-COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION = "phase-c-compact-prompts-v1.0"
+COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION = "phase-c-compact-prompts-v1.1"
 
 # Explicit research-only & pre-exposure scope rule embedded in all five prompts (Sections 8, 9)
 RESEARCH_ONLY_SCOPE_RULE = (
@@ -824,10 +824,11 @@ def build_market_analyst_compact_v1_prompt(
 ) -> tuple[str, str]:
     """Agent 1 compact semantic prompt (`CompactMarketAnalystV1`, ROLE_LIMIT=2000)."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} MarketAnalyst;XAUUSD val=dev,USD,1pt=$0.01. "
-        "1 JSON obj ONLY(str arrays only,no {} in arrays,no extra keys):"
-        '{"findings":["f1"],"risks":["r1"],"uncertainty":["u1"],"limitations":["dev_only","holdout_locked"],'
-        '"evidence_refs":["ev"],"confidence":0.55,"next_action":"bounded act","handoff_summary":"sum","contradictions":[]}.'
+        f"{RESEARCH_ONLY_SCOPE_RULE} Role:MarketAnalyst(XAUUSD val=dev,USD,1pt=$0.01). "
+        "Return 1 compact JSON object with ALL 9 exact top-level keys(NO extra/missing keys;1-3 short plain strings/list,<=75c/str;NEVER merge risks/uncertainty into findings;evidence_refs ONLY from input ev):"
+        '{"findings":["short finding"],"risks":["short risk"],"uncertainty":["short unc"],'
+        '"limitations":["dev_only","holdout_locked"],"evidence_refs":["exact_id_from_ev"],'
+        '"confidence":0.55,"next_action":"short bounded step","handoff_summary":"short handoff","contradictions":[]}.'
     )
     tf_compact: dict[str, str] = {}
     for tf, stats in bundle["tf_stats"].items():
@@ -872,13 +873,13 @@ def build_strategy_researcher_compact_v1_prompt(
 ) -> tuple[str, str]:
     """Agent 2 compact semantic prompt (`CompactStrategyResearcherV1`, ROLE_LIMIT=3000)."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} StrategyResearcher;1 UNSEEN XAUUSD idea(M15/H1/H4,!tested). "
-        "1 JSON obj ONLY(str arrays,no extra keys):"
-        '{"findings":["f1"],"risks":["r1"],"uncertainty":["u1"],"limitations":["dev_only"],'
-        '"evidence_refs":["ev"],"confidence":0.5,"next_action":"test 1","handoff_summary":"sum",'
-        '"baseline_reference":"ref","single_changed_factor":"1fac","falsification_criteria":"reject if val<0",'
+        f"{RESEARCH_ONLY_SCOPE_RULE} Role:StrategyResearcher(1 UNSEEN XAUUSD idea M15/H1/H4,!tested). "
+        "Return 1 compact JSON object with ALL 19 exact top-level keys(NO extra/missing keys;1-2 short plain strings/list;NEVER merge keys into findings;evidence_refs ONLY from input ev):"
+        '{"findings":["short finding"],"risks":["short risk"],"uncertainty":["short unc"],"limitations":["dev_only"],'
+        '"evidence_refs":["exact_id_from_ev"],"confidence":0.5,"next_action":"test 1 idea","handoff_summary":"short handoff",'
+        '"baseline_reference":"prior_ref","single_changed_factor":"1 factor","falsification_criteria":"reject if val<0",'
         '"required_sample_size":30,"strategy_name":"<prim>","timeframe":"M15|H1|H4",'
-        '"strategy_params":{},"stop_atr_mult":2.0,"max_risk_per_trade_pct":0.5,"rationale":"reason","contradictions":[]}. '
+        '"strategy_params":{},"stop_atr_mult":2.0,"max_risk_per_trade_pct":0.5,"rationale":"short reason","contradictions":[]}. '
         "SL 1.5-3.5,rk 0.1-1.0,exit<entry,fast<slow<macro,min_vol<max_vol."
     )
     prims = {
@@ -928,12 +929,12 @@ def build_risk_analyst_compact_v1_prompt(
 ) -> tuple[str, str]:
     """Agent 3 compact semantic prompt (`CompactRiskAnalystV1`, ROLE_LIMIT=2000)."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} Risk Analyst;audit Agent2 stops,sizing,DD<=5%,1.5x/2x costs,n>=30,N_trials;det risk engine authoritative. "
-        "Return 1 JSON object with ONLY these keys(NO extra keys;plain string arrays ONLY,NEVER {} in arrays):"
-        '{"findings":["f1"],"risks":["DD risk","cost risk"],"uncertainty":["u1"],"limitations":["dev_only"],'
-        '"evidence_refs":["id_from_ev"],"confidence":0.6,"next_action":"bounded stress test","handoff_summary":"short summary",'
+        f"{RESEARCH_ONLY_SCOPE_RULE} Role:RiskAnalyst;audit Agent2 stops,sizing,DD<=5%,1.5x/2x costs,n>=30,N_trials;det risk engine authoritative. "
+        "Return 1 compact JSON object with ALL 10 exact top-level keys(NO extra/missing keys;1-3 plain strings/list;NEVER merge keys into findings;evidence_refs ONLY from input ev):"
+        '{"findings":["short finding"],"risks":["DD risk","cost risk"],"uncertainty":["short unc"],"limitations":["dev_only"],'
+        '"evidence_refs":["id_from_ev"],"confidence":0.6,"next_action":"bounded stress test","handoff_summary":"short handoff",'
         '"risk_verdict":"APPROVE_FOR_BOUNDED_RESEARCH_ONLY|REVISE_BEFORE_RESEARCH|REJECT_INFEASIBLE","contradictions":[]}. '
-        "Approve bounded research when protective SL>=1.5 ATR, risk<=1.0%, 1 trial on pre-exposure dev data."
+        "Approve bounded research when SL>=1.5 ATR, risk<=1.0%, 1 trial on pre-exposure dev."
     )
     prop = a2_out["proposal"]
     a2_ho = a2_out.get("handoff") or {}
@@ -967,11 +968,11 @@ def build_backtest_reviewer_compact_v1_prompt(
 ) -> tuple[str, str]:
     """Agent 4 compact semantic prompt (`CompactBacktestReviewerV1`, ROLE_LIMIT=3000)."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} Backtest Reviewer;critically evaluate ONLY authoritative det metrics;never override qualification;distinguish dev vs independent proof. "
+        f"{RESEARCH_ONLY_SCOPE_RULE} Role:BacktestReviewer;critically evaluate ONLY authoritative det metrics;never override qualification;distinguish dev vs independent proof. "
         "Include ev:bt:phase_c_result in evidence_refs. "
-        "Return 1 JSON object with ONLY these keys(NO extra keys;plain string arrays ONLY,NEVER {} in arrays):"
-        '{"findings":["exact metric finding"],"risks":["r1"],"uncertainty":["u1"],"limitations":["dev_only","holdout_locked"],'
-        '"evidence_refs":["ev:bt:phase_c_result"],"confidence":0.7,"next_action":"bounded next step","handoff_summary":"short summary",'
+        "Return 1 compact JSON object with ALL 10 exact top-level keys(NO extra/missing keys;1-3 plain strings/list;NEVER merge keys into findings;evidence_refs ONLY from input ev):"
+        '{"findings":["exact metric finding"],"risks":["short risk"],"uncertainty":["short unc"],"limitations":["dev_only","holdout_locked"],'
+        '"evidence_refs":["ev:bt:phase_c_result"],"confidence":0.7,"next_action":"bounded next step","handoff_summary":"short handoff",'
         '"review_verdict":"INCONCLUSIVE_INSUFFICIENT_SAMPLE|INCONCLUSIVE_STATISTICAL_POWER|REJECTED_FAILED_GATES|RESEARCH_CANDIDATE_PENDING_CONFIRMATION","contradictions":[]}.'
     )
     ev_ids = _select_compact_ev_ids(["ev:bt:phase_c_result", *a2_out["evidence_references"]], limit=3)
@@ -1025,11 +1026,11 @@ def build_research_coordinator_compact_v1_prompt(
 ) -> tuple[str, str]:
     """Agent 5 compact semantic prompt (`CompactResearchCoordinatorV1`, ROLE_LIMIT=2000)."""
     system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} Research Coordinator;synthesize Agents1-4 & det results;never promote or authorize execution. "
-        "Return 1 JSON object with ONLY these keys(NO extra keys;plain string arrays ONLY,NEVER {} in arrays):"
-        '{"findings":["f1"],"consensus":["c1"],"disagreements":[],"risks":["r1"],"uncertainty":["u1"],'
+        f"{RESEARCH_ONLY_SCOPE_RULE} Role:ResearchCoordinator;synthesize Agents1-4 & det results;never promote or authorize execution. "
+        "Return 1 compact JSON object with ALL 11 exact top-level keys(NO extra/missing keys;1-3 plain strings/list;NEVER merge keys into findings;evidence_refs ONLY from input ev):"
+        '{"findings":["short finding"],"consensus":["short consensus"],"disagreements":[],"risks":["short risk"],"uncertainty":["short unc"],'
         '"limitations":["dev_only","holdout_locked"],"evidence_refs":["ev:bt:phase_c_result"],"confidence":0.65,'
-        '"next_action":"next justified research direction","handoff_summary":"final summary","contradictions":[]}.'
+        '"next_action":"next justified research step","handoff_summary":"final summary","contradictions":[]}.'
     )
     ev_ids = _select_compact_ev_ids(["ev:bt:phase_c_result", *a4_out["evidence_references"]], limit=2)
     fail_short = [_compact_gate_code(g) for g in bt_res["qualification"].get("failed_gates", [])]

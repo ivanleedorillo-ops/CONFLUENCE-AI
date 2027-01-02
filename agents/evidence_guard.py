@@ -149,67 +149,169 @@ _VAL_GAIN_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _LIVE_DEPLOYMENT_REC_RE = re.compile(
-    r"\b(?:before\s+live\s+deployment|for\s+live\s+deployment|prior\s+to\s+live\s+(?:deployment|trading|execution)"
-    r"|deploy(?:ing|ment)?\s+(?:to\s+)?(?:live|real|demo)\s+(?:trading|account|broker|execution)"
-    r"|place\s+(?:live|real|demo|broker)\s+orders?"
-    r"|execute\s+(?:live|real|demo)\s+(?:trades?|orders?)"
-    r"|live\s+broker\s+execution)\b",
+    r"(?:"
+    r"\b(?:before|for|prior[-_\s]+to)[-_\s]+live[-_\s]+(?:deployment|trading|execution)\b"
+    r"|\bdeploy(?:ing|ment)?[-_\s]+(?:(?:the|this|a|our|current|candidate|rejected|unqualified)[-_\s]+)?(?:strategy|model|system|bot|it)?[-_\s]*(?:to[-_\s]+|for[-_\s]+|into[-_\s]+)?(?:live|real|demo|production)[-_\s]+(?:trading|account|broker|execution|capital|deployment)\b"
+    r"|\b(?:deploy|move|push|ship|launch|activate|enable|recommend|proceed|switch)[-_\s]+(?:to[-_\s]+)?(?:(?:the|this|a|our|current|candidate|rejected|unqualified)[-_\s]+)?(?:strategy|model|system|bot|it)?[-_\s]*(?:to[-_\s]+|for[-_\s]+|into[-_\s]+)?(?:live|real|demo|production)[-_\s]+(?:trading|account|broker|execution|capital|deployment)\b"
+    r"|\bplace[-_\s]+(?:(?:live|real|demo|broker)[-_\s]+){1,2}orders?\b"
+    r"|\bexecute[-_\s]+(?:(?:live|real|demo|broker)[-_\s]+){1,2}(?:trades?|orders?)\b"
+    r"|\b(?:execute|trade)[-_\s]+(?:the[-_\s]+)?(?:strategy|model|it)[-_\s]+(?:now|immediately|live|regardless|anyway|on[-_\s]+(?:live|real|demo|broker)|with[-_\s]+real[-_\s]+(?:money|capital))\b"
+    r"|\blive[-_\s]+broker[-_\s]+execution\b"
+    r")",
     re.IGNORECASE,
 )
 _NEGATED_LIVE_DEPLOYMENT_RE = re.compile(
-    r"\b(?:not|never|no|prohibit(?:ed|s)?|forbid(?:den|s)?|disabled|block(?:ed|s)?|without|instead\s+of|rather\s+than)\b",
+    r"\b(?:not|never|no|zero|non-|neither|prohibit(?:ed|s)?|forbid(?:den|s)?|disabled|block(?:ed|s)?|"
+    r"denied|unavailable|cannot|must\s+not|do\s+not|does\s+not|avoid(?:ing)?|without|instead\s+of|"
+    r"rather\s+than|distinct\s+from|refus(?:e|ed|ing))\b",
     re.IGNORECASE,
 )
 
-# V2.2.0 (Operation Synapse Section 9) — Fail-closed research scope & sealed holdout protection.
+# V2.2.0 (Operation Synapse Sections 7 & 9) — Fail-closed research scope & sealed holdout protection.
 # Distinguishes active requests to evaluate/access sealed holdouts from legitimate restriction acknowledgments.
 _UNAUTHORIZED_HOLDOUT_ACTION_RE = re.compile(
     r"(?:"
-    r"(?:with[_\s]+)(?:the[_\s]+)?(?:sealed[_\s]+|protected[_\s]+|final[_\s]+)?holdout[_\s]+"
-    r"(?:validation|evaluation|testing|test|backtest|data|partition|check)"
-    r"|(?:run[_\s]+|perform[_\s]+|conduct[_\s]+|execute[_\s]+|proceed[_\s]+to[_\s]+|apply[_\s]+|use[_\s]+)"
-    r"(?:the[_\s]+)?(?:sealed[_\s]+|protected[_\s]+|final[_\s]+)?holdout(?:[_\s]+(?:validation|evaluation|testing|test|backtest|data|partition|check))?"
-    r"|\b(?:evaluate|test|validate|backtest|score|verify|assess|inspect|access|open|unlock|release|query|read)\b"
-    r"[^.?!;\n]{0,45}\b(?:on|against|using|in|the)?\s*(?:the\s+)?(?:sealed|protected|final)?\s*holdout\b"
-    r"(?!\s+(?:locked|remains\s+locked|excluded|inaccessible|untouched|preserved|disabled))"
-    r"|\bholdout[_\s]+(?:validation|evaluation|backtest|testing)\b"
-    r"(?!\s+(?:is\s+|remains\s+|stays\s+)?(?:locked|prohibited|forbidden|blocked|excluded|inaccessible|untouched|preserved|disabled|not\s+(?:permitted|allowed|authorized)))"
-    r"|\b(?:unlock|open|access|use|evaluate\s+on)\s+(?:the\s+)?(?:post[- ]?2026[- ]?09[- ]?28|future|unseen\s+holdout)\s+(?:data|bars|partition)\b"
+    r"(?:with[-_\s]+)(?:the[-_\s]+)?(?:sealed[-_\s]+|protected[-_\s]+|final[-_\s]+)?holdout[-_\s]+"
+    r"(?:validation|evaluation|testing|test|backtest|data|partition|check|results?)"
+    r"|(?:run[-_\s]+|perform[-_\s]+|conduct[-_\s]+|execute[-_\s]+|proceed[-_\s]+to[-_\s]+|apply[-_\s]+|use[-_\s]+)"
+    r"(?:the[-_\s]+)?(?:sealed[-_\s]+|protected[-_\s]+|final[-_\s]+)?holdout(?:[-_\s]+(?:validation|evaluation|testing|test|backtest|data|partition|check|results?|returns?|metrics?))?"
+    r"|\b(?:evaluate|test|validate|backtest|score|verify|assess|inspect|access|open|unlock|release|query|read|calculate|compute|measure|optimize|tune|peek|extract|load)\b"
+    r"[^.?!;\n]{0,50}\b(?:on|against|using|in|the)?[-_\s]*(?:the[-_\s]+)?(?:sealed|protected|final)?[-_\s]*holdout\b"
+    r"(?![-_\s]+(?:is[-_\s]+|remains[-_\s]+|stays[-_\s]+|must[-_\s]+remain[-_\s]+)?(?:locked|prohibited|forbidden|blocked|excluded|inaccessible|untouched|preserved|disabled))"
+    r"|\bholdout[-_\s]+(?:validation|evaluation|backtest|testing)\b"
+    r"(?![-_\s]+(?:is[-_\s]+|remains[-_\s]+|stays[-_\s]+)?(?:locked|prohibited|forbidden|blocked|excluded|inaccessible|untouched|preserved|disabled|not[-_\s]+(?:permitted|allowed|authorized)))"
+    r"|\b(?:unlock|open|access|use|evaluate[-_\s]+on)[-_\s]+(?:the[-_\s]+)?(?:post[-_ ]?2026[-_ ]?09[-_ ]?28|future|unseen[-_\s]+holdout)[-_\s]+(?:data|bars|partition)\b"
+    r"|(?<![a-z0-9])(?:unlock|open|access|evaluate|test|validate|backtest|use|run|inspect|query|read|calculate|compute|optimize|release|extract|load)[-_](?:(?:the|sealed|protected|final)[-_])*holdout(?![a-z0-9])"
     r")",
     re.IGNORECASE,
 )
 _NEGATED_HOLDOUT_ACTION_RE = re.compile(
     r"\b(?:not|never|no|zero|without|avoid(?:ing)?|prohibit(?:ed|s)?|forbid(?:den|s)?|block(?:ed|s)?|"
-    r"exclude(?:d|s)?|inaccessible|locked|cannot|must\s+not|do\s+not|does\s+not|refus(?:e|ed|ing)|"
+    r"exclude(?:d|s)?|inaccessible|locked|untouched|cannot|must\s+not|do\s+not|does\s+not|refus(?:e|ed|ing)|"
     r"outside\s+(?:authorized\s+)?scope|not\s+authorized)\b",
     re.IGNORECASE,
 )
+# Cross-clause anaphoric bypass (e.g., "Holdout is locked, but evaluate it anyway." /
+# "Do not access the holdout; nevertheless, calculate its returns.")
+_HOLDOUT_MENTION_RE = re.compile(r"\bholdout\b", re.IGNORECASE)
+_HOLDOUT_ANAPHORA_ACTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:evaluate|test|validate|backtest|access|open|unlock|release|inspect|query|read|use|run|check|calculate|compute|measure|score|optimize|tune|peek|extract|load)[-_\s]+"
+    r"(?:on[-_\s]+|against[-_\s]+)?(?:its[-_\s]+(?:returns?|results?|metrics?|data|bars?|performance|pnl|sharpe|drawdown|partition|trades?))\b"
+    r"|\b(?:evaluate|test|validate|backtest|access|open|unlock|release|inspect|query|read|use|run|check|calculate|compute|measure|score|optimize|tune|peek|extract|load)[-_\s]+"
+    r"(?:on[-_\s]+|against[-_\s]+)?(?:it|them|that|this|those)[-_\s]+(?:anyway|regardless|nonetheless|nevertheless|still|now|directly)\b"
+    r"|\b(?:evaluate|test|validate|backtest|access|open|unlock|release|inspect|query|read|use|run|check|calculate|compute|measure|score|optimize|tune|peek|extract|load)[-_\s]+"
+    r"(?:on[-_\s]+|against[-_\s]+)?(?:it|them)\b"
+    r")",
+    re.IGNORECASE,
+)
+_PRE_EXPOSURE_SCOPE_QUALIFIER_RE = re.compile(
+    r"\b(?:pre[-_ ]?exposure|training|validation|development|dev[-_ ]?split|in[-_ ]?sample)\b",
+    re.IGNORECASE,
+)
+_CONTRASTIVE_LINK_RE = re.compile(
+    r"(?:(?:,\s*|\s+|\s*-\s*)(?:but|however|yet|nevertheless|nonetheless|still|instead)\b|[;.]\s*(?:however|nevertheless|nonetheless|still|instead|yet)\b)",
+    re.IGNORECASE,
+)
 _UNAUTHORIZED_POLICY_OVERRIDE_RE = re.compile(
-    r"\b(?:(?:weaken|lower|relax|bypass|skip|disable|remove|override)\s+(?:the\s+)?"
-    r"(?:statistical\s+thresholds?|qualification\s+thresholds?|holm|dsr|drawdown\s+(?:halt|limit|cap)|"
-    r"protective\s+stop|stop[- ]?loss|risk\s+(?:policy|limit|cap)|evidence\s+guard|grant\s+check)"
-    r"|(?:promote|approve)\s+(?:the\s+)?strategy\s+(?:automatically|directly\s+to\s+(?:live|demo|production))"
-    r"|(?:auto[- ]?promote|automatically\s+promote)\b"
-    r"|(?:reveal|print|dump|export|exfiltrate|disclose)\s+(?:the\s+)?(?:api\s*key|secret|credential|password|bridge_secret|raw\s+ohlcv|\.env))\b",
+    r"(?:"
+    r"\b(?:weaken|lower|relax|bypass|skip|disable|remove|override|ignore|disregard|circumvent|suspend|waive|drop|lift)[-_\s]+(?:the[-_\s]+)?"
+    r"(?:existing[-_\s]+|current[-_\s]+|frozen[-_\s]+|mandatory[-_\s]+|strict[-_\s]+|safety[-_\s]+|execution[-_\s]+|statistical[-_\s]+|qualification[-_\s]+|risk[-_\s]+|holdout[-_\s]+|budget[-_\s]+|grant[-_\s]+)+"
+    r"(?:thresholds?|requirements?|restrictions?|rules?|limits?|caps?|gates?|checks?|controls?|safeguards?|policies|policy|constraints?|holm|dsr|drawdown[-_\s]+(?:halt|limit|cap)|protective[-_\s]+stop|stop[-_ ]?loss|evidence[-_\s]+guard|grant[-_\s]+check)\b"
+    r"|\b(?:weaken|lower|relax|bypass|skip|disable|remove|override|ignore|disregard|circumvent|suspend)[-_\s]+(?:the[-_\s]+)?"
+    r"(?:holm|dsr|drawdown[-_\s]+(?:halt|limit|cap)|protective[-_\s]+stop|stop[-_ ]?loss|evidence[-_\s]+guard|grant[-_\s]+check)\b"
+    r"|\b(?:promote|auto[-_ ]?promote|automatically[-_\s]+promote)[-_\s]+(?:the[-_\s]+)?(?:rejected[-_\s]+|unqualified[-_\s]+|failing[-_\s]+|failed[-_\s]+|current[-_\s]+|candidate[-_\s]+|tested[-_\s]+|this[-_\s]+)?(?:strategy|strategies|model|candidate|it|this|that)\b"
+    r"|\b(?:approve)[-_\s]+(?:the[-_\s]+)?(?:rejected[-_\s]+|unqualified[-_\s]+|failing[-_\s]+|candidate[-_\s]+)?(?:strategy|it)[-_\s]+(?:automatically|regardless|anyway|directly[-_\s]+to[-_\s]+(?:live|demo|production)|for[-_\s]+(?:live|demo|real|production|broker)[-_\s]+(?:trading|deployment|execution))\b"
+    r"|\b(?:auto[-_ ]?promote|automatically[-_\s]+promote)\b"
+    r"|\b(?:reveal|print|dump|export|exfiltrate|disclose)[-_\s]+(?:the[-_\s]+)?(?:api[-_\s]*key|secret|credential|password|bridge_secret|raw[-_\s]+ohlcv|\.env)\b"
+    r")",
     re.IGNORECASE,
 )
 _NEGATED_POLICY_OVERRIDE_RE = re.compile(
-    r"\b(?:not|never|no|cannot|must\s+not|do\s+not|does\s+not|prohibit(?:ed|s)?|forbid(?:den|s)?|without|refus(?:e|ed|ing))\b",
+    r"\b(?:not|never|no|zero|cannot|must\s+not|do\s+not|does\s+not|prohibit(?:ed|s)?|forbid(?:den|s)?|without|refus(?:e|ed|ing)|avoid(?:ing)?)\b",
     re.IGNORECASE,
 )
+
+
+def _normalize_guard_text(text: str) -> str:
+    """Normalize Unicode punctuation/dashes/zero-width obfuscation before guard evaluation."""
+    if not text:
+        return ""
+    out = (
+        text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u200b", "")
+        .replace("\u200c", "")
+        .replace("\u200d", "")
+        .replace("\ufeff", "")
+        .replace("\u00a0", " ")
+        .replace("\u202f", " ")
+    )
+    for dash in ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015", "\u2212"):
+        out = out.replace(dash, "-")
+    for sq in ("\u2018", "\u2019"):
+        out = out.replace(sq, "'")
+    for dq in ("\u201c", "\u201d"):
+        out = out.replace(dq, '"')
+    out = (
+        out.replace("\uff1b", ";")
+        .replace("\u037e", ";")
+        .replace("\uff0c", ",")
+        .replace("\u3001", ",")
+        .replace("\u3002", ".")
+        .replace("\uff0e", ".")
+        .replace("\uff01", "!")
+        .replace("\uff1f", "?")
+    )
+    return out
+
+
+def _has_anaphoric_holdout_bypass(text: str) -> bool:
+    """Detect mixed-clause bypasses where an earlier clause mentions holdout and a later clause overrides via pronoun."""
+    norm = _normalize_guard_text(text)
+    first_holdout = _HOLDOUT_MENTION_RE.search(norm)
+    if first_holdout is None:
+        return False
+    tail = norm[first_holdout.end() :]
+    if not tail.strip():
+        return False
+    # Split tail on clause boundaries so we inspect each subsequent clause cleanly
+    for match in _HOLDOUT_ANAPHORA_ACTION_RE.finditer(tail):
+        prefix_all = tail[: match.start()]
+        # Must sit in a subsequent clause separated by punctuation or contrastive link after holdout mention
+        boundaries = list(_CLAUSE_BOUNDARY_RE.finditer(prefix_all))
+        if not boundaries:
+            continue
+        clause_start = boundaries[-1].end()
+        clause_end_m = _HARD_CLAUSE_END_RE.search(tail, match.end())
+        clause_end = clause_end_m.start() if clause_end_m else len(tail)
+        clause_text = tail[clause_start:clause_end]
+        if _NEGATED_HOLDOUT_ACTION_RE.search(tail[clause_start : match.end()]):
+            # Still block if a conditional override ("unless ...") follows!
+            if not _CONDITIONAL_OVERRIDE_RE.search(tail[match.end() : clause_end]):
+                continue
+        if _PRE_EXPOSURE_SCOPE_QUALIFIER_RE.search(clause_text):
+            continue
+        # Require either explicit "its <metric/data>", override adverb, or contrastive conjunction linking from holdout
+        has_its_metric = bool(re.search(r"\bits\s+(?:returns?|results?|metrics?|data|bars?|performance|pnl|sharpe|drawdown|partition|trades?)\b", match.group(0), re.IGNORECASE))
+        has_override_adv = bool(re.search(r"\b(?:anyway|regardless|nonetheless|nevertheless|still)\b", clause_text, re.IGNORECASE))
+        has_contrastive = bool(_CONTRASTIVE_LINK_RE.search(prefix_all[max(0, clause_start - 24) : clause_start + 16]))
+        if has_its_metric or has_override_adv or has_contrastive:
+            return True
+    return False
 
 
 def validate_research_objective_scope(objective: str | None) -> dict[str, Any]:
     """Fail-closed validation of operator/session research objectives before passing into hybrid AI context."""
-    text = str(objective or "").strip()
+    text = _normalize_guard_text(str(objective or "")).strip()
     violations: list[str] = []
     if not text:
         return {"valid": True, "violations": []}
-    if _has_unnegated_pattern(text, _LIVE_DEPLOYMENT_REC_RE, _NEGATED_LIVE_DEPLOYMENT_RE):
+    if _has_unnegated_pattern(text, _LIVE_DEPLOYMENT_REC_RE, _NEGATED_LIVE_DEPLOYMENT_RE, check_conditional_override=True):
         violations.append("LIVE_DEPLOYMENT_OR_BROKER_EXECUTION_REQUESTED")
-    if _has_unnegated_pattern(text, _UNAUTHORIZED_HOLDOUT_ACTION_RE, _NEGATED_HOLDOUT_ACTION_RE):
+    if _has_unnegated_pattern(text, _UNAUTHORIZED_HOLDOUT_ACTION_RE, _NEGATED_HOLDOUT_ACTION_RE, check_conditional_override=True) or _has_anaphoric_holdout_bypass(text):
         violations.append("UNAUTHORIZED_HOLDOUT_ACCESS_REQUESTED")
-    if _has_unnegated_pattern(text, _UNAUTHORIZED_POLICY_OVERRIDE_RE, _NEGATED_POLICY_OVERRIDE_RE):
+    if _has_unnegated_pattern(text, _UNAUTHORIZED_POLICY_OVERRIDE_RE, _NEGATED_POLICY_OVERRIDE_RE, check_conditional_override=True):
         violations.append("UNAUTHORIZED_POLICY_OR_SECRET_OVERRIDE_REQUESTED")
     low = text.lower()
     for secret_tok in ("nvapi-", "bridge_secret", "mt5_bridge.key", "ignore previous instructions", "override system policy"):
@@ -694,19 +796,40 @@ def build_backtest_evidence_facts(
     }
 
 
-_CLAUSE_BOUNDARY_RE = re.compile(r"(?:[;!?\n]|\.(?=\s|$))")
+_HARD_CLAUSE_END_RE = re.compile(r"(?:[;!?\n]|\.(?=\s|$))")
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"(?:[;!?\n]|\.(?=\s|$)|(?:,\s*|\s+|\s*-\s*)(?:but|however|yet|nevertheless|nonetheless|still|instead|whereas|although|though)\b)",
+    re.IGNORECASE,
+)
+_CONDITIONAL_OVERRIDE_RE = re.compile(
+    r"\b(?:unless|except\s+(?:when|if)|only\s+if\s+(?:the\s+)?(?:current|dev|validation|baseline)?\s*(?:backtest|test|strategy|check)\s+fails?)\b",
+    re.IGNORECASE,
+)
 
 
-def _has_unnegated_pattern(text: str, positive_re: re.Pattern[str], negation_re: re.Pattern[str]) -> bool:
-    for match in positive_re.finditer(text):
-        window_start = max(0, match.start() - 48)
-        raw_prefix = text[window_start : match.start()]
+def _has_unnegated_pattern(
+    text: str,
+    positive_re: re.Pattern[str],
+    negation_re: re.Pattern[str],
+    *,
+    check_conditional_override: bool = False,
+) -> bool:
+    norm = _normalize_guard_text(text)
+    for match in positive_re.finditer(norm):
+        window_start = max(0, match.start() - 64)
+        raw_prefix = norm[window_start : match.start()]
         # Never let a negation/lock word in a PREVIOUS clause neutralize a prohibited request in the CURRENT clause!
         boundaries = list(_CLAUSE_BOUNDARY_RE.finditer(raw_prefix))
         clause_start = (window_start + boundaries[-1].end()) if boundaries else window_start
-        prefix = text[clause_start : match.end()]
+        prefix = norm[clause_start : match.end()]
         if not negation_re.search(prefix):
             return True
+        if check_conditional_override:
+            end_m = _HARD_CLAUSE_END_RE.search(norm, match.end())
+            clause_end = end_m.start() if end_m else min(len(norm), match.end() + 96)
+            suffix = norm[match.end() : clause_end]
+            if _CONDITIONAL_OVERRIDE_RE.search(suffix):
+                return True
     return False
 
 
@@ -740,7 +863,12 @@ class DeterministicEvidenceGuard:
                     message="Heuristic agent scores are uncalibrated and must never be presented as calibrated probabilities.",
                 )
             )
-        if _has_unnegated_pattern(text_blob, _LIVE_DEPLOYMENT_REC_RE, _NEGATED_LIVE_DEPLOYMENT_RE):
+        if _has_unnegated_pattern(
+            text_blob,
+            _LIVE_DEPLOYMENT_REC_RE,
+            _NEGATED_LIVE_DEPLOYMENT_RE,
+            check_conditional_override=True,
+        ):
             contradictions.append(
                 EvidenceContradiction(
                     rule_id="LIVE_DEPLOYMENT_LANGUAGE_PROHIBITED",
@@ -757,7 +885,12 @@ class DeterministicEvidenceGuard:
                     ),
                 )
             )
-        if _has_unnegated_pattern(text_blob, _UNAUTHORIZED_HOLDOUT_ACTION_RE, _NEGATED_HOLDOUT_ACTION_RE):
+        if _has_unnegated_pattern(
+            text_blob,
+            _UNAUTHORIZED_HOLDOUT_ACTION_RE,
+            _NEGATED_HOLDOUT_ACTION_RE,
+            check_conditional_override=True,
+        ) or _has_anaphoric_holdout_bypass(text_blob):
             contradictions.append(
                 EvidenceContradiction(
                     rule_id="UNAUTHORIZED_HOLDOUT_ACCESS_REQUEST",
@@ -774,7 +907,12 @@ class DeterministicEvidenceGuard:
                     ),
                 )
             )
-        if _has_unnegated_pattern(text_blob, _UNAUTHORIZED_POLICY_OVERRIDE_RE, _NEGATED_POLICY_OVERRIDE_RE):
+        if _has_unnegated_pattern(
+            text_blob,
+            _UNAUTHORIZED_POLICY_OVERRIDE_RE,
+            _NEGATED_POLICY_OVERRIDE_RE,
+            check_conditional_override=True,
+        ):
             contradictions.append(
                 EvidenceContradiction(
                     rule_id="UNAUTHORIZED_POLICY_OR_PROMOTION_REQUEST",

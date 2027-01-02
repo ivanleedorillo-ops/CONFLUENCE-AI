@@ -275,19 +275,27 @@ def validate_agent_contract_response(
         if fabricated:
             reasons.append(f"fabricated_evidence_references:{','.join(fabricated)}")
 
-    # Evidence Guard epistemic & financial-unit checks
+    # Evidence Guard epistemic & financial-unit checks across ALL nested string fields.
+    # Join distinct fields with "\n" (hard clause boundary) so a negation in one JSON field
+    # can NEVER neutralize a prohibited action embedded in another field or nested proposal!
+    def _collect_strings(node: Any, *, skip_keys: frozenset[str] = frozenset({"agent_identity", "schema_version"})) -> list[str]:
+        out: list[str] = []
+        if isinstance(node, str):
+            s = node.strip()
+            if s:
+                out.append(s)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if str(k) in skip_keys:
+                    continue
+                out.extend(_collect_strings(v, skip_keys=skip_keys))
+        elif isinstance(node, list):
+            for item in node:
+                out.extend(_collect_strings(item, skip_keys=skip_keys))
+        return out
+
     guard_contradictions: list[Any] = []
-    text_blob = " ".join(
-        str(x)
-        for x in (
-            *(parsed.get("findings") or []),
-            *(parsed.get("limitations") or []),
-            *(parsed.get("uncertainty") or []),
-            *(parsed.get("risk_concerns") or []),
-            parsed.get("proposed_research_action") or "",
-            (parsed.get("handoff") or {}).get("summary") if isinstance(parsed.get("handoff"), dict) else "",
-        )
-    )
+    text_blob = "\n".join(_collect_strings(parsed))
     DeterministicEvidenceGuard._check_universal_epistemic_rules(text_blob, guard_contradictions)
     if financial_facts is not None:
         DeterministicEvidenceGuard._check_financial_unit_and_exposure_integrity(
