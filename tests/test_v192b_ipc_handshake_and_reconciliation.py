@@ -165,9 +165,10 @@ def _simulate_ea_handshake_processor(
                 else None
             ),
         }
-        (outbox / f"{ack_base['handshake_id']}.handshake.ack.json").write_text(
-            json.dumps(ack_full, indent=2), encoding="utf-8"
-        )
+        ack_path = outbox / f"{ack_base['handshake_id']}.handshake.ack.json"
+        tmp_ack = outbox / f".{ack_base['handshake_id']}.handshake.ack.tmp"
+        tmp_ack.write_text(json.dumps(ack_full, indent=2), encoding="utf-8")
+        tmp_ack.replace(ack_path)
         processed.append({"file": p.name, "status": status})
     return processed
 
