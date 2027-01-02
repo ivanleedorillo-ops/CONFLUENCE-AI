@@ -22,9 +22,9 @@ export const PRODUCT_PILLARS: ProductPillar[] = [
   },
   {
     title: 'Adaptive & Hybrid Research',
-    tag: 'Engine B V2.2.0-rc1',
+    tag: 'Engine B V2.2.0-rc2',
     description:
-      'Defaults to zero-cost Local Deterministic adaptive research with memory retrieval & duplicate prevention; includes offline-verified five-role NVIDIA Hybrid orchestration, Pydantic-derived strict json_schema decoding, separated usage accounting, and server-enforced two-step authorization (live Phase B.2b/C/D verification pending non-truncated completion).',
+      'Defaults to zero-cost Local Deterministic adaptive research with memory retrieval & duplicate prevention; includes offline-verified five-role NVIDIA Hybrid orchestration, Pydantic-derived strict json_schema decoding, zero-truncation hybrid objectives, separated usage accounting, and 3-badge two-step authorization (live Phase B.2b/C/D blocked on hosted NIM XGrammar whitespace loop).',
   },
   {
     title: 'Deterministic Backtesting',
@@ -350,10 +350,10 @@ export const TECH_STACK = [
 ];
 
 export const DOC_LINKS = [
-  { title: 'README & Quick Start', desc: 'Complete V2.2.0-rc1 prerelease status, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
+  { title: 'README & Quick Start', desc: 'Complete V2.2.0-rc2 prerelease status, installation steps, and synthetic demonstration guide.', href: `${REPO_URL}#readme` },
   { title: 'System Architecture', desc: 'Engine A / Engine B separation, real-time chart pipeline, and local storage design.', href: `${REPO_URL}/blob/main/docs/ARCHITECTURE.md` },
   { title: 'Research Methodology', desc: 'Chronological splits, locked holdouts, statistical qualification, and cost realism.', href: `${REPO_URL}/blob/main/docs/RESEARCH_METHODOLOGY.md` },
   { title: 'Native MT5 Integration', desc: 'Zero-DLL MQL5 bridge, authenticated local IPC, and 5-ID reconciliation.', href: `${REPO_URL}/blob/main/docs/MT5_INTEGRATION.md` },
   { title: 'Risk Management Policy', desc: 'Allocated capital cap, strict 0.01-lot flooring, and manual override precedence.', href: `${REPO_URL}/blob/main/docs/RISK_MANAGEMENT.md` },
-  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.2.0-rc1 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
+  { title: 'Roadmap & Changelog', desc: 'Verified milestones through V2.2.0-rc2 and the six-experiment XAUUSD roadmap.', href: `${REPO_URL}/blob/main/ROADMAP.md` },
 ];
