@@ -294,6 +294,7 @@ def build_provider_response_format_for_role(
     *,
     model: str,
     expected_numeric_facts: dict[str, float | int] | None = None,
+    allowed_evidence_ids: tuple[str, ...] | None = None,
     allowed_strategy_names: tuple[str, ...] | None = None,
     allowed_timeframes: tuple[str, ...] = ("H1", "H4"),
     allowed_instruments: tuple[str, ...] = ("XAUUSD",),
@@ -328,6 +329,15 @@ def build_provider_response_format_for_role(
         compiled["properties"]["handoff"]["properties"]["next_role"] = {
             "type": "string",
             "enum": [expected_next],
+        }
+
+    # Tighten evidence_references items to known eligible evidence IDs via core JSON Schema `enum`
+    # when provided, preventing fabricated IDs at token-decoding time (universal XGrammar core keyword).
+    clean_ev_enum = sorted({str(e).strip() for e in (allowed_evidence_ids or ()) if str(e).strip()})
+    if clean_ev_enum and isinstance(compiled.get("properties", {}).get("evidence_references"), dict):
+        compiled["properties"]["evidence_references"] = {
+            "type": "array",
+            "items": {"type": "string", "enum": clean_ev_enum},
         }
 
     # Market Analyst: replace open `numeric_summary` dict with exact required key schema!
@@ -384,6 +394,11 @@ def build_provider_response_format_for_role(
             "type": "string",
             "enum": ["research_only_no_broker_orders"],
         }
+        if clean_ev_enum and "referenced_evidence_ids" in compiled_prop["properties"]:
+            compiled_prop["properties"]["referenced_evidence_ids"] = {
+                "type": "array",
+                "items": {"type": "string", "enum": clean_ev_enum},
+            }
         compiled_prop["properties"]["strategy_params"] = (
             APPROVED_XAUUSD_STRATEGY_PARAM_SCHEMAS[strat_keys[0]]
             if len(strat_keys) == 1

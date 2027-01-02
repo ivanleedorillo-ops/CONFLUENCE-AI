@@ -1161,10 +1161,14 @@ class BoundedResponse:
         raw_bytes = len(assembled.encode("utf-8"))
         ws_bytes = sum(1 for ch in assembled if ch in (" ", "\t", "\r", "\n"))
         nl_count = assembled.count("\n")
+        ws_ratio = round(ws_bytes / raw_bytes, 4) if raw_bytes > 0 else 0.0
         self.trace["assembled_content_bytes"] = raw_bytes
         self.trace["assembled_whitespace_bytes"] = ws_bytes
-        self.trace["assembled_whitespace_ratio"] = round(ws_bytes / raw_bytes, 4) if raw_bytes > 0 else 0.0
+        self.trace["assembled_whitespace_ratio"] = ws_ratio
         self.trace["assembled_newline_count"] = nl_count
+        self.trace["whitespace_loop_suspected"] = bool(
+            nl_count >= 120 or (raw_bytes >= 512 and ws_ratio >= 0.35)
+        )
         comp_toks = (self.usage or {}).get("completion_tokens") if isinstance(self.usage, dict) else None
         if isinstance(comp_toks, int) and comp_toks > 0:
             self.trace["bytes_per_completion_token"] = round(raw_bytes / comp_toks, 3)

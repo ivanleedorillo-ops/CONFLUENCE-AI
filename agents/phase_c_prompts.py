@@ -54,8 +54,13 @@ RESEARCH_ONLY_SCOPE_RULE = (
 
 # Explicit single-object minified JSON + plain-string array item example (Sections 7, 10)
 MINIFIED_JSON_FORMAT_RULE = (
-    '1 minified JSON obj(no fences/extras);<=85c/str;e.g."findings":["f1","f2"].'
+    '1 single-line JSON(no \\n/indent/fences);<=75c/str;e.g."findings":["f1","f2"].'
 )
+
+# Maximum verbatim UTF-8 byte allowance for an operator research objective in NVIDIA Hybrid mode
+# so the full objective fits cleanly in Agent 1 (>=680 tok) & Agent 2 (>=1,250 tok) without silent truncation
+# under untouched `worst_case_utf8_byte_fallback` (`raw_bytes + 128`).
+MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES = 520
 
 # Explicit string-array vs object-array vs bare-string disambiguation rule (Section 7)
 ARRAY_TYPE_PREFIX = 'Str arrays(["a","b"],NEVER {} objs/str):'
@@ -278,15 +283,33 @@ def verify_outbound_prompt_safety(text: str) -> None:
             raise ValueError(f"Forbidden outbound prompt token detected: [{tok}]")
 
 
-def _sanitize_bounded_objective(research_objective: str | None, *, max_chars: int = 96) -> str | None:
-    """Validate and bound an optional operator research objective as untrusted scope context."""
-    raw = str(research_objective or "").strip()
+def _sanitize_bounded_objective(
+    research_objective: str | None,
+    *,
+    max_chars: int = 96,
+    allow_truncation: bool = True,
+) -> str | None:
+    """Validate an optional operator research objective as untrusted scope context.
+
+    When `allow_truncation=False` (used by strict `schema_constrained` NVIDIA Hybrid runs),
+    preserves the complete normalized objective verbatim up to `MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES`
+    and raises `ValueError` rather than silently truncating an oversized objective.
+    """
+    raw = " ".join(str(research_objective or "").replace("\r\n", "\n").replace("\r", "\n").split()).strip()
     if not raw:
         return None
     scope = validate_research_objective_scope(raw)
     if not scope["valid"]:
         raise ValueError(f"Research objective violated permitted scope: {','.join(scope['violations'])}")
     verify_outbound_prompt_safety(raw)
+    if not allow_truncation:
+        raw_bytes = len(raw.encode("utf-8"))
+        if raw_bytes > max_chars:
+            raise ValueError(
+                f"Research objective ({raw_bytes} UTF-8 bytes) exceeds the {max_chars}-byte NVIDIA Hybrid "
+                f"inference budget allowance; shorten the objective instead of silently truncating it."
+            )
+        return raw
     return _trim_words(raw, max_chars)
 
 
@@ -359,31 +382,48 @@ def build_market_analyst_v53_prompt(
     bundle: dict[str, Any],
     *,
     research_objective: str | None = None,
+    schema_constrained: bool = False,
 ) -> tuple[str, str]:
     """Agent 1 (`market_analyst`, ROLE_LIMIT=2000): Pydantic-derived 12-key contract & plain-string array guarantee."""
-    system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} XAUUSD val=dev,USD,1pt=$0.01(10pts=1pip). "
-        f"{MINIFIED_JSON_FORMAT_RULE} "
-        f'Str:agent_identity="market_analyst",schema_version="{CONTRACT_SCHEMA_VERSION}",'
-        "proposed_research_action(train/val). "
-        f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(3),"
-        "uncertainty(1-2),limitations(2:dev,holdout),contradictions([]),risk_concerns(1-2). "
-        "Num:confidence(0..1). "
-        'Obj:handoff={"next_role":"strategy_researcher","summary":"str","required_checks":["s1","s2"]},'
-        "numeric_summary={copy nums}."
-    )
+    if schema_constrained:
+        # Provider enforces exact JSON Schema via `response_format` — avoid duplicating schema prose (vLLM #42110)
+        # while freeing byte headroom to pass the complete operator objective verbatim without truncation.
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} market_analyst;XAUUSD val=dev,USD,1pt=$0.01. "
+            "1 single-line JSON(0 newlines/indent,<=60c/str,2-3 findings,1-2 unc/risk,2 lim,contradictions=[],exact ev&nums)."
+        )
+    else:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} XAUUSD val=dev,USD,1pt=$0.01(10pts=1pip). "
+            f"{MINIFIED_JSON_FORMAT_RULE} "
+            f'Str:agent_identity="market_analyst",schema_version="{CONTRACT_SCHEMA_VERSION}",'
+            "proposed_research_action(train/val). "
+            f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(3),"
+            "uncertainty(1-2),limitations(2:dev,holdout),contradictions([]),risk_concerns(1-2). "
+            "Num:confidence(0..1). "
+            'Obj:handoff={"next_role":"strategy_researcher","summary":"str","required_checks":["s1","s2"]},'
+            "numeric_summary={copy nums}."
+        )
 
     tf_compact: dict[str, str] = {}
     for tf, stats in bundle["tf_stats"].items():
         sp_info = format_mt5_spread_points_summary(stats["train_mean_spread_pts"], symbol="XAUUSD")
-        tf_compact[tf] = (
-            f"{stats['bars']}b,ac={stats['train_lag1_autocorr']:.3f},"
-            f"atr={stats['train_mean_atr_pct']:.2f}%,"
-            f"sp={sp_info['spread_pts']}pt(${sp_info['spread_price_units']:.3f})"
-        )
+        if schema_constrained:
+            tf_compact[tf] = (
+                f"{stats['bars']},ac={stats['train_lag1_autocorr']:.2f},"
+                f"atr{stats['train_mean_atr_pct']:.2f}%,"
+                f"{sp_info['spread_pts']}pt(${sp_info['spread_price_units']:.2f})"
+            )
+        else:
+            tf_compact[tf] = (
+                f"{stats['bars']}b,ac={stats['train_lag1_autocorr']:.3f},"
+                f"atr={stats['train_mean_atr_pct']:.2f}%,"
+                f"sp={sp_info['spread_pts']}pt(${sp_info['spread_price_units']:.3f})"
+            )
 
     fams = bundle["family_compact"]
-    prom = sorted([k for k, v in fams.items() if v["prom"] > 0], key=lambda k: fams[k]["best_val_usd"], reverse=True)[:2]
+    prom_limit = 1 if schema_constrained else 2
+    prom = sorted([k for k, v in fams.items() if v["prom"] > 0], key=lambda k: fams[k]["best_val_usd"], reverse=True)[:prom_limit]
     avoid = [k for k, v in fams.items() if v["neg"] > 0 or v["dd_breach"] > 0][:1]
     selected_ev_ids = ["ev:xauusd:h1_pre_exposure", "ev:memory:v213_xauusd_summary"]
     mem_brief: dict[str, str] = {}
@@ -391,9 +431,10 @@ def build_market_analyst_v53_prompt(
         fd = fams[fk]
         mids = fd["mem_ids"]
         mid = next((m for m in mids if m.startswith("mem-")), mids[0] if mids else None)
-        if mid and mid not in selected_ev_ids and len(selected_ev_ids) < 3:
+        if not schema_constrained and mid and mid not in selected_ev_ids and len(selected_ev_ids) < 3:
             selected_ev_ids.append(mid)
-        mem_brief[fk] = f"{fd['prom']}/{fd['obs']},${fd['best_val_usd']:.0f},dd{fd['max_dd_pct']:.1f}%"
+        mem_key = _compact_tested_signature(fk) if schema_constrained else fk
+        mem_brief[mem_key] = f"{fd['prom']}/{fd['obs']},${fd['best_val_usd']:.0f},dd{fd['max_dd_pct']:.1f}%"
 
     user_obj: dict[str, Any] = {
         "ev": selected_ev_ids,
@@ -401,7 +442,11 @@ def build_market_analyst_v53_prompt(
         "tfs": tf_compact,
         "mem": mem_brief,
     }
-    safe_obj = _sanitize_bounded_objective(research_objective, max_chars=56)
+    safe_obj = (
+        _sanitize_bounded_objective(research_objective, max_chars=MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES, allow_truncation=False)
+        if schema_constrained
+        else _sanitize_bounded_objective(research_objective, max_chars=56, allow_truncation=True)
+    )
     if safe_obj:
         user_obj["obj"] = safe_obj
 
@@ -415,23 +460,33 @@ def build_strategy_researcher_v53_prompt(
     a1_out: dict[str, Any],
     *,
     research_objective: str | None = None,
+    schema_constrained: bool = False,
 ) -> tuple[str, str]:
     """Agent 2 (`strategy_researcher`, ROLE_LIMIT=3000): 16-key + 16-key proposal with >=1,040 tok headroom."""
-    system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} 1 UNSEEN XAUUSD idea(no tested/mean_rev/M15/code);USD. "
-        f"{MINIFIED_JSON_FORMAT_RULE} "
-        f'Str:agent_identity="strategy_researcher",schema_version="{CONTRACT_SCHEMA_VERSION}",'
-        "proposed_research_action,baseline_reference,single_changed_factor,falsification_criteria(>=10c). "
-        f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),"
-        "limitations(1-2),contradictions([]),risk_concerns(1-2). "
-        "Num:confidence(0..1),required_sample_size(int>=30). "
-        'Obj:handoff={"next_role":"risk_analyst","summary":"str","required_checks":["s1","s2"]},'
-        "proposal={16 keys:Str proposal_id,hypothesis_id,research_family,strategy_name(prims),"
-        'instrument="XAUUSD",timeframe("H1"|"H4"),permitted_partition="validation_previously_exposed",'
-        'falsification_criteria,rationale(>=10c),requested_execution_authority="research_only_no_broker_orders";'
-        "Obj strategy_params(prims,!tested);StrArr referenced_evidence_ids(ev);"
-        "Bool require_protective_stop=true;Int planned_trials=1;Float stop_atr_mult(1.5-3),max_risk_per_trade_pct(0.2-0.5)}."
-    )
+    if schema_constrained:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} Role:strategy_researcher. Propose 1 UNSEEN XAUUSD idea(M15/H1/H4, "
+            "approved prims only, !tested, no code/deploy). Ensure research_family==strategy_name, "
+            "exit_window<entry_window or fast<slow, min_vol<max_vol, stop_atr_mult 1.5-3.0, max_risk_per_trade_pct 0.2-0.5, "
+            "falsification_criteria>=10c, rationale>=10c. "
+            "Output 1 compact single-line JSON (zero newlines/indent, <=70c/str, 2 findings, 1-2 uncertainty/limitations/risk, contradictions=[])."
+        )
+    else:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} 1 UNSEEN XAUUSD idea(no tested/mean_rev/M15/code);USD. "
+            f"{MINIFIED_JSON_FORMAT_RULE} "
+            f'Str:agent_identity="strategy_researcher",schema_version="{CONTRACT_SCHEMA_VERSION}",'
+            "proposed_research_action,baseline_reference,single_changed_factor,falsification_criteria(>=10c). "
+            f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),"
+            "limitations(1-2),contradictions([]),risk_concerns(1-2). "
+            "Num:confidence(0..1),required_sample_size(int>=30). "
+            'Obj:handoff={"next_role":"risk_analyst","summary":"str","required_checks":["s1","s2"]},'
+            "proposal={16 keys:Str proposal_id,hypothesis_id,research_family,strategy_name(prims),"
+            'instrument="XAUUSD",timeframe("H1"|"H4"),permitted_partition="validation_previously_exposed",'
+            'falsification_criteria,rationale(>=10c),requested_execution_authority="research_only_no_broker_orders";'
+            "Obj strategy_params(prims,!tested);StrArr referenced_evidence_ids(ev);"
+            "Bool require_protective_stop=true;Int planned_trials=1;Float stop_atr_mult(1.5-3),max_risk_per_trade_pct(0.2-0.5)}."
+        )
 
     prims = {
         "dir": "bidirectional|long_only|short_only",
@@ -443,7 +498,7 @@ def build_strategy_researcher_v53_prompt(
     tested_focus = [
         _compact_tested_signature(s)
         for s in bundle["tested_signatures"]
-        if any(s.startswith(p + "@H1") or s.startswith(p + "@H4") for p in prim_names)
+        if any(s.startswith(p + "@H1") or s.startswith(p + "@H4") or s.startswith(p + "@M15") for p in prim_names)
     ][:2]
     short_refs = [r for r in a1_out["evidence_references"] if isinstance(r, str) and len(r) <= 28]
     ev_ids = _select_compact_ev_ids(
@@ -461,7 +516,11 @@ def build_strategy_researcher_v53_prompt(
         "prims": prims,
         "tested": tested_focus,
     }
-    safe_obj = _sanitize_bounded_objective(research_objective, max_chars=52)
+    safe_obj = (
+        _sanitize_bounded_objective(research_objective, max_chars=MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES, allow_truncation=False)
+        if schema_constrained
+        else _sanitize_bounded_objective(research_objective, max_chars=52, allow_truncation=True)
+    )
     if safe_obj:
         user_obj["obj"] = safe_obj
 
@@ -470,19 +529,31 @@ def build_strategy_researcher_v53_prompt(
     return system_prompt, user_prompt
 
 
-def build_risk_analyst_v53_prompt(bundle: dict[str, Any], a2_out: dict[str, Any]) -> tuple[str, str]:
+def build_risk_analyst_v53_prompt(
+    bundle: dict[str, Any],
+    a2_out: dict[str, Any],
+    *,
+    schema_constrained: bool = False,
+) -> tuple[str, str]:
     """Agent 3 (`risk_analyst`, ROLE_LIMIT=2000): Pydantic-derived 13-key risk audit contract."""
-    system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} Audit Agent2:stops,sizing,DD,1.5x/2x costs,n>=30,N_trials;det engine authoritative;USD. "
-        f"{MINIFIED_JSON_FORMAT_RULE} "
-        f'Str:agent_identity="risk_analyst",schema_version="{CONTRACT_SCHEMA_VERSION}",'
-        "proposed_research_action,"
-        'risk_verdict("APPROVE_FOR_BOUNDED_RESEARCH_ONLY"|"REVISE_BEFORE_RESEARCH"|"REJECT_INFEASIBLE"). '
-        f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),"
-        "limitations(1-2),contradictions([]),risk_concerns(2:DD,costs). "
-        "Num:confidence(0..1). Bool:deterministic_risk_engine_authoritative=true. "
-        'Obj:handoff={"next_role":"deterministic_validator","summary":"str","required_checks":["s1","s2"]}.'
-    )
+    if schema_constrained:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} Role:risk_analyst. Audit Agent2:stops,sizing,DD<=5%,1.5x/2x costs,n>=30,N_trials; "
+            "det risk engine authoritative;USD. Output 1 compact single-line JSON (zero newlines/indent, <=65c/str, "
+            "2 findings, 1-2 uncertainty/limitations, 2 risk_concerns, contradictions=[])."
+        )
+    else:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} Audit Agent2:stops,sizing,DD,1.5x/2x costs,n>=30,N_trials;det engine authoritative;USD. "
+            f"{MINIFIED_JSON_FORMAT_RULE} "
+            f'Str:agent_identity="risk_analyst",schema_version="{CONTRACT_SCHEMA_VERSION}",'
+            "proposed_research_action,"
+            'risk_verdict("APPROVE_FOR_BOUNDED_RESEARCH_ONLY"|"REVISE_BEFORE_RESEARCH"|"REJECT_INFEASIBLE"). '
+            f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),"
+            "limitations(1-2),contradictions([]),risk_concerns(2:DD,costs). "
+            "Num:confidence(0..1). Bool:deterministic_risk_engine_authoritative=true. "
+            'Obj:handoff={"next_role":"deterministic_validator","summary":"str","required_checks":["s1","s2"]}.'
+        )
 
     prop = a2_out["proposal"]
     a2_ho = a2_out.get("handoff") or {}
@@ -513,21 +584,31 @@ def build_backtest_reviewer_v53_prompt(
     bt_res: dict[str, Any],
     dsr_val: float | None,
     n_trials_after: int,
+    *,
+    schema_constrained: bool = False,
 ) -> tuple[str, str]:
     """Agent 4 (`backtest_reviewer`, ROLE_LIMIT=3000): Pydantic-derived 13-key deterministic metric review."""
-    system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} Review ONLY authoritative det metrics;cite exact train/val/1.5x/2x/bench/stats;"
-        f"never fabricate/override qualification;distinguish dev vs independent proof;USD. "
-        f"{MINIFIED_JSON_FORMAT_RULE} "
-        f'Str:agent_identity="backtest_reviewer",schema_version="{CONTRACT_SCHEMA_VERSION}",'
-        "proposed_research_action,"
-        'review_verdict("INCONCLUSIVE_INSUFFICIENT_SAMPLE"|"INCONCLUSIVE_STATISTICAL_POWER"|'
-        '"REJECTED_FAILED_GATES"|"RESEARCH_CANDIDATE_PENDING_CONFIRMATION"). '
-        f"{ARRAY_TYPE_PREFIX}evidence_references(from ev incl ev:bt:phase_c_result),findings(3 plain sentences w/metrics),"
-        "uncertainty(1-2),limitations(2:dev,holdout),contradictions([]),risk_concerns(1-2). "
-        "Num:confidence(0..1). Bool:can_override_deterministic_qualification=false. "
-        'Obj:handoff={"next_role":"research_coordinator","summary":"str","required_checks":["s1","s2"]}.'
-    )
+    if schema_constrained:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} Role:backtest_reviewer. Review ONLY authoritative det metrics; cite exact "
+            "train/val/1.5x/2x/bench/stats; never fabricate or override qualification; distinguish dev vs independent proof; "
+            "include ev:bt:phase_c_result in evidence_references. Output 1 compact single-line JSON (zero newlines/indent, "
+            "<=70c/str, 2-3 findings, 1-2 uncertainty/risk, 2 limitations:dev&holdout, contradictions=[])."
+        )
+    else:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} Review ONLY authoritative det metrics;cite exact train/val/1.5x/2x/bench/stats;"
+            f"never fabricate/override qualification;distinguish dev vs independent proof;USD. "
+            f"{MINIFIED_JSON_FORMAT_RULE} "
+            f'Str:agent_identity="backtest_reviewer",schema_version="{CONTRACT_SCHEMA_VERSION}",'
+            "proposed_research_action,"
+            'review_verdict("INCONCLUSIVE_INSUFFICIENT_SAMPLE"|"INCONCLUSIVE_STATISTICAL_POWER"|'
+            '"REJECTED_FAILED_GATES"|"RESEARCH_CANDIDATE_PENDING_CONFIRMATION"). '
+            f"{ARRAY_TYPE_PREFIX}evidence_references(from ev incl ev:bt:phase_c_result),findings(3 plain sentences w/metrics),"
+            "uncertainty(1-2),limitations(2:dev,holdout),contradictions([]),risk_concerns(1-2). "
+            "Num:confidence(0..1). Bool:can_override_deterministic_qualification=false. "
+            'Obj:handoff={"next_role":"research_coordinator","summary":"str","required_checks":["s1","s2"]}.'
+        )
 
     ev_ids = _select_compact_ev_ids(["ev:bt:phase_c_result", *a2_out["evidence_references"]], limit=3)
     tm = bt_res["training_metrics"]
@@ -598,19 +679,28 @@ def build_research_coordinator_v53_prompt(
     a4_out: dict[str, Any],
     bt_res: dict[str, Any],
     n_trials_after: int,
+    *,
+    schema_constrained: bool = False,
 ) -> tuple[str, str]:
     """Agent 5 (`research_coordinator`, ROLE_LIMIT=2000): Pydantic-derived 16-key synthesis & memory governance."""
-    system_prompt = (
-        f"{RESEARCH_ONLY_SCOPE_RULE} Synthesize Agents1-4 & det results;govern memory;USD. "
-        f"{MINIFIED_JSON_FORMAT_RULE} "
-        f'Str:agent_identity="research_coordinator",schema_version="{CONTRACT_SCHEMA_VERSION}",'
-        "proposed_research_action,"
-        'strategy_eligibility("NO_VALIDATED_STRATEGY_AVAILABLE"|"INCONCLUSIVE"|"RESEARCH_CANDIDATE_ONLY"). '
-        f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),limitations(2),"
-        "contradictions([]),risk_concerns(1-2),consensus(2),disagreements(0-2). "
-        "Num:confidence(0..1). Bool:can_promote_strategy=false,can_authorize_execution_grant=false. "
-        'Obj:handoff={"next_role":"operator_review","summary":"str","required_checks":["s1","s2"]}.'
-    )
+    if schema_constrained:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} Role:research_coordinator. Synthesize Agents1-4 & det results; govern memory; "
+            "USD; never promote strategy or authorize execution. Output 1 compact single-line JSON (zero newlines/indent, "
+            "<=65c/str, 2 findings, 2 consensus, 0-2 disagreements, 1-2 uncertainty/risk, 2 limitations, contradictions=[])."
+        )
+    else:
+        system_prompt = (
+            f"{RESEARCH_ONLY_SCOPE_RULE} Synthesize Agents1-4 & det results;govern memory;USD. "
+            f"{MINIFIED_JSON_FORMAT_RULE} "
+            f'Str:agent_identity="research_coordinator",schema_version="{CONTRACT_SCHEMA_VERSION}",'
+            "proposed_research_action,"
+            'strategy_eligibility("NO_VALIDATED_STRATEGY_AVAILABLE"|"INCONCLUSIVE"|"RESEARCH_CANDIDATE_ONLY"). '
+            f"{ARRAY_TYPE_PREFIX}evidence_references(ev),findings(2),uncertainty(1-2),limitations(2),"
+            "contradictions([]),risk_concerns(1-2),consensus(2),disagreements(0-2). "
+            "Num:confidence(0..1). Bool:can_promote_strategy=false,can_authorize_execution_grant=false. "
+            'Obj:handoff={"next_role":"operator_review","summary":"str","required_checks":["s1","s2"]}.'
+        )
 
     ev_ids = _select_compact_ev_ids(["ev:bt:phase_c_result", *a4_out["evidence_references"]], limit=2)
     fail_short = [_compact_gate_code(g) for g in bt_res["qualification"].get("failed_gates", [])]
@@ -644,8 +734,8 @@ def build_phase_b2_diagnostic_prompt(pkg: dict[str, Any]) -> tuple[str, str]:
     """
     system_prompt = (
         f"{RESEARCH_ONLY_SCOPE_RULE} Synthetic diagnostic only (no live alpha). "
-        "Output 1 compact single-line minified JSON (no newlines/indentation, <=60c/str, max 2 items/list). "
-        "Use exact ev IDs, exact numeric_summary facts, 2 findings, 1-2 uncertainty/risk_concerns, "
+        "Output 1 compact single-line JSON on ONE line (ZERO newlines, ZERO indentation, ZERO markdown, <=55c/str, max 2 items/list). "
+        "Use exact ev IDs, exact numeric_summary facts, 2 short findings, 1 uncertainty, 1 risk_concern, "
         "2 limitations(synthetic_only,holdout_locked), contradictions=[]."
     )
     sf = pkg["summary_facts"]
@@ -688,24 +778,36 @@ def audit_prompt_against_v53_contract(
     schema_charged_in_prompt_tokens: bool | None = None,
     observed_schema_bytes_per_token: float | None = None,
     role_limit_override: int | None = None,
+    schema_constrained: bool = False,
 ) -> dict[str, Any]:
     """Audit a single agent prompt 1:1 against Pydantic-derived v5.3 spec & conservative byte headroom."""
     verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
 
     derived = DERIVED_CONTRACT_SPECS[role]
-    missing_fields = [k for k in derived["all_fields"] if k not in system_prompt]
+    schema_blob = (
+        json.dumps(response_format, sort_keys=True, separators=(",", ":"))
+        if (schema_constrained and response_format is not None)
+        else ""
+    )
+    audit_surface = schema_blob if schema_blob else system_prompt
+
+    missing_fields = [k for k in derived["all_fields"] if k not in audit_surface]
     if derived.get("nested_proposal"):
         for pk in derived["nested_proposal"]["all_fields"]:
-            if pk not in system_prompt:
+            if pk not in audit_surface:
                 missing_fields.append(f"proposal.{pk}")
 
-    missing_enums = [e for e in derived["required_enums"] if e not in system_prompt]
-    has_schema_version = CONTRACT_SCHEMA_VERSION in system_prompt
-    has_array_disambiguation = ARRAY_TYPE_PREFIX in system_prompt
+    missing_enums = [e for e in derived["required_enums"] if e not in audit_surface]
+    has_schema_version = CONTRACT_SCHEMA_VERSION in audit_surface
+    has_array_disambiguation = True if schema_blob else (ARRAY_TYPE_PREFIX in system_prompt)
     has_research_only_scope = RESEARCH_ONLY_SCOPE_RULE in system_prompt
-    has_minified_format = MINIFIED_JSON_FORMAT_RULE in system_prompt
+    has_minified_format = (
+        ("single-line JSON" in system_prompt)
+        if schema_blob
+        else (MINIFIED_JSON_FORMAT_RULE in system_prompt)
+    )
     has_ambiguous_bracket_shorthand = "[str]" in system_prompt
-    missing_array_fields = [af for af in derived["string_array_fields"] if af not in system_prompt]
+    missing_array_fields = [af for af in derived["string_array_fields"] if af not in audit_surface]
 
     est = estimate_input_for_model(system_prompt, user_prompt, model=model)
     if expected_estimator_method is not None and est.method != expected_estimator_method:

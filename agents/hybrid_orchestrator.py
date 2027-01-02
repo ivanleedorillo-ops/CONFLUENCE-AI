@@ -922,6 +922,7 @@ def run_phase_b2_structured_diagnostic(
         "market_analyst",
         model=model,
         expected_numeric_facts=pkg["expected_numeric_facts"],
+        allowed_evidence_ids=tuple(sorted(pkg["evidence_ids"])),
         schema_name_override="market_analyst",
     )
     prompt_bytes = len(sys_p.encode("utf-8")) + len(usr_p.encode("utf-8"))
@@ -1115,12 +1116,15 @@ def run_phase_b2_structured_diagnostic(
                 "assembled_whitespace_bytes": tr_len.get("assembled_whitespace_bytes"),
                 "assembled_whitespace_ratio": tr_len.get("assembled_whitespace_ratio"),
                 "assembled_newline_count": tr_len.get("assembled_newline_count"),
+                "whitespace_loop_suspected": bool(tr_len.get("whitespace_loop_suspected", False)),
                 "bytes_per_completion_token": tr_len.get("bytes_per_completion_token"),
                 "message": (
                     f"Phase B.2 response truncated by provider at max_tokens "
                     f"(finish_reason=length, completion_tokens={usage_rec.completion_tokens}/"
                     f"{usage_rec.effective_max_tokens}, assembled_bytes={tr_len.get('assembled_content_bytes')}, "
-                    f"whitespace_ratio={tr_len.get('assembled_whitespace_ratio')})."
+                    f"whitespace_ratio={tr_len.get('assembled_whitespace_ratio')}, "
+                    f"newlines={tr_len.get('assembled_newline_count')}, "
+                    f"whitespace_loop_suspected={bool(tr_len.get('whitespace_loop_suspected', False))})."
                 ),
             }
         else:
@@ -1326,16 +1330,28 @@ def run_phase_b2_structured_diagnostic(
             "reserved_tokens": int(usage_rec.reserved_tokens) if usage_rec else 0,
             "effective_max_tokens": int(usage_rec.effective_max_tokens) if usage_rec else 0,
             "tokens_estimated": bool(usage_rec.tokens_estimated) if usage_rec else None,
+            "first_byte_ms": trace.get("first_byte_ms"),
             "first_content_ms": trace.get("first_content_ms"),
             "total_ms": trace.get("total_ms"),
+            "total_latency_ms": trace.get("total_ms"),
+            "max_idle_ms": trace.get("max_idle_ms"),
             "sse_events": trace.get("sse_events_received"),
+            "sse_event_count": trace.get("sse_events_received"),
             "content_chunks": trace.get("content_chunks_received"),
+            "content_chunk_count": trace.get("content_chunks_received"),
             "reasoning_only_events": trace.get("reasoning_only_events_received"),
             "assembled_content_bytes": trace.get("assembled_content_bytes"),
             "assembled_whitespace_bytes": trace.get("assembled_whitespace_bytes"),
             "assembled_whitespace_ratio": trace.get("assembled_whitespace_ratio"),
             "assembled_newline_count": trace.get("assembled_newline_count"),
+            "whitespace_loop_suspected": bool(trace.get("whitespace_loop_suspected", False)),
             "bytes_per_completion_token": trace.get("bytes_per_completion_token"),
+            "normalization_classification": (
+                "OUTPUT_TRUNCATED"
+                if (usage_rec is not None and usage_rec.finish_reason == "length")
+                else (audit.normalization_classification if audit is not None else trace.get("normalization_classification"))
+            ),
+            "validation_error_category": failure_classification,
             "retry_attempts": int(provider.budget.retry_attempts) if provider else 0,
         },
         "validation": audit.to_audit_dict() if audit is not None else None,
@@ -1857,16 +1873,24 @@ def run_hybrid_five_agent_session(
 
             rf_spec: dict[str, Any] | None = None
             if use_provider_structured_schema:
+                try:
+                    usr_ev_list = json.loads(usr_p).get("ev")
+                except Exception:
+                    usr_ev_list = None
+                prompt_ev_tuple = tuple(
+                    sorted({str(e).strip() for e in (usr_ev_list or []) if isinstance(e, str) and str(e).strip() in allowed_refs})
+                )
                 rf_spec = build_provider_response_format_for_role(
                     role,  # type: ignore[arg-type]
                     model=model,
                     expected_numeric_facts=expected_numeric if role == "market_analyst" else None,
+                    allowed_evidence_ids=prompt_ev_tuple if prompt_ev_tuple else tuple(sorted(allowed_refs)),
                     allowed_strategy_names=(
                         ("mtf_confluence", "breakout", "volatility_filtered_trend", "trend_continuation", "breakout_retest")
                         if role == "strategy_researcher"
                         else None
                     ),
-                    allowed_timeframes=("H1", "H4"),
+                    allowed_timeframes=("M15", "H1", "H4"),
                 )
 
             hr = audit_prompt_against_v53_contract(
@@ -1879,6 +1903,7 @@ def run_hybrid_five_agent_session(
                 response_format=rf_spec["response_format"] if rf_spec else None,
                 schema_charged_in_prompt_tokens=eff_schema_charged_in_prompt if rf_spec else None,
                 observed_schema_bytes_per_token=obs_schema_bpt if rf_spec else None,
+                schema_constrained=bool(use_provider_structured_schema),
             )
             if rf_spec is not None:
                 hr["provider_schema_name"] = rf_spec["schema_name"]
@@ -2075,7 +2100,11 @@ def run_hybrid_five_agent_session(
 
         # Stage 2: Agent 1 — Market Analyst
         obj_context = clean_obj if clean_obj else None
-        s1, u1 = build_market_analyst_v53_prompt(bundle, research_objective=obj_context)
+        s1, u1 = build_market_analyst_v53_prompt(
+            bundle,
+            research_objective=obj_context,
+            schema_constrained=use_provider_structured_schema,
+        )
         a1_out, _ = _run_agent(
             "MARKET_ANALYST",
             "market_analyst",
@@ -2088,7 +2117,12 @@ def run_hybrid_five_agent_session(
         )
 
         # Stage 3: Agent 2 — Strategy Researcher
-        s2, u2 = build_strategy_researcher_v53_prompt(bundle, a1_out, research_objective=obj_context)
+        s2, u2 = build_strategy_researcher_v53_prompt(
+            bundle,
+            a1_out,
+            research_objective=obj_context,
+            schema_constrained=use_provider_structured_schema,
+        )
         a2_out, _ = _run_agent(
             "STRATEGY_RESEARCHER",
             "strategy_researcher",
@@ -2100,7 +2134,11 @@ def run_hybrid_five_agent_session(
         )
 
         # Stage 4: Agent 3 — Risk Analyst
-        s3, u3 = build_risk_analyst_v53_prompt(bundle, a2_out)
+        s3, u3 = build_risk_analyst_v53_prompt(
+            bundle,
+            a2_out,
+            schema_constrained=use_provider_structured_schema,
+        )
         a3_out, _ = _run_agent(
             "RISK_ANALYST",
             "risk_analyst",
@@ -2324,7 +2362,14 @@ def run_hybrid_five_agent_session(
         )
 
         # Stage 7: Agent 4 — Backtest Reviewer
-        s4, u4 = build_backtest_reviewer_v53_prompt(a2_out, a3_out, bt_result, dsr_prob, n_trials_after)
+        s4, u4 = build_backtest_reviewer_v53_prompt(
+            a2_out,
+            a3_out,
+            bt_result,
+            dsr_prob,
+            n_trials_after,
+            schema_constrained=use_provider_structured_schema,
+        )
         a4_out, _ = _run_agent(
             "BACKTEST_REVIEWER",
             "backtest_reviewer",
@@ -2336,7 +2381,15 @@ def run_hybrid_five_agent_session(
         )
 
         # Stage 8: Agent 5 — Research Coordinator
-        s5, u5 = build_research_coordinator_v53_prompt(a1_out, a2_out, a3_out, a4_out, bt_result, n_trials_after)
+        s5, u5 = build_research_coordinator_v53_prompt(
+            a1_out,
+            a2_out,
+            a3_out,
+            a4_out,
+            bt_result,
+            n_trials_after,
+            schema_constrained=use_provider_structured_schema,
+        )
         a5_out, _ = _run_agent(
             "RESEARCH_COORDINATOR",
             "research_coordinator",
