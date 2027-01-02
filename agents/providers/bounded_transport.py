@@ -216,6 +216,13 @@ WORKFLOW_MARKER_SCHEMA_V1 = "nvidia-workflow-verified-v1"
 STREAMING_MARKER_COMPAT_VERSION = "bounded-sse-v2.1.3-diag-obs"
 _MARKER_MODEL_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+$")
 
+RESPONSE_MODE_JSON_SCHEMA_STRICT = "response_format_json_schema_strict"
+RESPONSE_MODE_JSON_OBJECT_COMPACT = "response_format_json_object_compact_semantic_v1"
+APPROVED_STRUCTURED_RESPONSE_MODES: tuple[str, ...] = (
+    RESPONSE_MODE_JSON_SCHEMA_STRICT,
+    RESPONSE_MODE_JSON_OBJECT_COMPACT,
+)
+
 # Explicit per-model capability registry separating documented capabilities, offline
 # implementation status, and live-verified status. Unapproved models fail closed.
 MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
@@ -226,13 +233,27 @@ MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
         "format": "chat/completions",
         "reasoning": {"chat_template_kwargs": {"enable_thinking": False}},
         "output_parameter": "max_tokens",
+        "preferred_response_mode": RESPONSE_MODE_JSON_SCHEMA_STRICT,
         "documented_capabilities": {
             "streaming": True,
             "stream_include_usage": True,
             "reasoning_controls": ["chat_template_kwargs.enable_thinking=false"],
             "structured_output": True,
+            "prompt_only_json": True,
+            "response_format_json_object": True,
             "response_format_json_schema": True,
+            "compact_semantic_contracts": True,
             "context_limit": "UNKNOWN",
+        },
+        "capability_verification_dimensions": {
+            "streaming_transport": "REQUIRES_VALID_MODEL_MARKER",
+            "authoritative_usage_reporting": "REQUIRES_VALID_MODEL_MARKER",
+            "prompt_only_json_generation": "OFFLINE_VERIFIED",
+            "json_object_mode": "IMPLEMENTED_OFFLINE_UNVERIFIED_LIVE",
+            "strict_json_schema_generation": "IMPLEMENTED_OFFLINE_UNVERIFIED_LIVE",
+            "compact_semantic_contract_generation": "IMPLEMENTED_OFFLINE_UNVERIFIED_LIVE",
+            "five_agent_workflow": "REQUIRES_VALID_WORKFLOW_MARKER",
+            "dashboard_hybrid_research": "REQUIRES_ALL_THREE_MARKERS",
         },
         "offline_implementation_status": "IMPLEMENTED_AND_TESTED",
         "live_verified_status": "REQUIRES_VALID_MODEL_MARKER",
@@ -249,6 +270,7 @@ MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
         "format": "chat/completions",
         "reasoning": {"chat_template_kwargs": {"enable_thinking": False}},
         "output_parameter": "max_tokens",
+        "preferred_response_mode": RESPONSE_MODE_JSON_OBJECT_COMPACT,
         "documented_capabilities": {
             "streaming": True,
             "stream_include_usage": True,
@@ -257,16 +279,32 @@ MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
                 "reasoning_budget",
             ],
             "structured_output": True,
+            "prompt_only_json": True,
+            "response_format_json_object": True,
             "response_format_json_schema": True,
+            "compact_semantic_contracts": True,
             "context_limit": "UP_TO_1M_DOCUMENTED_HOSTED_CAP_UNVERIFIED",
+        },
+        "capability_verification_dimensions": {
+            "streaming_transport": "REQUIRES_VALID_MODEL_MARKER",
+            "authoritative_usage_reporting": "REQUIRES_VALID_MODEL_MARKER",
+            "prompt_only_json_generation": "LIVE_VERIFIED_DIAGNOSTIC_ONLY_REQ_5FCF8F26AE74",
+            "json_object_mode": "REQUIRES_MODE_SPECIFIC_MARKER",
+            "strict_json_schema_generation": "FAILED_LIVE_WHITESPACE_TRUNCATION_REQ_D115759C31A8",
+            "compact_semantic_contract_generation": "REQUIRES_MODE_SPECIFIC_MARKER",
+            "five_agent_workflow": "REQUIRES_VALID_WORKFLOW_MARKER",
+            "dashboard_hybrid_research": "REQUIRES_ALL_THREE_MARKERS",
         },
         "offline_implementation_status": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
         "live_verified_status": "UNVERIFIED_DIAGNOSTIC_ONLY",
         "streaming": "IMPLEMENTED_OFFLINE_PENDING_LIVE_DIAGNOSTIC",
-        "structured_output": "VALIDATED_LOCAL_NORMALIZER_V53_AND_JSON_SCHEMA_ADAPTER_OFFLINE",
+        "structured_output": "JSON_OBJECT_COMPACT_SEMANTIC_PREFERRED_JSON_SCHEMA_PRESERVED",
         "usage_reporting": "STREAM_INCLUDE_USAGE_PENDING_LIVE_VERIFICATION",
         "context_limit": "UP_TO_1M_DOCUMENTED_HOSTED_CAP_UNVERIFIED",
-        "provenance": "NVIDIA NIM / docs.nvidia.com & build.nvidia.com documentation plus 2026-12-25 catalog listing; hosted response_format json_schema requires Phase B.2 marker.",
+        "provenance": (
+            "NVIDIA NIM docs.nvidia.com & build.nvidia.com documentation; live Phase B.2/B.2b strict json_schema "
+            "truncated with 42.54% whitespace on hosted endpoint -> Operation Synapse IV prefers json_object + compact semantic contracts."
+        ),
     },
 }
 
@@ -280,6 +318,14 @@ def get_model_capabilities(model: str | None) -> dict[str, Any] | None:
     if not isinstance(model, str) or not model.strip():
         return None
     return MODEL_CAPABILITIES.get(model.strip())
+
+
+def get_preferred_response_mode(model: str | None) -> str:
+    """Return the registry-configured preferred structured response mode for an approved model."""
+    caps = get_model_capabilities(model)
+    if caps is None:
+        return RESPONSE_MODE_JSON_SCHEMA_STRICT
+    return str(caps.get("preferred_response_mode") or RESPONSE_MODE_JSON_SCHEMA_STRICT)
 
 
 def streaming_verification_marker_slug(model: str) -> str:
@@ -451,9 +497,26 @@ def verify_model_streaming_marker(
     }
 
 
-def structured_output_verification_marker_rel(model: str) -> Path:
-    """Return the model-isolated checkpoint path proving Phase B.2 structured `json_schema` compatibility."""
-    return MODEL_STRUCTURED_OUTPUT_MARKERS_DIR_REL / f"{streaming_verification_marker_slug(model)}.json"
+def structured_output_verification_marker_rel(
+    model: str,
+    *,
+    structured_output_mode: str = RESPONSE_MODE_JSON_SCHEMA_STRICT,
+) -> Path:
+    """Return the model-and-mode-isolated checkpoint path proving structured response compatibility.
+
+    Strict mode isolation (Operation Synapse IV Section 12):
+      - `response_format_json_schema_strict` -> `<slug>.json` (preserves existing V2.2.0-rc1/rc2 layout)
+      - `response_format_json_object_compact_semantic_v1` -> `<slug>__json_object_compact_semantic_v1.json`
+    One mode's marker can NEVER authorize another response-generation mode.
+    """
+    mode = str(structured_output_mode or RESPONSE_MODE_JSON_SCHEMA_STRICT).strip()
+    slug = streaming_verification_marker_slug(model)
+    if mode == RESPONSE_MODE_JSON_SCHEMA_STRICT:
+        return MODEL_STRUCTURED_OUTPUT_MARKERS_DIR_REL / f"{slug}.json"
+    if mode == RESPONSE_MODE_JSON_OBJECT_COMPACT:
+        return MODEL_STRUCTURED_OUTPUT_MARKERS_DIR_REL / f"{slug}__json_object_compact_semantic_v1.json"
+    safe_suffix = re.sub(r"[^A-Za-z0-9._\-]", "_", mode)
+    return MODEL_STRUCTURED_OUTPUT_MARKERS_DIR_REL / f"{slug}__{safe_suffix}.json"
 
 
 def build_model_structured_output_marker(
@@ -483,21 +546,34 @@ def build_model_structured_output_marker(
     endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
     transport_profile: str = "streaming_diagnostic",
     generation_parameters: dict[str, Any] | None = None,
+    structured_output_mode: str = RESPONSE_MODE_JSON_SCHEMA_STRICT,
+    compact_contract_version: str | None = None,
+    prompt_contract_version: str | None = None,
+    validation_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """Construct an immutable, model-isolated Phase B.2 structured-output verification proof."""
+    """Construct an immutable, model-and-mode-isolated Phase B.2 / B.2c verification proof."""
+    mode = str(structured_output_mode or RESPONSE_MODE_JSON_SCHEMA_STRICT).strip()
+    is_compact = mode == RESPONSE_MODE_JSON_OBJECT_COMPACT
     return {
         "schema_version": STRUCTURED_OUTPUT_MARKER_SCHEMA_V1,
         "verified": True,
-        "verification_phase": "PHASE_B2_STRUCTURED_SCHEMA_DIAGNOSTIC",
+        "verification_phase": (
+            "PHASE_B2C_JSON_OBJECT_COMPACT_SEMANTIC_DIAGNOSTIC"
+            if is_compact
+            else "PHASE_B2_STRUCTURED_SCHEMA_DIAGNOSTIC"
+        ),
         "provider": str(provider).strip().lower(),
         "model": str(model).strip(),
         "endpoint": str(endpoint).strip(),
         "transport_profile": str(transport_profile).strip(),
         "transport_compatibility_version": STREAMING_MARKER_COMPAT_VERSION,
         "contract_schema_version": str(contract_schema_version).strip(),
-        "structured_output_mode": "response_format_json_schema_strict",
+        "compact_contract_version": compact_contract_version,
+        "prompt_contract_version": prompt_contract_version,
+        "structured_output_mode": mode,
         "schema_name": str(schema_name).strip(),
         "schema_sha256": str(schema_sha256).strip(),
+        "validation_fingerprint": str(validation_fingerprint or schema_sha256).strip(),
         "schema_bytes": int(schema_bytes),
         "prompt_bytes": int(prompt_bytes),
         "reasoning_config": dict(reasoning_config),
@@ -527,7 +603,12 @@ def build_model_structured_output_marker(
         "zero_retries_verified": True,
         "broker_execution_authority": "DENIED",
         "note": (
-            "Demonstrates response_format json_schema compatibility for this verified model, endpoint, "
+            "Demonstrates response_format json_object + compact semantic contract compatibility for this "
+            "exact model, endpoint, prompt version, and validation fingerprint. Does NOT claim strict "
+            "provider-side json_schema enforcement; strict local compact + Pydantic v5.3 + Evidence Guard "
+            "validation remain mandatory."
+            if is_compact
+            else "Demonstrates response_format json_schema compatibility for this verified model, endpoint, "
             "schema fingerprint, and transport configuration. Does NOT claim guaranteed provider-side "
             "grammar enforcement across all future requests; strict local Pydantic v5.3 and Evidence Guard "
             "validation remain mandatory."
@@ -543,18 +624,20 @@ def verify_model_structured_output_marker(
     endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
     contract_version: str = "confluence-agent-contract-v5.3",
     expected_reasoning_config: dict[str, Any] | None = None,
+    expected_structured_output_mode: str = RESPONSE_MODE_JSON_SCHEMA_STRICT,
 ) -> dict[str, Any]:
-    """Verify a model-isolated Phase B.2 structured-output marker; never inherited across models."""
+    """Verify a model-and-mode-isolated Phase B.2/B.2c marker; never inherited across models or modes."""
     req_model = str(model or "").strip()
     if get_model_capabilities(req_model) is None:
         return {"valid": False, "reason": "unapproved_model", "marker_path": None, "marker": None}
 
-    rel = structured_output_verification_marker_rel(req_model)
+    exp_mode = str(expected_structured_output_mode or RESPONSE_MODE_JSON_SCHEMA_STRICT).strip()
+    rel = structured_output_verification_marker_rel(req_model, structured_output_mode=exp_mode)
     p = storage.resolve_safe_path(rel)
     if not p.is_file():
         return {
             "valid": False,
-            "reason": "missing_structured_output_verification_marker",
+            "reason": f"missing_structured_output_verification_marker:{exp_mode}",
             "marker_path": rel.as_posix(),
             "marker": None,
         }
@@ -588,7 +671,7 @@ def verify_model_structured_output_marker(
         mismatches.append("endpoint_mismatch")
     if str(data.get("contract_schema_version") or "").strip() != str(contract_version).strip():
         mismatches.append("contract_version_mismatch")
-    if data.get("structured_output_mode") != "response_format_json_schema_strict":
+    if str(data.get("structured_output_mode") or "").strip() != exp_mode:
         mismatches.append("structured_output_mode_mismatch")
     if data.get("stream_include_usage_verified") is not True:
         mismatches.append("stream_usage_unverified")
@@ -639,8 +722,10 @@ def build_model_workflow_marker(
     memory_entry_id: str | None,
     provider: str = "nvidia_nim",
     endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
+    structured_output_mode: str = RESPONSE_MODE_JSON_SCHEMA_STRICT,
+    compact_contract_version: str | None = None,
 ) -> dict[str, Any]:
-    """Construct an immutable, model-isolated Phase C five-agent workflow verification proof."""
+    """Construct an immutable, model-and-mode-isolated Phase C five-agent workflow verification proof."""
     return {
         "schema_version": WORKFLOW_MARKER_SCHEMA_V1,
         "verified": True,
@@ -651,6 +736,8 @@ def build_model_workflow_marker(
         "transport_profile": STREAMING_RESEARCH.name,
         "transport_compatibility_version": STREAMING_MARKER_COMPAT_VERSION,
         "contract_schema_version": str(contract_schema_version).strip(),
+        "compact_contract_version": compact_contract_version,
+        "structured_output_mode": str(structured_output_mode or RESPONSE_MODE_JSON_SCHEMA_STRICT).strip(),
         "prompt_contract_version": str(prompt_contract_version).strip(),
         "reasoning_config": dict(reasoning_config),
         "authorization_id": str(authorization_id).strip(),
@@ -669,8 +756,8 @@ def build_model_workflow_marker(
         "zero_retries_verified": True,
         "broker_execution_authority": "DENIED",
         "note": (
-            "Model-isolated live Phase C five-agent workflow proof; unlocks dashboard NVIDIA Hybrid "
-            "Research strictly for this exact model under explicit two-step operator authorization."
+            "Model-and-mode-isolated live Phase C five-agent workflow proof; unlocks dashboard NVIDIA Hybrid "
+            "Research strictly for this exact model and verified response mode under explicit two-step operator authorization."
         ),
     }
 
@@ -683,8 +770,9 @@ def verify_model_workflow_marker(
     endpoint: str = DEFAULT_NVIDIA_CHAT_ENDPOINT,
     contract_version: str = "confluence-agent-contract-v5.3",
     expected_reasoning_config: dict[str, Any] | None = None,
+    expected_structured_output_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Verify a model-isolated Phase C five-agent workflow marker; never inherited across models."""
+    """Verify a model-and-mode-isolated Phase C five-agent workflow marker; never inherited across models or modes."""
     req_model = str(model or "").strip()
     if get_model_capabilities(req_model) is None:
         return {"valid": False, "reason": "unapproved_model", "marker_path": None, "marker": None}
@@ -728,6 +816,10 @@ def verify_model_workflow_marker(
         mismatches.append("endpoint_mismatch")
     if str(data.get("contract_schema_version") or "").strip() != str(contract_version).strip():
         mismatches.append("contract_version_mismatch")
+    if expected_structured_output_mode is not None:
+        marker_mode = str(data.get("structured_output_mode") or "").strip()
+        if marker_mode != str(expected_structured_output_mode).strip():
+            mismatches.append("workflow_structured_output_mode_mismatch")
     if data.get("zero_retries_verified") is not True:
         mismatches.append("zero_retries_unverified")
     if int(data.get("agents_completed") or 0) != 5:

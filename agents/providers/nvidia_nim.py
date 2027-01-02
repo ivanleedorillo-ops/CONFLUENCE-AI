@@ -44,6 +44,8 @@ from agents.providers.bounded_transport import (
     MODEL_CAPABILITIES,
     RESEARCH,
     RESEARCH_V52,
+    RESPONSE_MODE_JSON_OBJECT_COMPACT,
+    RESPONSE_MODE_JSON_SCHEMA_STRICT,
     ROLE_LIMITS,
     RequestProfile,
     STREAMING_DIAGNOSTIC,
@@ -1172,15 +1174,24 @@ class NvidiaNimProvider:
 
         rf_schema_bytes = 0
         rf_schema_sha256: str | None = None
+        rf_type: str | None = None
         if response_format is not None:
-            if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
-                raise ValueError("response_format must use OpenAI-compatible {'type': 'json_schema', 'json_schema': {...}}.")
-            js_block = response_format.get("json_schema")
-            if not isinstance(js_block, dict) or not isinstance(js_block.get("schema"), dict) or not js_block["schema"]:
-                raise ValueError("response_format.json_schema.schema must be a non-empty JSON Schema object.")
-            sch_chk = validate_provider_json_schema(js_block["schema"])
-            if not sch_chk["valid"]:
-                raise ValueError(f"Invalid provider JSON Schema rejected fail-closed: {sch_chk['errors']}")
+            if not isinstance(response_format, dict) or response_format.get("type") not in ("json_schema", "json_object"):
+                raise ValueError(
+                    "response_format must use OpenAI-compatible {'type': 'json_schema', 'json_schema': {...}} "
+                    "or {'type': 'json_object'}."
+                )
+            rf_type = str(response_format.get("type"))
+            if rf_type == "json_schema":
+                js_block = response_format.get("json_schema")
+                if not isinstance(js_block, dict) or not isinstance(js_block.get("schema"), dict) or not js_block["schema"]:
+                    raise ValueError("response_format.json_schema.schema must be a non-empty JSON Schema object.")
+                sch_chk = validate_provider_json_schema(js_block["schema"])
+                if not sch_chk["valid"]:
+                    raise ValueError(f"Invalid provider JSON Schema rejected fail-closed: {sch_chk['errors']}")
+            else:
+                if set(response_format.keys()) != {"type"}:
+                    raise ValueError("response_format type='json_object' forbids extraneous keys.")
             rf_raw = json.dumps(response_format, sort_keys=True, separators=(",", ":")).encode("utf-8")
             rf_schema_bytes = len(rf_raw)
             import hashlib as _hl
@@ -1318,15 +1329,21 @@ class NvidiaNimProvider:
                                     f"Live STREAMING_RESEARCH blocked for unverified model [{model}]: {marker_check['reason']}"
                                 )
                             if response_format is not None:
+                                exp_so_mode = (
+                                    RESPONSE_MODE_JSON_OBJECT_COMPACT
+                                    if rf_type == "json_object"
+                                    else RESPONSE_MODE_JSON_SCHEMA_STRICT
+                                )
                                 so_check = verify_model_structured_output_marker(
                                     self._storage,
                                     model=model,
                                     provider="nvidia_nim",
                                     endpoint=url,
+                                    expected_structured_output_mode=exp_so_mode,
                                 )
                                 if not so_check["valid"]:
                                     raise ExternalGrantError(
-                                        f"Live structured json_schema blocked for [{model}] without Phase B.2 marker: {so_check['reason']}"
+                                        f"Live structured {rf_type} blocked for [{model}] without mode-specific marker ({exp_so_mode}): {so_check['reason']}"
                                     )
                     if response_format is not None:
                         doc_caps = (
@@ -1334,9 +1351,10 @@ class NvidiaNimProvider:
                             if isinstance(model_caps, dict) and isinstance(model_caps.get("documented_capabilities"), dict)
                             else {}
                         )
-                        if not doc_caps.get("response_format_json_schema", False):
+                        cap_key = "response_format_json_object" if rf_type == "json_object" else "response_format_json_schema"
+                        if not doc_caps.get(cap_key, False):
                             raise ExternalGrantError(
-                                f"Structured response_format json_schema is unsupported for model [{model}] (no silent downgrade)."
+                                f"Structured response_format {rf_type} is unsupported for model [{model}] (no silent downgrade)."
                             )
                         payload["response_format"] = response_format
                     if profile not in APPROVED_CHAT_PROFILES:
@@ -1389,7 +1407,7 @@ class NvidiaNimProvider:
                     )
                     if response_format is not None:
                         bounded.trace.update(
-                            response_format_type="json_schema",
+                            response_format_type=rf_type or "json_schema",
                             response_format_schema_bytes=rf_schema_bytes,
                             response_format_schema_sha256=rf_schema_sha256,
                             schema_overhead_tokens=int(schema_overhead_tokens),
@@ -1658,7 +1676,8 @@ class NvidiaNimProvider:
                         if any(tok in err_blob for tok in ("chat_template_kwargs", "enable_thinking", "reasoning_budget")):
                             category = "unsupported_reasoning_parameter"
                         elif response_format is not None and any(
-                            tok in err_blob for tok in ("response_format", "json_schema", "schema", "grammar", "guided", "strict")
+                            tok in err_blob
+                            for tok in ("response_format", "json_schema", "json_object", "schema", "grammar", "guided", "strict")
                         ):
                             category = "unsupported_structured_output_parameter"
                         else:

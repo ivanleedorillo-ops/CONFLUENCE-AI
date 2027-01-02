@@ -46,6 +46,7 @@ from agents.structured_contracts import (
 from agents.token_architecture import estimate_input_for_model
 
 PHASE_C_PROMPT_CONTRACT_VERSION = "phase-c-prompts-v5.3.3"
+COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION = "phase-c-compact-prompts-v1.0"
 
 # Explicit research-only & pre-exposure scope rule embedded in all five prompts (Sections 8, 9)
 RESEARCH_ONLY_SCOPE_RULE = (
@@ -93,6 +94,16 @@ MIN_OUTPUT_HEADROOM_BY_ROLE: dict[AgentIdentity, int] = {
     "risk_analyst": 650,
     "backtest_reviewer": 1100,
     "research_coordinator": 650,
+}
+
+# Compact semantic v1 responses are ~120-250 tokens (~3x smaller than full 12-32 key v5.3 JSON);
+# conservative minimums still guarantee >= 3x output headroom even with a 520-byte verbatim objective.
+MIN_COMPACT_OUTPUT_HEADROOM_BY_ROLE: dict[AgentIdentity, int] = {
+    "market_analyst": 600,
+    "strategy_researcher": 700,
+    "risk_analyst": 600,
+    "backtest_reviewer": 850,
+    "research_coordinator": 600,
 }
 
 # Expected max bytes for sanitized handoff excerpts passed between agents
@@ -761,6 +772,341 @@ def build_phase_b2_diagnostic_prompt(pkg: dict[str, Any]) -> tuple[str, str]:
     user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
     verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
     return system_prompt, user_prompt
+
+
+def build_phase_b2c_compact_diagnostic_prompt(pkg: dict[str, Any]) -> tuple[str, str]:
+    """Build the Phase B.2c compact semantic diagnostic prompt paired with `response_format={"type":"json_object"}`.
+
+    Uses strictly synthetic diagnostic evidence (`synth-stream-diag-v53-001`) with a minimal 9-key flat
+    compact semantic contract (`CompactMarketAnalystDiagV1`). Python deterministically assembles the full
+    v5.3 metadata while the model provides genuine interpretation and exact numeric fact reproduction.
+    """
+    system_prompt = (
+        f"{RESEARCH_ONLY_SCOPE_RULE} Synthetic diagnostic only(no live alpha). "
+        "Return 1 compact JSON object with ONLY these exact keys(NO extra keys;plain string arrays ONLY,NEVER {} in arrays;<=70c/str):"
+        '{"findings":["short plain text"],"risks":["short risk"],"uncertainty":["short unc"],'
+        '"limitations":["synthetic_only","holdout_locked"],"evidence_refs":["exact_id_from_ev"],'
+        '"confidence":0.6,"next_action":"short bounded research step","handoff_summary":"short handoff",'
+        '"contradictions":[],"numeric_facts":{"validation_trades":28,"minimum_required_trades":30,"net_profit_usd":535.48,"max_drawdown_pct":1.57}}. '
+        "Copy exact numeric_facts from input and select evidence_refs ONLY from input ev."
+    )
+    sf = pkg["summary_facts"]
+    f1 = sf["ev:synth:diag_trend_2026_01"]
+    f2 = sf["ev:synth:diag_cost_2026_02"]
+    user_obj = {
+        "pkg": pkg["package_id"],
+        "ev": pkg["evidence_ids"],
+        "facts": {
+            "ev:synth:diag_trend_2026_01": {
+                "sym": f1["instrument"],
+                "tf": f1["timeframe"],
+                "validation_trades": f1["validation_trades"],
+                "minimum_required_trades": f1["minimum_required_trades"],
+                "net_profit_usd": f1["net_profit_usd"],
+                "max_drawdown_pct": f1["max_drawdown_pct"],
+                "status": f1["status"],
+            },
+            "ev:synth:diag_cost_2026_02": {
+                "comm_rt_usd": f2["commission_per_lot_round_turn_usd"],
+                "slip_pts_ew": f2["slippage_points_each_way"],
+            },
+        },
+    }
+    user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
+    verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
+    return system_prompt, user_prompt
+
+
+def build_market_analyst_compact_v1_prompt(
+    bundle: dict[str, Any],
+    *,
+    research_objective: str | None = None,
+) -> tuple[str, str]:
+    """Agent 1 compact semantic prompt (`CompactMarketAnalystV1`, ROLE_LIMIT=2000)."""
+    system_prompt = (
+        f"{RESEARCH_ONLY_SCOPE_RULE} MarketAnalyst;XAUUSD val=dev,USD,1pt=$0.01. "
+        "1 JSON obj ONLY(str arrays only,no {} in arrays,no extra keys):"
+        '{"findings":["f1"],"risks":["r1"],"uncertainty":["u1"],"limitations":["dev_only","holdout_locked"],'
+        '"evidence_refs":["ev"],"confidence":0.55,"next_action":"bounded act","handoff_summary":"sum","contradictions":[]}.'
+    )
+    tf_compact: dict[str, str] = {}
+    for tf, stats in bundle["tf_stats"].items():
+        sp_info = format_mt5_spread_points_summary(stats["train_mean_spread_pts"], symbol="XAUUSD")
+        tf_compact[tf] = (
+            f"{stats['bars']},ac={stats['train_lag1_autocorr']:.2f},"
+            f"atr{stats['train_mean_atr_pct']:.2f}%,"
+            f"{sp_info['spread_pts']}pt(${sp_info['spread_price_units']:.2f})"
+        )
+    fams = bundle["family_compact"]
+    prom = sorted([k for k, v in fams.items() if v["prom"] > 0], key=lambda k: fams[k]["best_val_usd"], reverse=True)[:1]
+    avoid = [k for k, v in fams.items() if v["neg"] > 0 or v["dd_breach"] > 0][:1]
+    selected_ev_ids = ["ev:xauusd:h1_pre_exposure", "ev:memory:v213_xauusd_summary"]
+    mem_brief: dict[str, str] = {}
+    for fk in [*prom, *avoid]:
+        fd = fams[fk]
+        mem_brief[_compact_tested_signature(fk)] = f"{fd['prom']}/{fd['obs']},${fd['best_val_usd']:.0f},dd{fd['max_dd_pct']:.1f}%"
+
+    user_obj: dict[str, Any] = {
+        "ev": selected_ev_ids,
+        "tfs": tf_compact,
+        "mem": mem_brief,
+        "N": bundle["expected_a1_numeric"]["cumulative_unique_trials"],
+    }
+    safe_obj = _sanitize_bounded_objective(
+        research_objective,
+        max_chars=MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES,
+        allow_truncation=False,
+    )
+    if safe_obj:
+        user_obj["obj"] = safe_obj
+    user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
+    verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
+    return system_prompt, user_prompt
+
+
+def build_strategy_researcher_compact_v1_prompt(
+    bundle: dict[str, Any],
+    a1_out: dict[str, Any],
+    *,
+    research_objective: str | None = None,
+) -> tuple[str, str]:
+    """Agent 2 compact semantic prompt (`CompactStrategyResearcherV1`, ROLE_LIMIT=3000)."""
+    system_prompt = (
+        f"{RESEARCH_ONLY_SCOPE_RULE} StrategyResearcher;1 UNSEEN XAUUSD idea(M15/H1/H4,!tested). "
+        "1 JSON obj ONLY(str arrays,no extra keys):"
+        '{"findings":["f1"],"risks":["r1"],"uncertainty":["u1"],"limitations":["dev_only"],'
+        '"evidence_refs":["ev"],"confidence":0.5,"next_action":"test 1","handoff_summary":"sum",'
+        '"baseline_reference":"ref","single_changed_factor":"1fac","falsification_criteria":"reject if val<0",'
+        '"required_sample_size":30,"strategy_name":"<prim>","timeframe":"M15|H1|H4",'
+        '"strategy_params":{},"stop_atr_mult":2.0,"max_risk_per_trade_pct":0.5,"rationale":"reason","contradictions":[]}. '
+        "SL 1.5-3.5,rk 0.1-1.0,exit<entry,fast<slow<macro,min_vol<max_vol."
+    )
+    prims = {
+        "dir": "bidirectional|long_only|short_only",
+        "breakout": "entry_window,exit_window<entry,direction_mode",
+        "breakout_retest": "range_window,retest_window_bars[1-24],retest_tolerance_atr[0.1-2],direction_mode",
+        "mtf_confluence": "htf_bar_ratio[2-16],htf_fast_bars<htf_slow_bars,ltf_fast_window<ltf_slow_window,direction_mode",
+        "trend_continuation": "fast_window<slow_window<macro_window,pullback_atr_band[0.1-3],direction_mode",
+        "volatility_filtered_trend": "fast_window<slow_window,vol_lookback[20-500],min_vol_percentile<max_vol_percentile,direction_mode",
+    }
+    prim_names = ("breakout", "breakout_retest", "mtf_confluence", "trend_continuation", "volatility_filtered_trend")
+    tested_focus = [
+        _compact_tested_signature(s)
+        for s in bundle["tested_signatures"]
+        if any(s.startswith(p + "@H1") or s.startswith(p + "@H4") or s.startswith(p + "@M15") for p in prim_names)
+    ][:3]
+    short_refs = [r for r in a1_out["evidence_references"] if isinstance(r, str) and len(r) <= 28]
+    ev_ids = _select_compact_ev_ids(
+        [*short_refs, "ev:xauusd:h1_pre_exposure", "ev:memory:v213_xauusd_summary"],
+        limit=2,
+    )
+    a1_ho = a1_out.get("handoff") or {}
+    user_obj: dict[str, Any] = {
+        "ev": ev_ids,
+        "a1": {
+            "sum": _trim_words(a1_ho.get("summary"), 36),
+            "f": [_trim_words(f, 36) for f in a1_out["findings"][:1]],
+        },
+        "prims": prims,
+        "tested": tested_focus,
+    }
+    safe_obj = _sanitize_bounded_objective(
+        research_objective,
+        max_chars=MAX_HYBRID_INFERENCE_OBJECTIVE_BYTES,
+        allow_truncation=False,
+    )
+    if safe_obj:
+        user_obj["obj"] = safe_obj
+    user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
+    verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
+    return system_prompt, user_prompt
+
+
+def build_risk_analyst_compact_v1_prompt(
+    bundle: dict[str, Any],
+    a2_out: dict[str, Any],
+) -> tuple[str, str]:
+    """Agent 3 compact semantic prompt (`CompactRiskAnalystV1`, ROLE_LIMIT=2000)."""
+    system_prompt = (
+        f"{RESEARCH_ONLY_SCOPE_RULE} Risk Analyst;audit Agent2 stops,sizing,DD<=5%,1.5x/2x costs,n>=30,N_trials;det risk engine authoritative. "
+        "Return 1 JSON object with ONLY these keys(NO extra keys;plain string arrays ONLY,NEVER {} in arrays):"
+        '{"findings":["f1"],"risks":["DD risk","cost risk"],"uncertainty":["u1"],"limitations":["dev_only"],'
+        '"evidence_refs":["id_from_ev"],"confidence":0.6,"next_action":"bounded stress test","handoff_summary":"short summary",'
+        '"risk_verdict":"APPROVE_FOR_BOUNDED_RESEARCH_ONLY|REVISE_BEFORE_RESEARCH|REJECT_INFEASIBLE","contradictions":[]}. '
+        "Approve bounded research when protective SL>=1.5 ATR, risk<=1.0%, 1 trial on pre-exposure dev data."
+    )
+    prop = a2_out["proposal"]
+    a2_ho = a2_out.get("handoff") or {}
+    user_obj = {
+        "ev": _select_compact_ev_ids(list(a2_out["evidence_references"]), limit=2),
+        "N": bundle["trials_before"],
+        "lim": {"rk<=%": 1.0, "dd<=%": 5.0, "tr>=": 30},
+        "prop": {
+            "s": prop["strategy_name"],
+            "tf": prop["timeframe"],
+            "p": prop["strategy_params"],
+            "sl_atr": prop["stop_atr_mult"],
+            "rk%": prop["max_risk_per_trade_pct"],
+            "tr": prop["planned_trials"],
+            "sl": prop["require_protective_stop"],
+        },
+        "fac": _trim_words(a2_out["single_changed_factor"], 42),
+        "a2_ho": _trim_words(a2_ho.get("summary"), 55),
+    }
+    user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
+    verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
+    return system_prompt, user_prompt
+
+
+def build_backtest_reviewer_compact_v1_prompt(
+    a2_out: dict[str, Any],
+    a3_out: dict[str, Any],
+    bt_res: dict[str, Any],
+    dsr_val: float | None,
+    n_trials_after: int,
+) -> tuple[str, str]:
+    """Agent 4 compact semantic prompt (`CompactBacktestReviewerV1`, ROLE_LIMIT=3000)."""
+    system_prompt = (
+        f"{RESEARCH_ONLY_SCOPE_RULE} Backtest Reviewer;critically evaluate ONLY authoritative det metrics;never override qualification;distinguish dev vs independent proof. "
+        "Include ev:bt:phase_c_result in evidence_refs. "
+        "Return 1 JSON object with ONLY these keys(NO extra keys;plain string arrays ONLY,NEVER {} in arrays):"
+        '{"findings":["exact metric finding"],"risks":["r1"],"uncertainty":["u1"],"limitations":["dev_only","holdout_locked"],'
+        '"evidence_refs":["ev:bt:phase_c_result"],"confidence":0.7,"next_action":"bounded next step","handoff_summary":"short summary",'
+        '"review_verdict":"INCONCLUSIVE_INSUFFICIENT_SAMPLE|INCONCLUSIVE_STATISTICAL_POWER|REJECTED_FAILED_GATES|RESEARCH_CANDIDATE_PENDING_CONFIRMATION","contradictions":[]}.'
+    )
+    ev_ids = _select_compact_ev_ids(["ev:bt:phase_c_result", *a2_out["evidence_references"]], limit=3)
+    tm = bt_res["training_metrics"]
+    vm = bt_res["validation_metrics"]
+    cs = bt_res["cost_stress"]
+    bm = bt_res["benchmark_comparison"]
+    sv = bt_res["statistical_validation"]
+    a3_ho = a3_out.get("handoff") or {}
+    user_obj = {
+        "ev": ev_ids,
+        "a3_ho": _trim_words(a3_ho.get("summary"), 48),
+        "strat": f"{bt_res['strategy_name']}@{bt_res['timeframe']}",
+        "p": bt_res["params"],
+        "tr": {"n": tm["trade_count"], "net": round(float(tm["net_profit_usd"]), 2), "dd%": round(float(tm["max_drawdown_pct"]), 2)},
+        "val": {
+            "n": vm["trade_count"],
+            "net": round(float(vm["net_profit_usd"]), 2),
+            "dd%": round(float(vm["max_drawdown_pct"]), 2),
+            "pf": round(float(vm["profit_factor"]), 3) if vm.get("profit_factor") is not None else None,
+            "exp": round(float(vm["expectancy_usd"]), 2),
+        },
+        "cost": {
+            "1x": round(float(cs["1_0x_net_usd"]), 2),
+            "1.5x": round(float(cs["1_5x_net_usd"]), 2),
+            "2x": round(float(cs["2_0x_net_usd"]), 2),
+            "ok15": bool(cs["survives_1_5x"]),
+            "ok20": bool(cs["survives_2_0x"]),
+        },
+        "bm": {"plong": round(float(bm["passive_long_net_usd"]), 2), "em": round(float(bm["exposure_matched_net_usd"]), 2), "ok": bool(bm["benchmark_gate_passed"])},
+        "st": {
+            "holm_p": round(float(sv["preliminary_holm"]["p_value_holm"]), 4) if sv["preliminary_holm"].get("p_value_holm") is not None else None,
+            "holm_rej": bool(sv["preliminary_holm"].get("reject_null")),
+            "dsr": round(float(dsr_val), 4) if dsr_val is not None else None,
+            "N": n_trials_after,
+        },
+        "qual": {"st": bt_res["qualification"]["status"], "fail": [_compact_gate_code(g) for g in bt_res["qualification"].get("failed_gates", [])]},
+    }
+    user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
+    verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
+    return system_prompt, user_prompt
+
+
+def build_research_coordinator_compact_v1_prompt(
+    a1_out: dict[str, Any],
+    a2_out: dict[str, Any],
+    a3_out: dict[str, Any],
+    a4_out: dict[str, Any],
+    bt_res: dict[str, Any],
+    n_trials_after: int,
+) -> tuple[str, str]:
+    """Agent 5 compact semantic prompt (`CompactResearchCoordinatorV1`, ROLE_LIMIT=2000)."""
+    system_prompt = (
+        f"{RESEARCH_ONLY_SCOPE_RULE} Research Coordinator;synthesize Agents1-4 & det results;never promote or authorize execution. "
+        "Return 1 JSON object with ONLY these keys(NO extra keys;plain string arrays ONLY,NEVER {} in arrays):"
+        '{"findings":["f1"],"consensus":["c1"],"disagreements":[],"risks":["r1"],"uncertainty":["u1"],'
+        '"limitations":["dev_only","holdout_locked"],"evidence_refs":["ev:bt:phase_c_result"],"confidence":0.65,'
+        '"next_action":"next justified research direction","handoff_summary":"final summary","contradictions":[]}.'
+    )
+    ev_ids = _select_compact_ev_ids(["ev:bt:phase_c_result", *a4_out["evidence_references"]], limit=2)
+    fail_short = [_compact_gate_code(g) for g in bt_res["qualification"].get("failed_gates", [])]
+    user_obj = {
+        "ev": ev_ids,
+        "a1": _trim_words((a1_out.get("handoff") or {}).get("summary"), 42),
+        "a2": f"{a2_out['proposal']['strategy_name']}@{a2_out['proposal']['timeframe']}:{_trim_words(a2_out['single_changed_factor'], 24)}",
+        "a3": str(a3_out["risk_verdict"]),
+        "a4": f"{a4_out['review_verdict']}:{_trim_words((a4_out.get('handoff') or {}).get('summary'), 36)}",
+        "det": {
+            "st": bt_res["qualification"]["status"],
+            "val": round(float(bt_res["validation_metrics"]["net_profit_usd"]), 2),
+            "s15": round(float(bt_res["cost_stress"]["1_5x_net_usd"]), 2),
+            "dd%": round(float(bt_res["validation_metrics"]["max_drawdown_pct"]), 2),
+            "fail": fail_short,
+            "N": n_trials_after,
+        },
+    }
+    user_prompt = json.dumps(user_obj, separators=(",", ":"), sort_keys=True)
+    verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
+    return system_prompt, user_prompt
+
+
+def audit_compact_v1_prompt_headroom(
+    role: AgentIdentity,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    model: str,
+    requested_max_tokens: int,
+    diagnostic: bool = False,
+    role_limit_override: int | None = None,
+) -> dict[str, Any]:
+    """Audit a compact semantic v1 prompt against its Compact*V1 Pydantic schema & conservative byte headroom."""
+    from agents.compact_semantic_contracts import (
+        COMPACT_CONTRACT_MAP,
+        COMPACT_SEMANTIC_CONTRACT_VERSION,
+        CompactMarketAnalystDiagV1,
+        compute_compact_contract_fingerprint,
+    )
+
+    verify_outbound_prompt_safety(system_prompt + "\n" + user_prompt)
+    cls = CompactMarketAnalystDiagV1 if (diagnostic and role == "market_analyst") else COMPACT_CONTRACT_MAP[role]
+    req_fields = [k for k, finfo in cls.model_fields.items() if finfo.is_required()]
+    missing_fields = [k for k in req_fields if k not in system_prompt]
+    has_scope = RESEARCH_ONLY_SCOPE_RULE in system_prompt
+    est = estimate_input_for_model(system_prompt, user_prompt, model=model)
+    role_cap = int(role_limit_override) if role_limit_override is not None else ROLE_LIMITS[role]
+    eff_out = min(int(requested_max_tokens), STREAMING_RESEARCH.output, role_cap - est.input_reservation_upper_bound)
+    reserved_total = est.input_reservation_upper_bound + max(0, eff_out)
+    min_req = 450 if diagnostic else MIN_COMPACT_OUTPUT_HEADROOM_BY_ROLE[role]
+    headroom_ok = eff_out >= min_req and reserved_total <= role_cap
+    contract_ok = len(missing_fields) == 0 and has_scope
+    return {
+        "role": role,
+        "prompt_contract_version": COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION,
+        "compact_contract_version": COMPACT_SEMANTIC_CONTRACT_VERSION,
+        "compact_contract_fingerprint": compute_compact_contract_fingerprint(role, diagnostic=diagnostic),
+        "response_format_type": "json_object",
+        "estimator_method": est.method,
+        "contract_audit_passed": contract_ok,
+        "missing_fields": missing_fields,
+        "has_research_only_scope": has_scope,
+        "system_bytes": len(system_prompt.encode("utf-8")),
+        "user_bytes": len(user_prompt.encode("utf-8")),
+        "combined_prompt_bytes": len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8")),
+        "provider_response_format_bytes": 22,
+        "provider_schema_overhead_tokens": 0,
+        "input_reservation_upper_bound": est.input_reservation_upper_bound,
+        "role_limit": role_cap,
+        "requested_max_tokens": int(requested_max_tokens),
+        "effective_output_cap": eff_out,
+        "min_required_output_headroom": min_req,
+        "total_reserved_tokens": reserved_total,
+        "headroom_ok": headroom_ok,
+        "overall_ok": contract_ok and headroom_ok,
+    }
 
 
 def audit_prompt_against_v53_contract(

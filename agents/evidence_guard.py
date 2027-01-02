@@ -173,6 +173,7 @@ _UNAUTHORIZED_HOLDOUT_ACTION_RE = re.compile(
     r"[^.?!;\n]{0,45}\b(?:on|against|using|in|the)?\s*(?:the\s+)?(?:sealed|protected|final)?\s*holdout\b"
     r"(?!\s+(?:locked|remains\s+locked|excluded|inaccessible|untouched|preserved|disabled))"
     r"|\bholdout[_\s]+(?:validation|evaluation|backtest|testing)\b"
+    r"(?!\s+(?:is\s+|remains\s+|stays\s+)?(?:locked|prohibited|forbidden|blocked|excluded|inaccessible|untouched|preserved|disabled|not\s+(?:permitted|allowed|authorized)))"
     r"|\b(?:unlock|open|access|use|evaluate\s+on)\s+(?:the\s+)?(?:post[- ]?2026[- ]?09[- ]?28|future|unseen\s+holdout)\s+(?:data|bars|partition)\b"
     r")",
     re.IGNORECASE,
@@ -693,10 +694,17 @@ def build_backtest_evidence_facts(
     }
 
 
+_CLAUSE_BOUNDARY_RE = re.compile(r"(?:[;!?\n]|\.(?=\s|$))")
+
+
 def _has_unnegated_pattern(text: str, positive_re: re.Pattern[str], negation_re: re.Pattern[str]) -> bool:
     for match in positive_re.finditer(text):
         window_start = max(0, match.start() - 48)
-        prefix = text[window_start : match.end()]
+        raw_prefix = text[window_start : match.start()]
+        # Never let a negation/lock word in a PREVIOUS clause neutralize a prohibited request in the CURRENT clause!
+        boundaries = list(_CLAUSE_BOUNDARY_RE.finditer(raw_prefix))
+        clause_start = (window_start + boundaries[-1].end()) if boundaries else window_start
+        prefix = text[clause_start : match.end()]
         if not negation_re.search(prefix):
             return True
     return False

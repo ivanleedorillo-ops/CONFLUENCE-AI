@@ -36,19 +36,36 @@ import httpx
 import pandas as pd
 
 from agents.budget_ledger import SharedBudgetLedger
+from agents.compact_semantic_contracts import (
+    COMPACT_SEMANTIC_CONTRACT_VERSION,
+    RESPONSE_MODE_JSON_OBJECT_COMPACT,
+    RESPONSE_MODE_JSON_SCHEMA_STRICT,
+    RESPONSE_MODE_PROMPT_ONLY,
+    compute_compact_contract_fingerprint,
+    summarize_field_provenance,
+    validate_compact_and_assemble_v53,
+)
 from agents.evidence_guard import validate_research_objective_scope
 from agents.external_grants import ExternalGrantStore, compute_job_config_fingerprint
 from agents.external_request_policy import ExternalRequestCategory
 from agents.memory import ResearchMemoryEntry, ResearchMemoryStore
 from agents.multiple_testing import TrialRegistryStore, compute_deflated_sharpe_ratio
 from agents.phase_c_prompts import (
+    COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION,
     PHASE_C_PROMPT_CONTRACT_VERSION,
+    audit_compact_v1_prompt_headroom,
     audit_prompt_against_v53_contract,
+    build_backtest_reviewer_compact_v1_prompt,
     build_backtest_reviewer_v53_prompt,
+    build_market_analyst_compact_v1_prompt,
     build_market_analyst_v53_prompt,
     build_phase_b2_diagnostic_prompt,
+    build_phase_b2c_compact_diagnostic_prompt,
+    build_research_coordinator_compact_v1_prompt,
     build_research_coordinator_v53_prompt,
+    build_risk_analyst_compact_v1_prompt,
     build_risk_analyst_v53_prompt,
+    build_strategy_researcher_compact_v1_prompt,
     build_strategy_researcher_v53_prompt,
     diagnose_validation_failures_sanitized,
 )
@@ -62,6 +79,7 @@ from agents.providers.bounded_transport import (
     build_model_structured_output_marker,
     build_model_workflow_marker,
     get_model_capabilities,
+    get_preferred_response_mode,
     pace_between_sequential_requests,
     streaming_verification_marker_rel,
     structured_output_verification_marker_rel,
@@ -521,6 +539,8 @@ def build_hybrid_session_report(
     prompt_headroom_observed: dict[str, Any],
     markers_preservation: dict[str, Any],
     pass_criteria_15: dict[str, bool],
+    response_generation_mode: str = RESPONSE_MODE_JSON_SCHEMA_STRICT,
+    compact_contract_version: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Construct the complete Section 22 31-section trader-friendly hybrid report (JSON + Markdown).
 
@@ -781,6 +801,8 @@ def build_hybrid_session_report(
         "schema_version": "v2.2.0-hybrid-research-report-v1",
         "orchestrator_version": HYBRID_ORCHESTRATOR_VERSION,
         "report_type": "nvidia_hybrid_five_agent",
+        "response_generation_mode": response_generation_mode,
+        "compact_contract_version": compact_contract_version,
         "authorization_id": authorization_id,
         "session_id": session_id,
         "job_id": job_id,
@@ -789,7 +811,16 @@ def build_hybrid_session_report(
         "provider": provider_label,
         "model": model,
         "is_mock": is_mock,
-        "prompt_contract_version": PHASE_C_PROMPT_CONTRACT_VERSION,
+        "prompt_contract_version": (
+            COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION
+            if response_generation_mode == RESPONSE_MODE_JSON_OBJECT_COMPACT
+            else PHASE_C_PROMPT_CONTRACT_VERSION
+        ),
+        "field_provenance_by_role": {
+            role: (res.get("provenance_summary") or {})
+            for role, res in agent_results.items()
+            if isinstance(res, dict) and res.get("provenance_summary")
+        },
         "transport_profile": STREAMING_RESEARCH.name,
         "state": terminal_state,
         "verdict": verdict,
@@ -849,6 +880,8 @@ def build_hybrid_session_report(
         "",
         f"- **Verdict:** `{verdict}` (`{terminal_state}`)",
         f"- **Provider / Model:** `{provider_label}` / `{model}` (1 model executing 5 specialized sequential roles)",
+        f"- **Response Generation Mode:** `{response_generation_mode}`"
+        + (f" (`{compact_contract_version}` + deterministic `v5.3` assembly)" if compact_contract_version else ""),
         f"- **Authorization / Grant:** `{authorization_id}` / `{grant_id}`",
         f"- **Research Objective:** {objective}",
         f"- **Historical Scope:** {hist_period}",
@@ -1384,6 +1417,496 @@ def run_phase_b2_structured_diagnostic(
     }
 
 
+def run_phase_b2c_adaptive_diagnostic(
+    *,
+    storage: ResearchStorage,
+    model: str = DEFAULT_HYBRID_MODEL,
+    authorization_id: str,
+    job_id: str | None = None,
+    http_client: httpx.Client | None = None,
+    is_mock: bool = False,
+    write_structured_output_marker: bool = True,
+    enforce_min_interval: bool = True,
+    max_tokens_budget: int = 2500,
+    max_output_tokens: int = 1200,
+    ttl_seconds: int = 300,
+) -> dict[str, Any]:
+    """Execute one bounded Phase B.2c adaptive diagnostic (Operation Synapse IV Section 15).
+
+    Uses OpenAI-compatible `response_format={"type": "json_object"}` paired with compact semantic
+    contract `CompactMarketAnalystDiagV1` and deterministic full `v5.3` assembly with explicit
+    4-class field provenance. Evaluates all 15 mandatory gates and writes the model-and-mode-isolated
+    marker ONLY on genuine live 15/15 PASS. Zero retries, zero silent fallback.
+    """
+    started_dt = datetime.now(timezone.utc)
+    started_iso = started_dt.isoformat()
+    started_wall = time.perf_counter()
+    jid = job_id or f"job-b2cdiag-{uuid.uuid4().hex[:10]}"
+
+    storage.ensure_structure()
+    ledger = SharedBudgetLedger(storage)
+    grant_store = ExternalGrantStore(storage)
+    worker = BackgroundResearchWorker(storage)
+
+    qwen_marker_path = storage.resolve_safe_path(LEGACY_QWEN_STREAMING_MARKER_REL)
+    qwen_sha_before = hashlib.sha256(qwen_marker_path.read_bytes()).hexdigest() if qwen_marker_path.is_file() else None
+    diag_marker_path = storage.resolve_safe_path(streaming_verification_marker_rel(model))
+    diag_sha_before = hashlib.sha256(diag_marker_path.read_bytes()).hexdigest() if diag_marker_path.is_file() else None
+
+    pkg = build_streaming_diagnostic_package()
+    sys_p, usr_p = build_phase_b2c_compact_diagnostic_prompt(pkg)
+    rf_payload: dict[str, Any] = {"type": "json_object"}
+    compact_fp = compute_compact_contract_fingerprint("market_analyst", diagnostic=True)
+    prompt_audit = audit_compact_v1_prompt_headroom(
+        "market_analyst",
+        sys_p,
+        usr_p,
+        model=model,
+        requested_max_tokens=int(max_output_tokens),
+        diagnostic=True,
+        role_limit_override=int(max_tokens_budget),
+    )
+    prompt_bytes = int(prompt_audit["combined_prompt_bytes"])
+
+    pre_ledger = ledger._read_doc_unlocked()
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    pre_today = ledger._day_accounting(pre_ledger, today_utc)
+    pre_consec = int(pre_ledger.get("consecutive_failures") or 0)
+    pre_unres_count = len(pre_ledger.get("unresolved_requests") or [])
+    pre_unres_tokens = sum(int(u.get("reserved_tokens") or 0) for u in (pre_ledger.get("unresolved_requests") or []))
+
+    grant_obj: Any = None
+    reservation: Any = None
+    provider: NvidiaNimProvider | None = None
+    usage_rec: Any = None
+    raw_text = ""
+    audit: Any = None
+    halted_error: dict[str, Any] | None = None
+    failure_classification: FailureClassification | None = None
+    passed_run = False
+    structured_marker_written: str | None = None
+
+    try:
+        if not prompt_audit["overall_ok"]:
+            raise HybridStageError(
+                f"Phase B.2c compact diagnostic failed pre-dispatch headroom/contract gate (eff_out={prompt_audit['effective_output_cap']}).",
+                stage_id="PREPARING_EVIDENCE",
+                classification="budget_rejection",
+                count_as_provider_failure=False,
+            )
+
+        pkg_sha = hashlib.sha256(json.dumps(pkg, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        existing_queue = worker.load_queue()
+        qjob = QueuedResearchJob(
+            job_id=jid,
+            job_key=f"b2cdiag:{jid}",
+            experiment_fingerprint="pending",
+            dataset_path=pkg["package_id"],
+            symbol="SYNTH_FX",
+            timeframe="H4",
+            strategy_override="phase_b2c_json_object_compact_diagnostic",
+            requested_provider="nvidia_nim",
+            model_override=model,
+            random_seed=42,
+            max_rounds=1,
+            experiment_name=f"CONFLUENCE AI Phase B.2c Adaptive Diagnostic ({model})",
+            max_requests=1,
+            token_budget=int(max_tokens_budget),
+            max_completion_tokens=int(max_output_tokens),
+            timeout_seconds=float(STREAMING_DIAGNOSTIC.absolute),
+            deadline_seconds=float(ttl_seconds),
+            reasoning_mode="auto",
+            dataset_id=pkg["package_id"],
+            dataset_sha256=pkg_sha,
+            unlock_final_holdout=False,
+            status="running",
+            started_at_utc=started_iso,
+            heartbeat_utc=started_iso,
+        )
+        cfg_fp = compute_job_config_fingerprint(_job_config_dict(qjob))
+        qjob.config_fingerprint = cfg_fp
+        qjob.experiment_fingerprint = cfg_fp[:16]
+
+        grant_obj = grant_store.issue_grant_v2(
+            operation_id=authorization_id,
+            job_id=jid,
+            config_fingerprint=cfg_fp,
+            provider="nvidia_nim",
+            model=model,
+            dataset_id=pkg["package_id"],
+            dataset_sha256=pkg_sha,
+            strategy="phase_b2c_json_object_compact_diagnostic",
+            authorized_request_categories=[ExternalRequestCategory.CHAT_COMPLETION_INFERENCE.value],
+            max_catalog_requests=0,
+            max_inference_requests=1,
+            max_total_http_requests=1,
+            max_tokens=int(max_tokens_budget),
+            max_concurrency=1,
+            automatic_retries=0,
+            ttl_seconds=int(ttl_seconds),
+            authorized_payload_categories=["synthetic_transport_diagnostic_only"],
+            operator_authorization_ref=authorization_id,
+            research_only_authority=True,
+            execution_authority="DENIED",
+        )
+        grant_store.mark_started(grant_obj.grant_id, job_id=jid)
+        qjob.grant_id = grant_obj.grant_id
+        worker.save_queue([*existing_queue, qjob])
+
+        reservation = ledger.reserve_job_budget(
+            source="background_worker",
+            job_id=jid,
+            requests_needed=1,
+            catalog_requests_needed=0,
+            tokens_needed=int(max_tokens_budget),
+            enforce_min_interval=enforce_min_interval,
+        )
+
+        cfg = NvidiaNimConfig(
+            enabled=True,
+            base_url=DEFAULT_NVIDIA_CHAT_ENDPOINT.rsplit("/chat/completions", 1)[0],
+            model=model,
+            timeout_seconds=float(STREAMING_DIAGNOSTIC.absolute),
+            experiment_deadline_seconds=float(ttl_seconds),
+            request_profile=STREAMING_DIAGNOSTIC,
+            stream=True,
+            allow_live_streaming=not is_mock,
+            max_retries=0,
+            min_request_interval_seconds=0.0 if is_mock else 0.5,
+            allow_external_transmission=True,
+            max_requests_per_cycle=1,
+            token_budget_per_cycle=int(max_tokens_budget),
+            daily_request_budget=25,
+            daily_token_budget=50000,
+            max_completion_tokens=int(max_output_tokens),
+            reasoning_mode="auto",
+            structured_output_mode=RESPONSE_MODE_JSON_OBJECT_COMPACT,
+            separate_validation_from_transport_accounting=True,
+            allow_markdown_json_fence=False,
+        )
+        provider = NvidiaNimProvider(
+            config=cfg,
+            http_client=http_client,
+            storage=storage,
+            budget_ledger=ledger,
+            budget_job_id=jid,
+            budget_source="background_worker",
+            grant_store=grant_store,
+            grant_id=grant_obj.grant_id,
+            grant_job_id=jid,
+            grant_config_fingerprint=cfg_fp,
+            grant_dataset_sha256=pkg_sha,
+        )
+
+        raw_text, usage_rec = provider._post_chat_completion(
+            system_prompt=sys_p,
+            user_prompt=usr_p,
+            model=model,
+            max_tokens=int(max_output_tokens),
+            apply_reasoning_control=True,
+            agent_role=None,
+            response_format=rf_payload,
+            schema_overhead_tokens=0,
+        )
+
+        if usage_rec.finish_reason == "length":
+            tr_len = dict(usage_rec.transport or {})
+            if usage_rec.request_id and not usage_rec.tokens_estimated:
+                try:
+                    ledger.mark_structured_validation(
+                        request_id=usage_rec.request_id,
+                        valid=False,
+                        normalization_classification="OUTPUT_TRUNCATED",
+                        validation_state="OUTPUT_TRUNCATED",
+                    )
+                except Exception:
+                    pass
+            failure_classification = "schema_violation"
+            halted_error = {
+                "stage": "RESPONSE_TRUNCATION",
+                "classification": failure_classification,
+                "finish_reason": "length",
+                "completion_tokens": int(usage_rec.completion_tokens),
+                "effective_max_tokens": int(usage_rec.effective_max_tokens),
+                "assembled_content_bytes": tr_len.get("assembled_content_bytes"),
+                "assembled_whitespace_bytes": tr_len.get("assembled_whitespace_bytes"),
+                "assembled_whitespace_ratio": tr_len.get("assembled_whitespace_ratio"),
+                "assembled_newline_count": tr_len.get("assembled_newline_count"),
+                "whitespace_loop_suspected": bool(tr_len.get("whitespace_loop_suspected", False)),
+                "bytes_per_completion_token": tr_len.get("bytes_per_completion_token"),
+                "message": (
+                    f"Phase B.2c response truncated at max_tokens (finish_reason=length, "
+                    f"completion_tokens={usage_rec.completion_tokens}/{usage_rec.effective_max_tokens}, "
+                    f"whitespace_ratio={tr_len.get('assembled_whitespace_ratio')}, "
+                    f"newlines={tr_len.get('assembled_newline_count')})."
+                ),
+            }
+        else:
+            audit = validate_compact_and_assemble_v53(
+                raw_text,
+                expected_role="market_analyst",
+                known_evidence_ids=set(pkg["evidence_ids"]),
+                session_id=jid,
+                diagnostic=True,
+                allow_single_markdown_fence=False,
+                expected_numeric_facts=pkg["expected_numeric_facts"],
+            )
+            if usage_rec.request_id and not usage_rec.tokens_estimated:
+                try:
+                    ledger.mark_structured_validation(
+                        request_id=usage_rec.request_id,
+                        valid=audit.overall_valid,
+                        normalization_classification=audit.normalization_classification,
+                        validation_state="VALIDATED" if audit.overall_valid else "INVALID_RESPONSE_SCHEMA",
+                    )
+                except Exception:
+                    pass
+            if not audit.overall_valid:
+                failure_classification = classify_contract_rejection(audit.rejection_reasons)
+                halted_error = {
+                    "stage": "RESPONSE_VALIDATION",
+                    "classification": failure_classification,
+                    "message": f"Phase B.2c compact response rejected: {audit.rejection_reasons}",
+                    "rejection_reasons": audit.rejection_reasons,
+                }
+            else:
+                passed_run = True
+
+    except NimRequestDiagnosticsError as exc:
+        failure_classification = classify_nim_exception(exc)
+        if exc.usage_record is not None:
+            usage_rec = exc.usage_record
+        halted_error = {
+            "stage": exc.request_stage or "MARKET_ANALYST",
+            "classification": failure_classification,
+            "error_type": type(exc).__name__,
+            "message": sanitize_error_text(str(exc)),
+            "error_category": exc.error_category,
+            "transport_failure_type": exc.transport_failure_type,
+            "http_status": exc.http_status,
+            "provider_error": exc.provider_error,
+            "request_id": exc.request_id,
+        }
+    except Exception as exc:
+        failure_classification = classify_nim_exception(exc)
+        halted_error = {
+            "stage": "PREPARING_EVIDENCE",
+            "classification": failure_classification,
+            "error_type": type(exc).__name__,
+            "message": sanitize_error_text(str(exc)),
+        }
+    finally:
+        if grant_obj is not None:
+            try:
+                grant_store.revoke_grant(
+                    grant_obj.grant_id,
+                    reason="phase_b2c_adaptive_diagnostic_completed" if passed_run else f"phase_b2c_failed:{failure_classification}",
+                    terminal_status="consumed_completed" if passed_run else "revoked",
+                )
+            except Exception:
+                pass
+        if reservation is not None:
+            try:
+                ledger.commit_job_outcome(
+                    reservation_id=reservation.reservation_id,
+                    succeeded=passed_run,
+                    actual_requests=provider.budget.requests_dispatched if provider else 0,
+                    actual_tokens=provider.budget.tokens_used if provider else 0,
+                    requests_already_reconciled_per_call=True,
+                    record_failure_streak=True,
+                )
+            except Exception:
+                pass
+        if grant_obj is not None:
+            def _fin_b2c(j: QueuedResearchJob) -> None:
+                j.status = "completed" if passed_run else "failed"
+                j.finished_at_utc = datetime.now(timezone.utc).isoformat()
+                j.result_persisted = True
+                if not passed_run and halted_error:
+                    j.error_message = sanitize_error_text(str(halted_error.get("message")))
+            try:
+                worker.mutate_job_atomic(jid, _fin_b2c)
+            except Exception:
+                pass
+
+    total_wall_s = round(time.perf_counter() - started_wall, 2)
+    post_ledger = ledger._read_doc_unlocked()
+    post_today = ledger._day_accounting(post_ledger, today_utc)
+    post_grant = grant_store.get_grant(grant_obj.grant_id) if grant_obj is not None else None
+    post_unres_count = len(post_ledger.get("unresolved_requests") or [])
+    post_unres_tokens = sum(int(u.get("reserved_tokens") or 0) for u in (post_ledger.get("unresolved_requests") or []))
+    qwen_sha_after = hashlib.sha256(qwen_marker_path.read_bytes()).hexdigest() if qwen_marker_path.is_file() else None
+    diag_sha_after = hashlib.sha256(diag_marker_path.read_bytes()).hexdigest() if diag_marker_path.is_file() else None
+
+    trace = dict(usage_rec.transport or {}) if usage_rec is not None else {}
+    gates_15: dict[str, bool] = {
+        "01_valid_scoped_authorization": grant_obj is not None and post_grant is not None,
+        "02_correct_provider_and_model": usage_rec is not None and usage_rec.model == model,
+        "03_correct_response_generation_mode": trace.get("response_format_type") == "json_object",
+        "04_http_200": usage_rec is not None and usage_rec.status_code == 200,
+        "05_complete_streaming_lifecycle": int(trace.get("content_chunks_received") or 0) > 0 and int(trace.get("sse_events_received") or 0) > 0,
+        "06_normal_completion_stop": usage_rec is not None and usage_rec.finish_reason == "stop",
+        "07_authoritative_token_usage": (
+            usage_rec is not None
+            and (not usage_rec.tokens_estimated)
+            and int(usage_rec.prompt_tokens) > 0
+            and int(usage_rec.completion_tokens) > 0
+            and int(usage_rec.total_tokens) == int(usage_rec.prompt_tokens) + int(usage_rec.completion_tokens)
+        ),
+        "08_valid_complete_raw_json": audit is not None and bool(audit.raw_validation_passed) and audit.normalization_classification == "RAW_JSON_ACCEPTED",
+        "09_strict_semantic_contract_validation": audit is not None and bool(audit.compact_validation_passed) and bool(audit.evidence_refs_validation_passed),
+        "10_deterministic_assembly_and_provenance": audit is not None and bool(audit.deterministic_assembly_passed) and bool(audit.field_provenance),
+        "11_full_authoritative_pydantic_validation": audit is not None and bool(audit.full_v53_validation_passed),
+        "12_evidence_guard_compliance": audit is not None and bool(audit.evidence_guard_passed),
+        "13_exact_synthetic_numerical_facts": audit is not None and bool((audit.numeric_checks or {}).get("all_matched")),
+        "14_correct_budget_reconciliation": (
+            usage_rec is not None
+            and (not usage_rec.tokens_estimated)
+            and (not usage_rec.budget_exceeded_reservation)
+            and post_unres_count == pre_unres_count
+            and post_unres_tokens == pre_unres_tokens
+            and int(post_today.get("confirmed_tokens") or 0) == int(pre_today.get("confirmed_tokens") or 0) + int(usage_rec.total_tokens)
+        ),
+        "15_clean_grant_closure": (
+            post_grant is not None
+            and post_grant.status == "consumed_completed"
+            and grant_store.snapshot().get("active_grant") is None
+        ),
+    }
+    all_15_passed = bool(passed_run and all(gates_15.values()))
+
+    if all_15_passed and (not is_mock) and write_structured_output_marker and usage_rec is not None and audit is not None:
+        so_rel = structured_output_verification_marker_rel(
+            model,
+            structured_output_mode=RESPONSE_MODE_JSON_OBJECT_COMPACT,
+        )
+        so_marker = build_model_structured_output_marker(
+            model=model,
+            authorization_id=authorization_id,
+            job_id=jid,
+            grant_id=grant_obj.grant_id,
+            request_id=str(usage_rec.request_id),
+            package_id=pkg["package_id"],
+            contract_schema_version=CONTRACT_SCHEMA_VERSION,
+            reasoning_config=expected_reasoning_config_for_model(model) or {},
+            schema_name="compact_market_analyst_diag_v1",
+            schema_sha256=compact_fp,
+            schema_bytes=22,
+            prompt_bytes=prompt_bytes,
+            first_content_ms=trace.get("first_content_ms"),
+            total_ms=trace.get("total_ms"),
+            prompt_tokens=int(usage_rec.prompt_tokens),
+            completion_tokens=int(usage_rec.completion_tokens),
+            total_tokens=int(usage_rec.total_tokens),
+            schema_charged_in_prompt_tokens=False,
+            observed_schema_prompt_overhead_tokens=0,
+            normalization_classification=audit.normalization_classification,
+            raw_response_sha256=audit.raw_sha256,
+            provider="nvidia_nim",
+            endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
+            transport_profile=STREAMING_DIAGNOSTIC.name,
+            structured_output_mode=RESPONSE_MODE_JSON_OBJECT_COMPACT,
+            compact_contract_version=COMPACT_SEMANTIC_CONTRACT_VERSION,
+            prompt_contract_version=COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION,
+            validation_fingerprint=compact_fp,
+        )
+        storage.atomic_write_json(so_rel, so_marker, overwrite=True)
+        structured_marker_written = so_rel.as_posix()
+
+    return {
+        "schema_version": "v2.2.0-phase-b2c-adaptive-diagnostic-v1",
+        "authorization_id": authorization_id,
+        "job_id": jid,
+        "grant_id": grant_obj.grant_id if grant_obj is not None else None,
+        "provider": "mock_sse_streaming" if is_mock else "nvidia_nim",
+        "model": model,
+        "response_generation_mode": RESPONSE_MODE_JSON_OBJECT_COMPACT,
+        "compact_contract_version": COMPACT_SEMANTIC_CONTRACT_VERSION,
+        "prompt_contract_version": COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION,
+        "is_mock": is_mock,
+        "package_id": pkg["package_id"],
+        "verdict": "PASSED" if all_15_passed else "FAILED",
+        "all_15_gates_passed": all_15_passed,
+        "gates_15": gates_15,
+        "failure_classification": failure_classification,
+        "halted_error": halted_error,
+        "started_at_utc": started_iso,
+        "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "total_wall_seconds": total_wall_s,
+        "prompt_metadata": {
+            "prompt_bytes": prompt_bytes,
+            "system_bytes": prompt_audit["system_bytes"],
+            "user_bytes": prompt_audit["user_bytes"],
+            "response_format": rf_payload,
+            "compact_contract_fingerprint": compact_fp,
+            "input_reservation_upper_bound": prompt_audit["input_reservation_upper_bound"],
+            "effective_output_cap": prompt_audit["effective_output_cap"],
+        },
+        "usage": {
+            "request_id": usage_rec.request_id if usage_rec else None,
+            "http_status": usage_rec.status_code if usage_rec else None,
+            "returned_model": usage_rec.model if usage_rec else None,
+            "finish_reason": usage_rec.finish_reason if usage_rec else None,
+            "prompt_tokens": int(usage_rec.prompt_tokens) if usage_rec else 0,
+            "completion_tokens": int(usage_rec.completion_tokens) if usage_rec else 0,
+            "total_tokens": int(usage_rec.total_tokens) if usage_rec else 0,
+            "reserved_tokens": int(usage_rec.reserved_tokens) if usage_rec else 0,
+            "effective_max_tokens": int(usage_rec.effective_max_tokens) if usage_rec else 0,
+            "tokens_estimated": bool(usage_rec.tokens_estimated) if usage_rec else None,
+            "first_byte_ms": trace.get("first_byte_ms"),
+            "first_content_ms": trace.get("first_content_ms"),
+            "total_ms": trace.get("total_ms"),
+            "total_latency_ms": trace.get("total_ms"),
+            "max_idle_ms": trace.get("max_idle_ms"),
+            "sse_events": trace.get("sse_events_received"),
+            "content_chunks": trace.get("content_chunks_received"),
+            "reasoning_only_events": trace.get("reasoning_only_events_received"),
+            "assembled_content_bytes": trace.get("assembled_content_bytes"),
+            "assembled_whitespace_bytes": trace.get("assembled_whitespace_bytes"),
+            "assembled_whitespace_ratio": trace.get("assembled_whitespace_ratio"),
+            "assembled_newline_count": trace.get("assembled_newline_count"),
+            "whitespace_loop_suspected": bool(trace.get("whitespace_loop_suspected", False)),
+            "bytes_per_completion_token": trace.get("bytes_per_completion_token"),
+            "normalization_classification": (
+                "OUTPUT_TRUNCATED"
+                if (usage_rec is not None and usage_rec.finish_reason == "length")
+                else (audit.normalization_classification if audit is not None else trace.get("normalization_classification"))
+            ),
+            "retry_attempts": int(provider.budget.retry_attempts) if provider else 0,
+        },
+        "validation": audit.to_audit_dict() if audit is not None else None,
+        "field_provenance": audit.field_provenance if audit is not None else {},
+        "provenance_summary": summarize_field_provenance(audit.field_provenance) if audit is not None else {},
+        "budget_reconciliation": {
+            "date_utc": today_utc,
+            "confirmed_requests_before": int(pre_today.get("confirmed_requests") or 0),
+            "confirmed_requests_after": int(post_today.get("confirmed_requests") or 0),
+            "confirmed_tokens_before": int(pre_today.get("confirmed_tokens") or 0),
+            "confirmed_tokens_after": int(post_today.get("confirmed_tokens") or 0),
+            "available_requests_after": int(post_today.get("available_requests") or 0),
+            "available_tokens_after": int(post_today.get("available_tokens") or 0),
+            "unresolved_requests_before": pre_unres_count,
+            "unresolved_requests_after": post_unres_count,
+            "unresolved_tokens_before": pre_unres_tokens,
+            "unresolved_tokens_after": post_unres_tokens,
+            "consecutive_failures_before": pre_consec,
+            "consecutive_failures_after": int(post_ledger.get("consecutive_failures") or 0),
+        },
+        "grant_closure": {
+            "grant_id": grant_obj.grant_id if grant_obj is not None else None,
+            "terminal_status": post_grant.status if post_grant else None,
+            "active_grants_after": 0 if grant_store.snapshot().get("active_grant") is None else 1,
+        },
+        "markers_preservation": {
+            "qwen_marker_byte_identical": qwen_sha_before == qwen_sha_after,
+            "qwen_marker_sha256": qwen_sha_after,
+            "phase_b_streaming_marker_byte_identical": diag_sha_before == diag_sha_after,
+            "phase_b_streaming_marker_sha256": diag_sha_after,
+            "structured_output_marker_written": structured_marker_written,
+        },
+    }
+
+
 def run_hybrid_five_agent_session(
     *,
     storage: ResearchStorage,
@@ -1407,6 +1930,7 @@ def run_hybrid_five_agent_session(
     session_store_root: ResearchStorage | None = None,
     persist_session_index: bool = True,
     use_provider_structured_schema: bool = True,
+    response_generation_mode: str | None = None,
     schema_charged_in_prompt_tokens_override: bool | None = None,
     separate_validation_from_transport_accounting: bool = True,
 ) -> dict[str, Any]:
@@ -1469,6 +1993,21 @@ def run_hybrid_five_agent_session(
     reservation: Any = None
     provider: NvidiaNimProvider | None = None
     cfg_fp = ""
+
+    # Resolve explicit response-generation mode (zero silent fallback!)
+    if response_generation_mode is None:
+        active_response_mode = (
+            RESPONSE_MODE_JSON_SCHEMA_STRICT if use_provider_structured_schema else RESPONSE_MODE_PROMPT_ONLY
+        )
+    elif str(response_generation_mode).strip().lower() == "auto":
+        active_response_mode = get_preferred_response_mode(model)
+    else:
+        active_response_mode = str(response_generation_mode).strip()
+    use_compact_json_object = active_response_mode == RESPONSE_MODE_JSON_OBJECT_COMPACT
+    use_strict_json_schema = active_response_mode == RESPONSE_MODE_JSON_SCHEMA_STRICT
+    active_prompt_version = (
+        COMPACT_SEMANTIC_PROMPT_CONTRACT_VERSION if use_compact_json_object else PHASE_C_PROMPT_CONTRACT_VERSION
+    )
 
     # Snapshot verification markers before run to prove Qwen & Phase B markers stay untouched
     qwen_marker_path = acct_storage.resolve_safe_path(LEGACY_QWEN_STREAMING_MARKER_REL)
@@ -1636,7 +2175,7 @@ def run_hybrid_five_agent_session(
                     details={"diagnostic_marker": diag_chk},
                     count_as_provider_failure=False,
                 )
-            if use_provider_structured_schema:
+            if use_compact_json_object or use_strict_json_schema:
                 so_chk = verify_model_structured_output_marker(
                     acct_storage,
                     model=model,
@@ -1644,10 +2183,12 @@ def run_hybrid_five_agent_session(
                     endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
                     contract_version=CONTRACT_SCHEMA_VERSION,
                     expected_reasoning_config=exp_reasoning,
+                    expected_structured_output_mode=active_response_mode,
                 )
                 if not so_chk["valid"]:
                     raise HybridStageError(
-                        f"Model [{model}] lacks a valid Phase B.2 structured-output verification marker ({so_chk['reason']}); no silent downgrade.",
+                        f"Model [{model}] lacks a valid mode-specific structured-output verification marker "
+                        f"({active_response_mode}: {so_chk['reason']}); no silent downgrade.",
                         stage_id="PREPARING_EVIDENCE",
                         classification="authorization_failure",
                         details={"structured_output_marker": so_chk},
@@ -1655,7 +2196,7 @@ def run_hybrid_five_agent_session(
                     )
                 so_m = so_chk.get("marker") or {}
                 if schema_charged_in_prompt_tokens_override is None:
-                    eff_schema_charged_in_prompt = bool(so_m.get("schema_charged_in_prompt_tokens", True))
+                    eff_schema_charged_in_prompt = bool(so_m.get("schema_charged_in_prompt_tokens", False if use_compact_json_object else True))
                 obs_schema_bpt = so_m.get("observed_prompt_bytes_per_token")
             if require_workflow_marker:
                 wf_chk = verify_model_workflow_marker(
@@ -1665,6 +2206,7 @@ def run_hybrid_five_agent_session(
                     endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
                     contract_version=CONTRACT_SCHEMA_VERSION,
                     expected_reasoning_config=exp_reasoning,
+                    expected_structured_output_mode=active_response_mode if (use_compact_json_object or use_strict_json_schema) else None,
                 )
                 if not wf_chk["valid"]:
                     raise HybridStageError(
@@ -1798,9 +2340,9 @@ def run_hybrid_five_agent_session(
             daily_token_budget=50000,
             max_completion_tokens=1250,
             reasoning_mode="auto",
-            structured_output_mode="json_schema_strict" if use_provider_structured_schema else "prompt_only",
+            structured_output_mode=active_response_mode,
             separate_validation_from_transport_accounting=separate_validation_from_transport_accounting,
-            allow_markdown_json_fence=True,
+            allow_markdown_json_fence=not use_compact_json_object,
             cancel_event=cancel_event,
         )
         provider = NvidiaNimProvider(
@@ -1851,6 +2393,8 @@ def run_hybrid_five_agent_session(
             max_tokens: int,
             allowed_refs: set[str],
             expected_numeric: dict[str, Any] | None = None,
+            required_ev_refs: set[str] | None = None,
+            det_qual_status: str | None = None,
         ) -> tuple[dict[str, Any], Any]:
             nonlocal last_http_end_mono, halted_stage, cancelled_by_operator
             halted_stage = stage_id
@@ -1872,42 +2416,54 @@ def run_hybrid_five_agent_session(
             )
 
             rf_spec: dict[str, Any] | None = None
-            if use_provider_structured_schema:
-                try:
-                    usr_ev_list = json.loads(usr_p).get("ev")
-                except Exception:
-                    usr_ev_list = None
-                prompt_ev_tuple = tuple(
-                    sorted({str(e).strip() for e in (usr_ev_list or []) if isinstance(e, str) and str(e).strip() in allowed_refs})
-                )
-                rf_spec = build_provider_response_format_for_role(
+            outbound_rf: dict[str, Any] | None = None
+            if use_compact_json_object:
+                outbound_rf = {"type": "json_object"}
+                hr = audit_compact_v1_prompt_headroom(
                     role,  # type: ignore[arg-type]
+                    sys_p,
+                    usr_p,
                     model=model,
-                    expected_numeric_facts=expected_numeric if role == "market_analyst" else None,
-                    allowed_evidence_ids=prompt_ev_tuple if prompt_ev_tuple else tuple(sorted(allowed_refs)),
-                    allowed_strategy_names=(
-                        ("mtf_confluence", "breakout", "volatility_filtered_trend", "trend_continuation", "breakout_retest")
-                        if role == "strategy_researcher"
-                        else None
-                    ),
-                    allowed_timeframes=("M15", "H1", "H4"),
+                    requested_max_tokens=max_tokens,
                 )
+            else:
+                if use_strict_json_schema:
+                    try:
+                        usr_ev_list = json.loads(usr_p).get("ev")
+                    except Exception:
+                        usr_ev_list = None
+                    prompt_ev_tuple = tuple(
+                        sorted({str(e).strip() for e in (usr_ev_list or []) if isinstance(e, str) and str(e).strip() in allowed_refs})
+                    )
+                    rf_spec = build_provider_response_format_for_role(
+                        role,  # type: ignore[arg-type]
+                        model=model,
+                        expected_numeric_facts=expected_numeric if role == "market_analyst" else None,
+                        allowed_evidence_ids=prompt_ev_tuple if prompt_ev_tuple else tuple(sorted(allowed_refs)),
+                        allowed_strategy_names=(
+                            ("mtf_confluence", "breakout", "volatility_filtered_trend", "trend_continuation", "breakout_retest")
+                            if role == "strategy_researcher"
+                            else None
+                        ),
+                        allowed_timeframes=("M15", "H1", "H4"),
+                    )
+                    outbound_rf = rf_spec["response_format"]
 
-            hr = audit_prompt_against_v53_contract(
-                role,  # type: ignore[arg-type]
-                sys_p,
-                usr_p,
-                model=model,
-                requested_max_tokens=max_tokens,
-                expected_estimator_method="worst_case_utf8_byte_fallback" if model != "qwen/qwen4-35b-a3b" else None,
-                response_format=rf_spec["response_format"] if rf_spec else None,
-                schema_charged_in_prompt_tokens=eff_schema_charged_in_prompt if rf_spec else None,
-                observed_schema_bytes_per_token=obs_schema_bpt if rf_spec else None,
-                schema_constrained=bool(use_provider_structured_schema),
-            )
-            if rf_spec is not None:
-                hr["provider_schema_name"] = rf_spec["schema_name"]
-                hr["provider_schema_sha256"] = rf_spec["schema_sha256"]
+                hr = audit_prompt_against_v53_contract(
+                    role,  # type: ignore[arg-type]
+                    sys_p,
+                    usr_p,
+                    model=model,
+                    requested_max_tokens=max_tokens,
+                    expected_estimator_method="worst_case_utf8_byte_fallback" if model != "qwen/qwen4-35b-a3b" else None,
+                    response_format=outbound_rf,
+                    schema_charged_in_prompt_tokens=eff_schema_charged_in_prompt if rf_spec else None,
+                    observed_schema_bytes_per_token=obs_schema_bpt if rf_spec else None,
+                    schema_constrained=bool(use_strict_json_schema),
+                )
+                if rf_spec is not None:
+                    hr["provider_schema_name"] = rf_spec["schema_name"]
+                    hr["provider_schema_sha256"] = rf_spec["schema_sha256"]
             prompt_headroom_live[role] = hr
             if not hr["overall_ok"]:
                 _set_stage(stages, stage_id, "failed", detail="Pre-dispatch prompt contract/headroom gate failed.")
@@ -1956,7 +2512,7 @@ def run_hybrid_five_agent_session(
                 max_tokens=max_tokens,
                 apply_reasoning_control=True,
                 agent_role=role,
-                response_format=rf_spec["response_format"] if rf_spec else None,
+                response_format=outbound_rf,
                 schema_overhead_tokens=int(hr.get("provider_schema_overhead_tokens") or 0),
             )
             last_http_end_mono = time.monotonic()
@@ -1996,13 +2552,35 @@ def run_hybrid_five_agent_session(
                     count_as_provider_failure=True,
                 )
 
-            audit = validate_agent_contract_response(
-                raw_text,
-                expected_role=role,  # type: ignore[arg-type]
-                known_evidence_ids=allowed_refs,
-                allow_single_markdown_fence=True,
-                expected_numeric_facts=expected_numeric,
-            )
+            field_prov: dict[str, Any] = {}
+            prov_summary: dict[str, Any] = {}
+            if use_compact_json_object:
+                compact_audit = validate_compact_and_assemble_v53(
+                    raw_text,
+                    expected_role=role,  # type: ignore[arg-type]
+                    known_evidence_ids=allowed_refs,
+                    session_id=sid,
+                    diagnostic=False,
+                    allow_single_markdown_fence=False,
+                    verified_numeric_summary=expected_numeric if role == "market_analyst" else None,
+                    expected_numeric_facts=expected_numeric if role == "market_analyst" else None,
+                    deterministic_qualification_status=det_qual_status,
+                    required_evidence_ids=required_ev_refs,
+                )
+                audit = compact_audit
+                field_prov = dict(compact_audit.field_provenance)
+                prov_summary = summarize_field_provenance(compact_audit.field_provenance) if compact_audit.field_provenance else {}
+                sem_passed = bool(compact_audit.full_v53_validation_passed)
+            else:
+                audit = validate_agent_contract_response(
+                    raw_text,
+                    expected_role=role,  # type: ignore[arg-type]
+                    known_evidence_ids=allowed_refs,
+                    allow_single_markdown_fence=True,
+                    expected_numeric_facts=expected_numeric,
+                )
+                sem_passed = bool(audit.semantic_validation_passed)
+
             if usage_rec.request_id and not usage_rec.tokens_estimated:
                 try:
                     ledger.mark_structured_validation(
@@ -2016,6 +2594,7 @@ def run_hybrid_five_agent_session(
 
             rec: dict[str, Any] = {
                 "passed": audit.overall_valid,
+                "response_generation_mode": active_response_mode,
                 "request_id": usage_rec.request_id,
                 "http_status": usage_rec.status_code,
                 "returned_model": usage_rec.model,
@@ -2026,6 +2605,11 @@ def run_hybrid_five_agent_session(
                 "sse_events": trace.get("sse_events_received"),
                 "content_chunks": trace.get("content_chunks_received"),
                 "reasoning_only_events": trace.get("reasoning_only_events_received"),
+                "assembled_content_bytes": trace.get("assembled_content_bytes"),
+                "assembled_whitespace_bytes": trace.get("assembled_whitespace_bytes"),
+                "assembled_whitespace_ratio": trace.get("assembled_whitespace_ratio"),
+                "assembled_newline_count": trace.get("assembled_newline_count"),
+                "whitespace_loop_suspected": bool(trace.get("whitespace_loop_suspected", False)),
                 "prompt_tokens": usage_rec.prompt_tokens,
                 "completion_tokens": usage_rec.completion_tokens,
                 "total_tokens": usage_rec.total_tokens,
@@ -2035,12 +2619,14 @@ def run_hybrid_five_agent_session(
                 "confirmed_reasoning_tokens": trace.get("confirmed_reasoning_tokens"),
                 "raw_validation_passed": audit.raw_validation_passed,
                 "normalization_classification": audit.normalization_classification,
-                "semantic_validation_passed": audit.semantic_validation_passed,
+                "semantic_validation_passed": sem_passed,
                 "evidence_guard_passed": audit.evidence_guard_passed,
                 "numeric_checks": audit.numeric_checks,
                 "rejection_reasons": audit.rejection_reasons,
                 "raw_sha256": audit.raw_sha256,
                 "raw_bytes": audit.raw_bytes,
+                "field_provenance": field_prov,
+                "provenance_summary": prov_summary,
                 "validated_payload": audit.validated_payload,
             }
             agent_results[role] = rec
@@ -2100,11 +2686,14 @@ def run_hybrid_five_agent_session(
 
         # Stage 2: Agent 1 — Market Analyst
         obj_context = clean_obj if clean_obj else None
-        s1, u1 = build_market_analyst_v53_prompt(
-            bundle,
-            research_objective=obj_context,
-            schema_constrained=use_provider_structured_schema,
-        )
+        if use_compact_json_object:
+            s1, u1 = build_market_analyst_compact_v1_prompt(bundle, research_objective=obj_context)
+        else:
+            s1, u1 = build_market_analyst_v53_prompt(
+                bundle,
+                research_objective=obj_context,
+                schema_constrained=use_strict_json_schema,
+            )
         a1_out, _ = _run_agent(
             "MARKET_ANALYST",
             "market_analyst",
@@ -2117,12 +2706,15 @@ def run_hybrid_five_agent_session(
         )
 
         # Stage 3: Agent 2 — Strategy Researcher
-        s2, u2 = build_strategy_researcher_v53_prompt(
-            bundle,
-            a1_out,
-            research_objective=obj_context,
-            schema_constrained=use_provider_structured_schema,
-        )
+        if use_compact_json_object:
+            s2, u2 = build_strategy_researcher_compact_v1_prompt(bundle, a1_out, research_objective=obj_context)
+        else:
+            s2, u2 = build_strategy_researcher_v53_prompt(
+                bundle,
+                a1_out,
+                research_objective=obj_context,
+                schema_constrained=use_strict_json_schema,
+            )
         a2_out, _ = _run_agent(
             "STRATEGY_RESEARCHER",
             "strategy_researcher",
@@ -2134,11 +2726,14 @@ def run_hybrid_five_agent_session(
         )
 
         # Stage 4: Agent 3 — Risk Analyst
-        s3, u3 = build_risk_analyst_v53_prompt(
-            bundle,
-            a2_out,
-            schema_constrained=use_provider_structured_schema,
-        )
+        if use_compact_json_object:
+            s3, u3 = build_risk_analyst_compact_v1_prompt(bundle, a2_out)
+        else:
+            s3, u3 = build_risk_analyst_v53_prompt(
+                bundle,
+                a2_out,
+                schema_constrained=use_strict_json_schema,
+            )
         a3_out, _ = _run_agent(
             "RISK_ANALYST",
             "risk_analyst",
@@ -2362,14 +2957,17 @@ def run_hybrid_five_agent_session(
         )
 
         # Stage 7: Agent 4 — Backtest Reviewer
-        s4, u4 = build_backtest_reviewer_v53_prompt(
-            a2_out,
-            a3_out,
-            bt_result,
-            dsr_prob,
-            n_trials_after,
-            schema_constrained=use_provider_structured_schema,
-        )
+        if use_compact_json_object:
+            s4, u4 = build_backtest_reviewer_compact_v1_prompt(a2_out, a3_out, bt_result, dsr_prob, n_trials_after)
+        else:
+            s4, u4 = build_backtest_reviewer_v53_prompt(
+                a2_out,
+                a3_out,
+                bt_result,
+                dsr_prob,
+                n_trials_after,
+                schema_constrained=use_strict_json_schema,
+            )
         a4_out, _ = _run_agent(
             "BACKTEST_REVIEWER",
             "backtest_reviewer",
@@ -2378,18 +2976,22 @@ def run_hybrid_five_agent_session(
             u4,
             1250,
             known_ids_with_bt,
+            required_ev_refs={"ev:bt:phase_c_result"} if use_compact_json_object else None,
         )
 
         # Stage 8: Agent 5 — Research Coordinator
-        s5, u5 = build_research_coordinator_v53_prompt(
-            a1_out,
-            a2_out,
-            a3_out,
-            a4_out,
-            bt_result,
-            n_trials_after,
-            schema_constrained=use_provider_structured_schema,
-        )
+        if use_compact_json_object:
+            s5, u5 = build_research_coordinator_compact_v1_prompt(a1_out, a2_out, a3_out, a4_out, bt_result, n_trials_after)
+        else:
+            s5, u5 = build_research_coordinator_v53_prompt(
+                a1_out,
+                a2_out,
+                a3_out,
+                a4_out,
+                bt_result,
+                n_trials_after,
+                schema_constrained=use_strict_json_schema,
+            )
         a5_out, _ = _run_agent(
             "RESEARCH_COORDINATOR",
             "research_coordinator",
@@ -2398,6 +3000,7 @@ def run_hybrid_five_agent_session(
             u5,
             900,
             known_ids_with_bt,
+            det_qual_status=bt_result["qualification"]["status"],
         )
 
         # Stage 9: Governed Research Memory Review & Admission
@@ -2715,7 +3318,7 @@ def run_hybrid_five_agent_session(
             session_id=sid,
             job_id=jid,
             grant_id=grant_obj.grant_id,
-            prompt_contract_version=PHASE_C_PROMPT_CONTRACT_VERSION,
+            prompt_contract_version=active_prompt_version,
             contract_schema_version=CONTRACT_SCHEMA_VERSION,
             reasoning_config=expected_reasoning_config_for_model(model) or {},
             agent_request_ids={r: str(agent_results[r]["request_id"]) for r in all_five_roles},
@@ -2727,6 +3330,8 @@ def run_hybrid_five_agent_session(
             memory_entry_id=(memory_admission or {}).get("memory_entry_id"),
             provider="nvidia_nim",
             endpoint=DEFAULT_NVIDIA_CHAT_ENDPOINT,
+            structured_output_mode=active_response_mode,
+            compact_contract_version=COMPACT_SEMANTIC_CONTRACT_VERSION if use_compact_json_object else None,
         )
         acct_storage.atomic_write_json(wf_rel, wf_marker, overwrite=True)
         workflow_marker_written = wf_rel.as_posix()
@@ -2834,6 +3439,8 @@ def run_hybrid_five_agent_session(
         prompt_headroom_observed=prompt_headroom_live,
         markers_preservation=markers_preservation,
         pass_criteria_15=pass_criteria_15,
+        response_generation_mode=active_response_mode,
+        compact_contract_version=COMPACT_SEMANTIC_CONTRACT_VERSION if use_compact_json_object else None,
     )
 
     rep_json_rel = sess_store.report_json_rel(sid)
